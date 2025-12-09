@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Save, CheckCircle, RefreshCw, Download, Upload, AlertCircle, Mic, Languages, Type, Database, Cpu, ChevronRight, Info } from "lucide-react";
+import { Save, CheckCircle, RefreshCw, Download, Upload, AlertCircle, Mic, Languages, Type, Database, Cpu, ChevronRight, Info, X } from "lucide-react";
 import { AppSettings } from "../types";
 import { getVersion } from "@tauri-apps/api/app";
 
@@ -10,8 +10,14 @@ import { remoteService } from "../services/remoteService";
 import { storageService } from "../services/storageService";
 import { audioDeviceService, AudioDevice } from "../services/audioDeviceService";
 
-export default function SettingsView() {
+interface SettingsViewProps {
+  onClose?: () => void;
+}
+
+export default function SettingsView({ onClose }: SettingsViewProps) {
   const [remoteServiceUrl, setRemoteServiceUrl] = useState<string>('');
+  // ... (keep existing state)
+
   const [isRemoteServiceAvailable, setIsRemoteServiceAvailable] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'success' | 'error'>('idle');
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
@@ -21,10 +27,88 @@ export default function SettingsView() {
   const [importStatus, setImportStatus] = useState<{ success: boolean; message: string } | null>(null);
 
   const [ollamaHost, setOllamaHost] = useState("http://192.0.2.10:11434");
-  const [ollamaModel, setOllamaModel] = useState("llama3");
+  const [ollamaModel, setOllamaModel] = useState("qwen3:235b-a22b");
   const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
   const [isCheckingOllama, setIsCheckingOllama] = useState(false);
   const [ollamaStatus, setOllamaStatus] = useState<'unknown' | 'connected' | 'error'>('unknown');
+
+  // AI 模型分層配置
+  const [aiModelConfig, setAiModelConfig] = useState({
+    embedding: 'nomic-embed-text',
+    light: 'qwen3:8b',       // 輕量任務：關鍵詞提取、對話壓縮
+    standard: 'qwen3:8b',    // 標準任務：RAG 問答、AI 助教
+    heavy: 'qwen3:235b-a22b' // 重量任務：課程總結
+  });
+
+  // ... (省略中間代碼)
+
+  // 自動保存 Ollama 設定
+  useEffect(() => {
+    // 避免在初始加載時觸發保存
+    if (ollamaStatus === 'unknown') return;
+
+    const autoSave = async () => {
+      try {
+        const currentSettings = await storageService.getAppSettings();
+        if (!currentSettings) return;
+
+        // 檢查是否真的有變化
+        const currentAiModels = currentSettings.ollama?.aiModels;
+        const aiModelsChanged = !currentAiModels ||
+          currentAiModels.embedding !== aiModelConfig.embedding ||
+          currentAiModels.light !== aiModelConfig.light ||
+          currentAiModels.standard !== aiModelConfig.standard ||
+          currentAiModels.heavy !== aiModelConfig.heavy;
+
+        if (currentSettings.ollama?.host === ollamaHost &&
+          currentSettings.ollama?.model === ollamaModel &&
+          currentSettings.ollama?.enabled === (ollamaStatus === 'connected') &&
+          !aiModelsChanged) {
+          return;
+        }
+
+        const updatedSettings: AppSettings = {
+          ...currentSettings,
+          ollama: {
+            host: ollamaHost,
+            model: ollamaModel,
+            enabled: ollamaStatus === 'connected',
+            aiModels: aiModelConfig
+          }
+        };
+        await storageService.saveAppSettings(updatedSettings);
+        console.log('[SettingsView] Ollama settings auto-saved');
+      } catch (error) {
+        console.error('[SettingsView] Auto-save failed:', error);
+      }
+    };
+
+    const timer = setTimeout(autoSave, 1000); // Debounce 1s
+    return () => clearTimeout(timer);
+  }, [ollamaHost, ollamaModel, ollamaStatus, aiModelConfig]);
+
+  const checkOllamaConnection = async (host: string) => {
+    setIsCheckingOllama(true);
+    setOllamaStatus('unknown');
+    try {
+      const models = await ollamaService.listModels(host);
+      setOllamaModels(models);
+      setOllamaStatus('connected');
+
+      // 只有當模型列表不為空且當前未選擇任何模型時，才自動選擇第一個
+      if (models.length > 0 && !ollamaModel) {
+        setOllamaModel(models[0].name);
+      }
+      // 如果當前選擇的模型不在列表中，保持原樣，不自動覆蓋
+      // 這允許用戶使用未在列表中顯示的模型（例如自定義模型或列表獲取不完整時）
+    } catch (error) {
+      console.error('Ollama 連接失敗:', error);
+      setOllamaStatus('error');
+      setOllamaModels([]);
+    } finally {
+      setIsCheckingOllama(false);
+    }
+  };
 
   const [activeTab, setActiveTab] = useState<string>('transcription-translation');
   const [appVersion, setAppVersion] = useState<string>('...');
@@ -135,7 +219,7 @@ export default function SettingsView() {
           theme: savedSettings.theme || "light",
           models: savedSettings.models,
           translation: savedSettings.translation,
-          ollama: savedSettings.ollama || { host: "http://192.0.2.10:11434", model: "llama3", enabled: false },
+          ollama: savedSettings.ollama || { host: "http://192.0.2.10:11434", model: "qwen3:235b-a22b", enabled: false },
         };
 
         setSettings(mergedSettings);
@@ -148,6 +232,16 @@ export default function SettingsView() {
           setOllamaHost(savedSettings.ollama.host);
           setOllamaModel(savedSettings.ollama.model);
           checkOllamaConnection(savedSettings.ollama.host);
+
+          // 載入 AI 模型分層配置
+          if (savedSettings.ollama.aiModels) {
+            setAiModelConfig({
+              embedding: savedSettings.ollama.aiModels.embedding || 'nomic-embed-text',
+              light: savedSettings.ollama.aiModels.light || 'qwen3:8b',
+              standard: savedSettings.ollama.aiModels.standard || 'qwen3:8b',
+              heavy: savedSettings.ollama.aiModels.heavy || 'qwen3:235b-a22b',
+            });
+          }
         } else {
           checkOllamaConnection("http://192.0.2.10:11434");
         }
@@ -260,26 +354,7 @@ export default function SettingsView() {
     }
   };
 
-  const checkOllamaConnection = async (host: string) => {
-    setIsCheckingOllama(true);
-    setOllamaStatus('unknown');
-    try {
-      const models = await ollamaService.listModels(host);
-      setOllamaModels(models);
-      setOllamaStatus('connected');
-      if (models.length > 0 && !models.some(m => m.name === ollamaModel)) {
-        setOllamaModel(models[0].name);
-      } else if (models.length === 0) {
-        setOllamaModel('');
-      }
-    } catch (error) {
-      console.error('Ollama 連接失敗:', error);
-      setOllamaStatus('error');
-      setOllamaModels([]);
-    } finally {
-      setIsCheckingOllama(false);
-    }
-  };
+
 
   const handleExportData = async () => {
     try {
@@ -486,7 +561,7 @@ export default function SettingsView() {
 
                 <div>
                   <label className="block text-sm font-medium mb-2">
-                    選擇模型
+                    預設模型（舊版相容）
                   </label>
                   <select
                     value={ollamaModel}
@@ -501,10 +576,128 @@ export default function SettingsView() {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                    用於關鍵詞提取和課程總結。推薦使用 llama3, mistral 或 qwen。
+                </div>
+              </div>
+            </div>
+
+            {/* AI 模型分層配置 */}
+            <div className="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden">
+              <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-slate-900/50">
+                <h3 className="text-lg font-medium flex items-center gap-2">
+                  <Cpu className="w-5 h-5 text-indigo-500" />
+                  AI 功能模型配置
+                </h3>
+                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                  為不同任務指定不同模型，優化性能與質量
+                </p>
+              </div>
+              <div className="p-6 space-y-6">
+
+                {/* Embedding 模型 */}
+                <div className="p-4 bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-200 dark:border-blue-800">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-medium text-blue-700 dark:text-blue-300">
+                      📊 Embedding 模型
+                    </label>
+                    <span className="text-xs bg-blue-100 dark:bg-blue-800 text-blue-600 dark:text-blue-300 px-2 py-0.5 rounded">
+                      專用
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    value={aiModelConfig.embedding}
+                    onChange={(e) => setAiModelConfig({ ...aiModelConfig, embedding: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-blue-300 dark:border-blue-600 bg-white dark:bg-gray-800"
+                  />
+                  <p className="text-xs text-blue-600 dark:text-blue-400 mt-1">
+                    用於：RAG 搜尋、PDF 對齊、知識庫索引
                   </p>
                 </div>
+
+                {/* 輕量模型 */}
+                <div className="p-4 bg-green-50 dark:bg-green-900/20 rounded-lg border border-green-200 dark:border-green-800">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-medium text-green-700 dark:text-green-300">
+                      ⚡ 輕量任務模型
+                    </label>
+                    <span className="text-xs bg-green-100 dark:bg-green-800 text-green-600 dark:text-green-300 px-2 py-0.5 rounded">
+                      快速
+                    </span>
+                  </div>
+                  <select
+                    value={aiModelConfig.light}
+                    onChange={(e) => setAiModelConfig({ ...aiModelConfig, light: e.target.value })}
+                    disabled={ollamaModels.length === 0}
+                    className="w-full px-3 py-2 rounded-lg border border-green-300 dark:border-green-600 bg-white dark:bg-gray-800"
+                  >
+                    {ollamaModels.length === 0 && <option value={aiModelConfig.light}>{aiModelConfig.light}</option>}
+                    {ollamaModels.map((model) => (
+                      <option key={model.name} value={model.name}>
+                        {model.name} ({Math.round(model.size / 1024 / 1024 / 1024 * 10) / 10} GB)
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-green-600 dark:text-green-400 mt-1">
+                    用於：關鍵詞提取、對話歷史壓縮、大綱提取
+                  </p>
+                </div>
+
+                {/* 標準模型 */}
+                <div className="p-4 bg-yellow-50 dark:bg-yellow-900/20 rounded-lg border border-yellow-200 dark:border-yellow-800">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-medium text-yellow-700 dark:text-yellow-300">
+                      💬 標準任務模型
+                    </label>
+                    <span className="text-xs bg-yellow-100 dark:bg-yellow-800 text-yellow-600 dark:text-yellow-300 px-2 py-0.5 rounded">
+                      平衡
+                    </span>
+                  </div>
+                  <select
+                    value={aiModelConfig.standard}
+                    onChange={(e) => setAiModelConfig({ ...aiModelConfig, standard: e.target.value })}
+                    disabled={ollamaModels.length === 0}
+                    className="w-full px-3 py-2 rounded-lg border border-yellow-300 dark:border-yellow-600 bg-white dark:bg-gray-800"
+                  >
+                    {ollamaModels.length === 0 && <option value={aiModelConfig.standard}>{aiModelConfig.standard}</option>}
+                    {ollamaModels.map((model) => (
+                      <option key={model.name} value={model.name}>
+                        {model.name} ({Math.round(model.size / 1024 / 1024 / 1024 * 10) / 10} GB)
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-yellow-600 dark:text-yellow-400 mt-1">
+                    用於：RAG 問答、AI 助教對話
+                  </p>
+                </div>
+
+                {/* 重量模型 */}
+                <div className="p-4 bg-purple-50 dark:bg-purple-900/20 rounded-lg border border-purple-200 dark:border-purple-800">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-sm font-medium text-purple-700 dark:text-purple-300">
+                      🧠 重量任務模型
+                    </label>
+                    <span className="text-xs bg-purple-100 dark:bg-purple-800 text-purple-600 dark:text-purple-300 px-2 py-0.5 rounded">
+                      高質量
+                    </span>
+                  </div>
+                  <select
+                    value={aiModelConfig.heavy}
+                    onChange={(e) => setAiModelConfig({ ...aiModelConfig, heavy: e.target.value })}
+                    disabled={ollamaModels.length === 0}
+                    className="w-full px-3 py-2 rounded-lg border border-purple-300 dark:border-purple-600 bg-white dark:bg-gray-800"
+                  >
+                    {ollamaModels.length === 0 && <option value={aiModelConfig.heavy}>{aiModelConfig.heavy}</option>}
+                    {ollamaModels.map((model) => (
+                      <option key={model.name} value={model.name}>
+                        {model.name} ({Math.round(model.size / 1024 / 1024 / 1024 * 10) / 10} GB)
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-purple-600 dark:text-purple-400 mt-1">
+                    用於：課程總結生成 (Deep Summarization)
+                  </p>
+                </div>
+
               </div>
             </div>
           </div>
