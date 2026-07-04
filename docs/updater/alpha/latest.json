@@ -1,19 +1,19 @@
 {
-  "version": "0.6.5-alpha.2",
-  "notes": "ClassNoteAI 0.6.5-alpha.2 更新",
-  "pub_date": "2026-04-27T17:53:53Z",
+  "version": "0.7.1",
+  "notes": "ClassNoteAI 0.7.1 更新",
+  "pub_date": "2026-05-04T21:52:48Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNE4wN3cyU1gva3V0NFIwL1NqVjlZcmNoT1JvSmRpKy90UitFS1hpTzQxTUVuZUc5R1ZkRlR6WGM1SlZSSS9wRkFxTy9vL1daZkRXa0ZwamtzMFl2TVE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3MzEyNDMyCWZpbGU6Q2xhc3NOb3RlQUkuYXBwLnRhci5negpiaU1xMEJPN2g2L0g5NFBIdFFiZnVrRC9ESU5TRnlwbkNiQVFTcUhDNTdnTTJvKzhLQnFzb3RNcGFzeWZBTHIxeG9KUFNEaXdiVmhaNHk3OUpmWnFBUT09Cg==",
-      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.6.5-alpha.2/ClassNoteAI_0.6.5-alpha.2_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEF3dEFZVmh5eC9PeG9mTHVkV0lra3UvYTM5UU4xUHQ0MFlhWDZuQVdUREI3R2h4TnVzbEhXblkyWCtDbUdVbVFRWExkeEFJaGdKSk9aKy9lYUN3Unc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3OTMxNTY4CWZpbGU6Q2xhc3NOb3RlQUkuYXBwLnRhci5negpsU2N6YkRaZldSdjdjbkhaSXY0YnhsM2xqejZGcFpMb0MrdkppRFp3MytFbTBUb2hvOUdZdmRKaDJ5L1Q4elBEbjZSU3hKUWczY1FpdTRpZExad3JEQT09Cg==",
+      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.7.1/ClassNoteAI_0.7.1_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEVJemVBa0NzTU10bFR2TGh3aGJrTzVBWkZwL0Juc0dBSGJHMGZpb3d4MDZCUUpWT1hlQUNyMzNhZXUrbkpDOExmTTZGejZMbmFtZk5YTCtjOVdSSkFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3MzEyODUyCWZpbGU6Q2xhc3NOb3RlQUlfMC42LjUtYWxwaGEuMl94NjQtc2V0dXAuZXhlClp3L1RqVktTTEVrckV1dE1PZDN6dnVWL3VFeURtTHVoZjFRb0pINnBqeXN2UUxzR29UdThIT1d1R244TVh2RllHL2F6VUZNMGxRM3FjOGRRS2RTWEFnPT0K",
-      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.6.5-alpha.2/ClassNoteAI_0.6.5-alpha.2_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEpVSUtKMDFtM29vREErVXlkOTRvYjlwa0R1bXI5ZDF1dG1Cd2JZMThyWkVGMVBDRloxVkFhdXFNSEFhNkFQWXk4bXlXUTJBRDNnZVc4bmdCeTcrUEFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3OTMyMjc1CWZpbGU6Q2xhc3NOb3RlQUlfMC43LjFfeDY0LXNldHVwLmV4ZQo4bWVkQVh6Tm5PMDRkbmRhZlpsSUJnRWx0WEtIbGRKait1cWxLME9ldUhuWnkxWGZuZ1ZFdzNTNENJNFgzWkJSbHMxbEFCbkhjWWZMeitkOUdpUzFCZz09Cg==",
+      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.7.1/ClassNoteAI_0.7.1_x64-setup.exe"
     },
     "windows-x86_64-cuda": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNE1pcmJzajVTQ0dQbWNwVDBxM01QYnFUWnFzS0xNM1FwaEt2VHpKOWd3Uzl4elV3aWczaVRvaGN2dGdqYkVja2Q2YVg3M0xnVzhVamZ6WkU3TEMzSGd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3MzEzNjA3CWZpbGU6Q2xhc3NOb3RlQUlfMC42LjUtYWxwaGEuMl94NjQtc2V0dXAuZXhlCkxNZ29HUkNqc0RBQlJPcGlsSXlIb2Q3UTBwUGRlRmw3NUxSTG1LdFQxUkxxL3ZYcHdNUklHMHhMOWZmN014RkE5Q240cjllY1huaUN1a0JXVXZBQkNRPT0K",
-      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.6.5-alpha.2/ClassNoteAI_0.6.5-alpha.2_x64-cuda-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEx2WmVPbnlJUTZXdWZwTW51U3NiSzlvOWJSazJhV1J5cXowWUl3Vk5QV1BjQXl0aU1CaFJPV2IwMFFCNkJPV2d1cm95d1NjN0dXWDNYcERMQWlPQWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzc3OTMyOTQyCWZpbGU6Q2xhc3NOb3RlQUlfMC43LjFfeDY0LXNldHVwLmV4ZQpaWmQvRHhjK0tZcS82bkpVTk1XRWxoRTJURVN3MCszWTZkcC9GTURVTHNWOWNuRkVkaHpvY1I5NnUxUjlWZTMrbmRYWXEvRCtSOGJuekxubDdpK1JCQT09Cg==",
+      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/v0.7.1/ClassNoteAI_0.7.1_x64-cuda-setup.exe"
     }
   }
 }
