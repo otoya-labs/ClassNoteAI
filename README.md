@@ -33,9 +33,9 @@ ClassNote AI records English lectures on your computer. You can take notes while
 
 Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases/latest).
 
-**Upgrading from v0.6.0-alpha.7 through v0.7.1** — The repository move broke update checks on all three channels. Save your recording, quit the app, and install [v0.7.2 or later](https://github.com/otoya-labs/ClassNoteAI/releases) manually once. Choose the same Windows variant you currently use.
+**Existing installations of v0.6.0-alpha.7 through v0.7.1** use a retired update address. The original v0.7.1 app also lacks a working install action. Those binaries cannot fetch a fix themselves. For affected installations, [the release page](https://github.com/otoya-labs/ClassNoteAI/releases) provides replacements. Save your work and choose the same Windows variant.
 
-From v0.7.2, ClassNoteAI checks for updates at startup by default. You can also check from **個人頁 → 關於與更新**. Save your work before confirming. The desktop updater downloads the matching package, checks its signature and installs it. You can defer the update and keep working.
+From v0.7.2, ClassNoteAI checks for updates on startup. On an idle launch, a ten-second countdown precedes the automatic download, signature check, installation and restart. Choose **稍後再說** to defer. Interacting with the app cancels unattended installation for that launch. You can change this preference or check for updates under **個人頁 → 關於與更新**.
 
 | Platform | Asset |
 |---|---|

@@ -213,11 +213,6 @@ function App() {
   const { user } = useAuth();
   useAgentAutomationBridge();
 
-  // Credentials and defaults are scoped by the local username. AuthContext
-  // re-renders this gate after login or registration. Never mark setup done
-  // here, or mount the first-run forms against the anonymous storage bucket.
-  if (!user) return <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /></>;
-
   // Detached AI 助教 webview: spawned by openDetachedAiTutor with the
   // `?aiTutorWindow=1` query flag. That window shares this bundle
   // (Tauri serves the same `/` index.html) so we branch at the top of
@@ -226,6 +221,7 @@ function App() {
   const aiTutorWindow = typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('aiTutorWindow') === '1';
   if (aiTutorWindow) {
+    if (!user) return <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /></>;
     return (
       <ErrorBoundary>
         <AIChatWindow />
@@ -235,7 +231,46 @@ function App() {
     );
   }
 
-  return <SignedInApp key={user.username} user={user} />;
+  return <MainWindow user={user} />;
+}
+
+function MainWindow({ user }: { user: User | null }) {
+  const installingUpdate = useRef(false);
+  const requestClose = useMemo(() => createCloseRequestHandler({
+    installingUpdate,
+    recordingSession: recordingSessionService,
+    confirm: confirmService,
+    toast: toastService,
+    win: { destroy: () => getCurrentWindow().destroy() },
+  }), []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const dispose = await getCurrentWindow().onCloseRequested(requestClose);
+        if (cancelled) dispose();
+        else unlisten = dispose;
+      } catch (err) {
+        console.warn('[App] onCloseRequested wire-up failed:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [requestClose]);
+
+  // One update check per launch, including login and setup. Keep setup and
+  // credentials scoped to a signed-in user, even when switching accounts.
+  return (
+    <UpdateProvider installing={installingUpdate}>
+      {user
+        ? <SignedInApp key={user.username} user={user} onRequestClose={() => void requestClose()} />
+        : <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /></>}
+    </UpdateProvider>
+  );
 }
 
 function ReadyApp({ onRequestClose }: { onRequestClose: () => void }) {
@@ -246,7 +281,7 @@ function ReadyApp({ onRequestClose }: { onRequestClose: () => void }) {
   return <H18DeepApp onRequestClose={onRequestClose} />;
 }
 
-function SignedInApp({ user }: { user: User }) {
+function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () => void }) {
   const [appState, setAppState] = useState<AppState>('loading');
   const [recoverableSessions, setRecoverableSessions] = useState<RecoverableSession[]>([]);
 
@@ -505,35 +540,6 @@ function SignedInApp({ user }: { user: User }) {
     return () => clearTimeout(t);
   }, [appState]);
 
-  const installingUpdate = useRef(false);
-  const requestClose = useMemo(() => createCloseRequestHandler({
-    installingUpdate,
-    recordingSession: recordingSessionService,
-    confirm: confirmService,
-    toast: toastService,
-    win: { destroy: () => getCurrentWindow().destroy() },
-  }), []);
-
-  useEffect(() => {
-    if (appState !== 'ready' || !user) return;
-
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    (async () => {
-      try {
-        const dispose = await getCurrentWindow().onCloseRequested(requestClose);
-        if (cancelled) dispose();
-        else unlisten = dispose;
-      } catch (err) {
-        console.warn('[App] onCloseRequested wire-up failed:', err);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [appState, user, requestClose]);
-
   const handleSetupComplete = () => {
     setAppState('ready');
   };
@@ -557,9 +563,7 @@ function SignedInApp({ user }: { user: User }) {
 
   return (
     <ErrorBoundary>
-      <UpdateProvider installing={installingUpdate}>
-        <ReadyApp onRequestClose={() => void requestClose()} />
-      </UpdateProvider>
+      <ReadyApp onRequestClose={onRequestClose} />
       <RecoveryPromptModal
         sessions={recoverableSessions}
         onSessionResolved={(id) =>

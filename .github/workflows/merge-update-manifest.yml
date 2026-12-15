@@ -232,6 +232,9 @@ jobs:
       - name: Open PR for manifest update
         if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
         id: manifest_pr
+        # Stable clients use the signed release attachment. A policy that
+        # restricts bot PR creation must not strand the verified draft.
+        continue-on-error: true
         uses: peter-evans/create-pull-request@v6
         with:
           add-paths: |
@@ -250,7 +253,7 @@ jobs:
           PR_BRANCH: updater-manifest/${{ steps.ctx.outputs.tag }}
         run: |
           if [ -n "$PR_URL" ]; then
-            gh pr merge --squash "$PR_URL" || echo "Auto-merge failed. Merge manually: $PR_URL"
+            gh pr merge --auto --squash "$PR_URL" || echo "Pending required checks: $PR_URL"
           else
             echo "No manifest PR was created. Branch: $PR_BRANCH"
           fi
@@ -289,4 +292,5 @@ jobs:
             --repo-root . \
             published \
             --tag "$TAG" \
+            --retries 120 --retry-delay-seconds 10 \
             --github-repository "${GITHUB_REPOSITORY}"
