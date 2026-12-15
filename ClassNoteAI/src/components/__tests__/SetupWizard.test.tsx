@@ -107,6 +107,7 @@ describe('SetupWizard — first recording', () => {
         render(<SetupWizard onComplete={vi.fn()} />);
         await user.click(screen.getByRole('button', { name: /開始設置/ }));
         expect(screen.getByText(/即時轉錄目前只支援英語/)).toBeInTheDocument();
+        expect(screen.getByText(/若選擇 Google，字幕文字會傳給 Google/)).toBeInTheDocument();
         expect(screen.getAllByRole('combobox')).toHaveLength(1);
         await user.click(screen.getByRole('button', { name: /繼續/ }));
         await user.click(await screen.findByRole('button', { name: /跳過此步驟/ }));

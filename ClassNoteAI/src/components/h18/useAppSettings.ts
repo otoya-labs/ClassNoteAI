@@ -13,6 +13,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { storageService } from '../../services/storageService';
+import { toastService } from '../../services/toastService';
 import type { AppSettings } from '../../types';
 
 export function useAppSettings() {
@@ -40,7 +41,17 @@ export function useAppSettings() {
 
     const reload = useCallback(async () => {
         try {
-            const s = await storageService.getAppSettings();
+            // Setup runs before login. A new profile can have no settings
+            // row yet, but its first change must still be persisted.
+            const s: AppSettings = (await storageService.getAppSettings()) ?? {
+                server: { url: 'http://localhost', port: 8080, enabled: false },
+                audio: { sample_rate: 16000, chunk_duration: 2 },
+                subtitle: {
+                    font_size: 18, font_color: '#FFFFFF', background_opacity: 0.8,
+                    position: 'bottom', display_mode: 'both',
+                },
+                theme: 'light',
+            };
             setSettings(s);
             settingsRef.current = s;
         } catch (err) {
@@ -71,6 +82,11 @@ export function useAppSettings() {
             await storageService.saveAppSettings(next);
             window.dispatchEvent(new CustomEvent('classnote-settings-changed'));
         } catch (err) {
+            if (settingsRef.current === next) {
+                settingsRef.current = baseline;
+                setSettings(baseline);
+            }
+            if (patch.translation) toastService.error('翻譯設定未儲存', '請重試。');
             console.warn('[useAppSettings] save failed:', err);
         }
     }, []);

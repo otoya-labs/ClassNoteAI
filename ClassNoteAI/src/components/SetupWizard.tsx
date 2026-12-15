@@ -349,7 +349,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             <h2 className="setup-subtitle">選擇語言</h2>
             <p className="setup-description">
                 即時轉錄目前只支援英語。請選擇翻譯的目標語言。
-                翻譯模型或服務可在「個人頁 → 翻譯」設定。
+                預設使用本機模型，可在「個人頁 → 翻譯」關閉自動翻譯。
+                若選擇 Google，字幕文字會傳給 Google，即使未填 API 金鑰也會傳送。
             </p>
 
             {/* v0.5.2 styling fix: the prior inline `background: 'white'`
