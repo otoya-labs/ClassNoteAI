@@ -12,9 +12,16 @@ pub struct UpdateCheckResult {
     pub date: Option<String>,
 }
 
-fn validate_channel(channel: &str) -> Result<(), String> {
+// Stable uses the Releases endpoint in tauri.conf.json. GitHub Pages
+// hosts separate manifests for opted-in prerelease channels only.
+fn channel_endpoint_override(channel: &str) -> Result<Option<tauri::Url>, String> {
     match channel {
-        "stable" | "beta" | "alpha" => Ok(()),
+        "stable" => Ok(None),
+        "alpha" | "beta" => tauri::Url::parse(&format!(
+            "https://otoya-labs.github.io/ClassNoteAI/updater/{channel}/latest.json"
+        ))
+        .map(Some)
+        .map_err(|e| e.to_string()),
         _ => Err(format!("invalid update channel: {}", channel)),
     }
 }
@@ -28,25 +35,19 @@ fn updater_target() -> Option<String> {
 }
 
 fn build_updater(app: &AppHandle, channel: &str) -> Result<tauri_plugin_updater::Updater, String> {
-    validate_channel(channel)?;
-
+    let endpoint = channel_endpoint_override(channel)?;
     let mut builder = app.updater_builder();
     if let Some(target) = updater_target() {
         builder = builder.target(target);
     }
 
-    let endpoint = format!(
-        "https://sklonely.github.io/ClassNoteAI/updater/{}/latest.json",
-        channel
-    )
-    .parse()
-    .map_err(|e| format!("{}", e))?;
+    if let Some(endpoint) = endpoint {
+        builder = builder
+            .endpoints(vec![endpoint])
+            .map_err(|e| e.to_string())?;
+    }
 
-    builder
-        .endpoints(vec![endpoint])
-        .map_err(|e| format!("{}", e))?
-        .build()
-        .map_err(|e| format!("{}", e))
+    builder.build().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -101,4 +102,40 @@ pub async fn download_and_install_update(app: AppHandle, channel: String) -> Res
         .map_err(|e| format!("{}", e))?;
 
     app.restart();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_keeps_the_configured_release_endpoint() {
+        assert_eq!(channel_endpoint_override("stable").unwrap(), None);
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            config["plugins"]["updater"]["endpoints"],
+            json!([
+                "https://github.com/otoya-labs/ClassNoteAI/releases/latest/download/latest.json"
+            ])
+        );
+    }
+
+    #[test]
+    fn prereleases_use_the_current_organizations_channel_manifests() {
+        for channel in ["alpha", "beta"] {
+            let url = channel_endpoint_override(channel).unwrap().unwrap();
+            assert_eq!(
+                url.as_str(),
+                format!("https://otoya-labs.github.io/ClassNoteAI/updater/{channel}/latest.json")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_channels_before_building_a_url() {
+        for channel in ["", "nightly", "alpha/../stable"] {
+            assert!(channel_endpoint_override(channel).is_err());
+        }
+    }
 }

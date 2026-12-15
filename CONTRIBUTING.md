@@ -36,7 +36,7 @@ Prerequisites and build instructions for contributors. End-user documentation is
 
 ```bash
 # Clone
-git clone https://github.com/sklonely/ClassNoteAI.git
+git clone https://github.com/otoya-labs/ClassNoteAI.git
 cd ClassNoteAI/ClassNoteAI
 
 # Hydrate vendored Windows-patch crates (no-op on macOS but required for cargo to resolve [patch.crates-io])
@@ -116,9 +116,9 @@ Trunk-based development:
 
 ### Current state
 
-The state of `main` at any moment: it contains every merged PR, both stable and pre-release work. **Users should never `git clone main` for production use** — install from the [Releases page](https://github.com/sklonely/ClassNoteAI/releases) instead, where tagged builds are signed, notarized (macOS), and tested. `main` exists for contributors.
+The state of `main` at any moment: it contains every merged PR, both stable and pre-release work. **Users should never `git clone main` for production use** — install from the [Releases page](https://github.com/otoya-labs/ClassNoteAI/releases) instead, where tagged builds are signed, notarized (macOS), and tested. `main` exists for contributors.
 
-Latest stable tag: `v0.6.0`. Latest pre-release tag at time of writing: `v0.6.0-alpha.4`. Check the [Releases page](https://github.com/sklonely/ClassNoteAI/releases) for the current newest of each.
+Check the [Releases page](https://github.com/otoya-labs/ClassNoteAI/releases) for the latest stable and prerelease versions.
 
 ### Why not GitFlow / main-vs-develop split
 

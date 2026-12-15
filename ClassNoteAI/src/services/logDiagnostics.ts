@@ -1,3 +1,5 @@
+import { REPOSITORY_URL } from '../utils/projectLinks';
+
 interface RedactRule {
   label: string;
   pattern: RegExp;
@@ -95,5 +97,5 @@ export function buildGithubIssueUrl(logSnippet: string, appVersion: string): str
     ].join('\n'),
   });
 
-  return `https://github.com/sklonely/ClassNoteAI/issues/new?${params.toString()}`;
+  return `${REPOSITORY_URL}/issues/new?${params.toString()}`;
 }

@@ -12,6 +12,7 @@ import { downloadDir, join } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { storageService } from './storageService';
+import { REPOSITORY_URL } from '../utils/projectLinks';
 
 export type ReleaseChannel = 'stable' | 'beta' | 'alpha';
 
@@ -115,9 +116,8 @@ class UpdateService {
 
     /**
      * Download and install the update with progress callback.
-     * Stable channel → Tauri updater plugin (signed, auto-install +
-     * relaunch). Beta/Alpha channel → manual download of the release
-     * installer asset, open it for the user to click through.
+     * All channels use the Tauri updater for signature verification,
+     * installation and relaunch.
      */
     async downloadAndInstall(
         onProgress?: (progress: UpdateProgress) => void
@@ -162,7 +162,7 @@ class UpdateService {
 
             // Construct DMG URL (assuming Apple Silicon for this user as verified)
             const filename = `ClassNoteAI_${version}_aarch64.dmg`;
-            const url = `https://github.com/sklonely/ClassNoteAI/releases/download/v${version}/${filename}`;
+            const url = `${REPOSITORY_URL}/releases/download/v${version}/${filename}`;
             console.log(`[UpdateService] Downloading from: ${url}`);
 
             const controller = new AbortController();

@@ -94,16 +94,16 @@ def expected_channels(version: str) -> list[str]:
     return ["alpha", "beta", "stable"]
 
 
-def build_headers() -> dict[str, str]:
+def build_headers(url: str) -> dict[str, str]:
     headers = {"User-Agent": "classnoteai-version-consistency-check"}
     token = os.getenv("GITHUB_TOKEN")
-    if token:
+    if token and url.startswith("https://api.github.com/"):
         headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
 def fetch_bytes(url: str, retries: int, retry_delay_seconds: int) -> bytes:
-    headers = build_headers()
+    headers = build_headers(url)
     last_error: Exception | None = None
     for attempt in range(1, retries + 1):
         request = urllib.request.Request(url, headers=headers)
@@ -310,9 +310,11 @@ def validate_published_release(
         retry_delay_seconds,
     )
 
+    owner, project = repo.split("/", 1)
     for channel in expected_channels(expected_version):
+        channel_url = f"https://{owner}.github.io/{project}/updater/{channel}/latest.json"
         channel_manifest = fetch_json(
-            f"https://sklonely.github.io/ClassNoteAI/updater/{channel}/latest.json",
+            channel_url,
             retries=retries,
             retry_delay_seconds=retry_delay_seconds,
         )
@@ -323,7 +325,7 @@ def validate_published_release(
         validate_manifest_payload(
             channel_manifest,
             expected_version=expected_version,
-            label=f"https://sklonely.github.io/ClassNoteAI/updater/{channel}/latest.json",
+            label=channel_url,
             validator=channel_validator,
         )
         channel_validator.expect(
@@ -356,7 +358,7 @@ def parse_args() -> argparse.Namespace:
     published_parser.add_argument("--tag", required=True, help="Release tag, e.g. v0.6.0-alpha.10.")
     published_parser.add_argument(
         "--github-repository",
-        default=os.getenv("GITHUB_REPOSITORY", "sklonely/ClassNoteAI"),
+        default=os.getenv("GITHUB_REPOSITORY", "otoya-labs/ClassNoteAI"),
         help="GitHub repository in owner/name form.",
     )
     published_parser.add_argument("--retries", type=int, default=12, help="How many times to retry remote fetches.")
