@@ -114,6 +114,24 @@ describe('local OpenAI-compatible provider', () => {
     expect(body.messages[1].content[1].image_url.url).toBe('data:image/png;base64,eA==');
   });
 
+  it('keeps undated topics free of invented calendar dates without removing explicit dates', async () => {
+    configure();
+    const response = JSON.stringify({
+      time: 'Mon 10:00-11:00', start_date: '2026-04-01', end_date: '2026-04-08',
+      schedule: ['(04/01) Primary keys', '(04/08) Foreign keys'],
+    });
+    http.mockResolvedValueOnce(completion(response)).mockResolvedValueOnce(completion(response));
+    const source = 'Meets Mondays 10:00-11:00 in Room 42. Topics: Week 1 Primary keys, Week 2 Foreign keys.';
+    expect(await extractSyllabus('Data Modeling 201', source)).toEqual({
+      time: 'Mon 10:00-11:00', schedule: ['Primary keys', 'Foreign keys'],
+    });
+    const dated = await extractSyllabus('Data Modeling 201', 'April 1 Primary keys. April 8 Foreign keys.', {
+      existing: { start_date: '2026-03-30' },
+    });
+    expect(dated.schedule).toEqual(['(04/01) Primary keys', '(04/08) Foreign keys']);
+    expect(dated.start_date).toBe('2026-03-30');
+  });
+
   it('does not invent office hours from the lecture time or overwrite user data', async () => {
     configure();
     const response = JSON.stringify({

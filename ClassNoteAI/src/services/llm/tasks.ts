@@ -14,6 +14,7 @@ import type { LLMMessage } from './types';
 import { LLMError } from './types';
 import { usageTracker, type UsageTask } from './usageTracker';
 import type { Section, QARecord, ActionItem } from '../../types';
+import { scheduleDatePrefix } from '../../utils/calendarDate';
 
 /**
  * Record token usage from a provider response so the UI can render
@@ -1528,6 +1529,22 @@ Rules:
   trackUsage(provider!.descriptor.id, model, 'syllabus', res.usage);
   try {
     const parsed = JSON.parse(res.content) as SyllabusInfo;
+    // Models sometimes add example calendar dates to an undated Week 1 /
+    // Week 2 list. Do this before merging so existing user dates survive.
+    const source = description ?? '';
+    const hasDates = /(?:^|[^\d:])\d{1,2}[./-]\d{1,2}(?![\d:])|\d{1,2}\s*月\s*\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(source);
+    if (!hasDates) {
+      delete parsed.start_date;
+      delete parsed.end_date;
+    }
+    if (Array.isArray(parsed.schedule)) {
+      parsed.schedule = parsed.schedule
+        .filter(entry => typeof entry === 'string')
+        .map(entry => hasDates ? entry : entry.replace(scheduleDatePrefix, '').trim())
+        .filter(Boolean);
+    } else {
+      delete parsed.schedule;
+    }
     // Some models repeat class meeting times under office hours, even
     // when the source only mentions a lecture. Remove only matching times
     // before merging, so a user's existing fields always take precedence.

@@ -11,3 +11,7 @@ export function calendarDayKey(value: string | Date): string {
     const day = String(date.getDate()).padStart(2, '0');
     return `${date.getFullYear()}-${month}-${day}`;
 }
+
+// The syllabus prompt requests an optional (MM/DD) at the start. A
+// fraction in the topic itself, e.g. "Chapter 4/5", is not a class date.
+export const scheduleDatePrefix = /^\s*(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|s)?|(?:週|周|星期)[一二三四五六日天])?\s*\(?\s*(?:(\d{4})[/-])?(\d{1,2})[/-](\d{1,2})\b\s*\)?\s*[:：—-]?\s*/i;

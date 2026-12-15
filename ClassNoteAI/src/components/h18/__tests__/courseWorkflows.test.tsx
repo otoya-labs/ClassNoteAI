@@ -12,6 +12,7 @@ import { globalSearchService } from '../../../services/globalSearchService';
 import type { Course, Lecture } from '../../../types';
 import AddCourseDialog from '../AddCourseDialog';
 import CourseEditPage from '../CourseEditPage';
+import CourseDetailPage from '../CourseDetailPage';
 import CourseUrlAgentPanel from '../CourseUrlAgentPanel';
 import SearchOverlay from '../SearchOverlay';
 import NotesLibrary from '../NotesLibrary';
@@ -141,6 +142,30 @@ it('uses newly pasted text without reusing an older locked description or PDF', 
     fireEvent.click(screen.getByText('✦ 套用新文字'));
     await waitFor(() => expect(extractSyllabus).toHaveBeenCalledWith('計算機網路', '新學期課程單元', expect.anything()));
     expect(invoke).not.toHaveBeenCalledWith('read_binary_file', expect.anything());
+});
+
+it('refreshes the open course when background syllabus generation finishes, without a second save', async () => {
+    setMockInvokeResult('get_course', { ...course, syllabus_info: { _classnote_status: 'generating' } });
+    setMockInvokeResult('list_lectures_by_course', []);
+    render(<CourseDetailPage courseId={course.id} onBack={vi.fn()} onCreateLecture={vi.fn()}
+        onSelectLecture={vi.fn()} onEditCourse={vi.fn()} />);
+    await screen.findByText('完整課綱 · 整理中…');
+    expect(screen.queryByText('時間未設定')).toBeNull();
+    const finished = {
+        ...course, syllabus_info: {
+            time: 'Mon 10:00-11:00', schedule: ['Primary keys', 'Foreign keys', 'Chapter 4/5'],
+        },
+    };
+    setMockInvokeResult('get_course', finished);
+    await act(async () => { await storageService.saveCourse({ ...finished, id: 'other' }); });
+    expect(screen.getByText('完整課綱 · 整理中…')).toBeInTheDocument();
+    await act(async () => { await storageService.saveCourse(finished); });
+    await screen.findByText('完整課綱 · 3 項');
+    expect(screen.getByText('Mon 10:00-11:00')).toBeInTheDocument();
+    expect(screen.getByText('Primary keys')).toBeInTheDocument();
+    expect(screen.getByText('Foreign keys')).toBeInTheDocument();
+    expect(screen.getAllByText('日期未定')).toHaveLength(3);
+    expect(screen.queryByText(/已過未錄/)).toBeNull();
 });
 
 it('shows only the meetings that fall inside a partial semester week', () => {
