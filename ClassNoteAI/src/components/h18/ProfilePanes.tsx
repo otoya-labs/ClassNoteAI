@@ -39,6 +39,7 @@ import {
     type ActionId,
 } from '../../services/__contracts__/keymapService.contract';
 import { comboFromEvent } from '../../utils/kbd';
+import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
 /* ────────── provider credential helpers ───────── */
@@ -361,9 +362,7 @@ export function POverview({
                             const { openUrl } = await import(
                                 '@tauri-apps/plugin-opener'
                             );
-                            await openUrl(
-                                'https://github.com/sklonely/ClassNoteAI',
-                            );
+                            await openUrl(REPOSITORY_URL);
                         }}
                     >
                         前往
@@ -3395,7 +3394,7 @@ export function PAbout() {
         } catch (err) {
             setUpdateState({
                 kind: 'error',
-                message: (err as Error)?.message || '未知錯誤',
+                message: err instanceof Error ? err.message : String(err),
             });
         }
     };
@@ -3412,12 +3411,13 @@ export function PAbout() {
         }
     };
 
-    const handleOpenGitHub = async () => {
+    const handleOpenGitHub = async (url = REPOSITORY_URL) => {
         try {
             const { openUrl } = await import('@tauri-apps/plugin-opener');
-            await openUrl('https://github.com/sklonely/ClassNoteAI');
+            await openUrl(url);
         } catch (err) {
             console.warn('[PAbout] open github failed:', err);
+            toastService.error('無法開啟 GitHub', url);
         }
     };
 
@@ -3503,7 +3503,16 @@ export function PAbout() {
                     </span>
                     <span>有新版本可下載</span>
                     <div className={s.aboutUpdateBannerSpacer} />
-                    <PBtn primary>下載</PBtn>
+                    <PBtn
+                        primary
+                        onClick={() => handleOpenGitHub(
+                            updateState.version
+                                ? `${REPOSITORY_URL}/releases/tag/v${encodeURIComponent(updateState.version)}`
+                                : `${REPOSITORY_URL}/releases`,
+                        )}
+                    >
+                        前往下載頁
+                    </PBtn>
                 </div>
             )}
             {updateState.kind === 'latest' && (
@@ -3531,7 +3540,7 @@ export function PAbout() {
             <PHead>更新</PHead>
             <PRow
                 label="更新通道"
-                hint="Beta 每週更新；Alpha 含 prerelease。切換後下次「檢查更新」會用新通道。"
+                hint="Beta 包含測試版，Alpha 另含早期測試版。切換後下次「檢查更新」會用新通道。"
                 right={
                     <PSelect
                         value={updates?.channel || 'stable'}
@@ -3601,7 +3610,7 @@ export function PAbout() {
             <PRow
                 label="GitHub"
                 hint="原始碼、issues、release notes"
-                right={<PBtn onClick={handleOpenGitHub}>前往</PBtn>}
+                right={<PBtn onClick={() => handleOpenGitHub()}>前往</PBtn>}
             />
             <PRow
                 label="使用者指南"

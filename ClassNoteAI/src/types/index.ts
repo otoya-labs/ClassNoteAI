@@ -280,6 +280,8 @@ export interface AppSettings {
     translation?: string; // 翻譯模型名稱，例如 'opus-mt-en-zh-onnx'
   };
   translation?: {
+    /** Automatically translate new subtitles. Existing profiles default to enabled. */
+    enabled?: boolean;
     /**
      * 翻譯後端：
      *   - `local`  — 本地 CTranslate2 (M2M100-418M)，CPU 即可，技術詞較弱
@@ -419,16 +421,10 @@ export interface AppSettings {
    *                plugin's default endpoint from tauri.conf.json,
    *                which maps to GitHub's /releases/latest/ alias and
    *                skips prereleases.
-   *   - `beta`   — stable + `*-beta*` prereleases. Uses GitHub API to
-   *                find the newest matching release; download bypasses
-   *                the plugin (runtime endpoint override not supported)
-   *                and opens the platform installer for the user to
-   *                click through.
-   *   - `alpha`  — stable + any prerelease (alpha, beta, rc). Same
-   *                GitHub-API + manual-download path as beta.
-   * Default is `stable` when unset. The manual path shows the same
-   * progress UI as the stable plugin flow; the only visible difference
-   * is that the installer window opens instead of auto-restart.
+   *   - `beta`   — stable + beta releases.
+   *   - `alpha`  — stable + beta + alpha releases.
+   * The two prerelease channels override the plugin's default endpoint
+   * with their own GitHub Pages manifest. Defaults to `stable` when unset.
    */
   updates?: {
     channel?: 'stable' | 'beta' | 'alpha';

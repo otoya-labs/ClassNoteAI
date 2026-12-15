@@ -4,11 +4,11 @@
 
 **A desktop study companion for recording lectures, turning them into searchable notes, and asking questions with your own AI tools.**
 
-[![Release](https://img.shields.io/github/v/release/sklonely/ClassNoteAI)](https://github.com/sklonely/ClassNoteAI/releases/latest)
+[![Release](https://img.shields.io/github/v/release/otoya-labs/ClassNoteAI)](https://github.com/otoya-labs/ClassNoteAI/releases/latest)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-[Download](https://github.com/sklonely/ClassNoteAI/releases/latest) | [Landing Page](https://sklonely.github.io/ClassNoteAI/landing/) | [Contributing](CONTRIBUTING.md)
+[Download](https://github.com/otoya-labs/ClassNoteAI/releases/latest) | [Landing Page](https://otoya-labs.github.io/ClassNoteAI/landing/) | [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -32,7 +32,9 @@ ClassNote AI is built for real classrooms: live lectures, imported recordings, s
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/sklonely/ClassNoteAI/releases/latest).
+Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases/latest).
+
+**Upgrading from v0.6.0-alpha.7 through v0.7.1** — The repository move broke update checks on all three channels. Once a release includes the [updater fix](https://github.com/otoya-labs/ClassNoteAI/issues/206), download its installer from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases) and install it manually once. Reinstalling v0.7.1 will still use the old address.
 
 | Platform | Asset |
 |---|---|

@@ -49,7 +49,7 @@
         { "url": "https://api.groq.com/**" },
         { "url": "https://api.deepseek.com/**" },
         { "url": "https://models.github.ai/**" },
-        { "url": "https://github.com/sklonely/ClassNoteAI/**" },
+        { "url": "https://github.com/otoya-labs/ClassNoteAI/**" },
         { "url": "https://huggingface.co/**" },
         { "url": "https://*.huggingface.co/**" },
         { "url": "https://*.instructure.com/**" },
