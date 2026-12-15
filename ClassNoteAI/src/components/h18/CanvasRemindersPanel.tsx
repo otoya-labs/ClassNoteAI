@@ -183,7 +183,7 @@ export default function CanvasRemindersPanel({
                                 title="到「課程編輯」填這門課的 Canvas 公告 RSS URL"
                             >
                                 <span className={s.rowIcon}>＋</span>
-                                <span className={s.rowTitle}>公告 RSS (per-course)</span>
+                                <span className={s.rowTitle}>課程公告 RSS</span>
                                 <span className={s.rowMeta}>未設定 · 點此編輯</span>
                             </button>
                         )}

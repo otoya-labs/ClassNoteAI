@@ -15,6 +15,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { calendarDaysFrom } from '../../utils/calendarDate';
 import type { InboxItem } from './useAggregatedCanvasInbox';
 import {
     buildSnoozePresets,
@@ -40,7 +41,7 @@ export const TYPE_ICON: Record<InboxItem['type'], string> = {
 
 function formatWhen(item: InboxItem, now: number): string {
     const t = item.when.getTime();
-    const days = Math.round((t - now) / (1000 * 60 * 60 * 24));
+    const days = calendarDaysFrom(item.when, new Date(now));
     const mm = String(item.when.getMonth() + 1).padStart(2, '0');
     const dd = String(item.when.getDate()).padStart(2, '0');
     if (item.type === 'announcement') {
@@ -55,6 +56,7 @@ function formatWhen(item: InboxItem, now: number): string {
         return `${mm}/${dd}`;
     }
     if (days === 0) {
+        if (item.rawEvent?.isAllDay) return '今天 整天';
         const hh = String(item.when.getHours()).padStart(2, '0');
         const mi = String(item.when.getMinutes()).padStart(2, '0');
         return `今天 ${hh}:${mi}`;

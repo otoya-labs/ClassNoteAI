@@ -42,6 +42,7 @@ import { calendarDayKey } from '../../utils/calendarDate';
 import { groupSubsBySections } from './groupSubsBySections';
 import H18AudioPlayer from './H18AudioPlayer';
 import H18RecordingPage from './H18RecordingPage';
+import { LecturePdf, useLecturePdf } from './LecturePdf';
 import { LectureEditDialog } from './LectureEditDialog';
 import { RecoveryHintBanner } from './RecoveryHintBanner';
 import { useRecordingSession, fmtElapsed } from './useRecordingSession';
@@ -59,7 +60,6 @@ import {
     taskTrackerService,
     type TaskTrackerEntry,
 } from '../../services/taskTrackerService';
-import { recordingSessionService } from '../../services/recordingSessionService';
 import { H18EmptyState } from './H18EmptyState';
 import { RegenerateMenu, type RegenerateTarget } from './RegenerateMenu';
 import s from './H18ReviewPage.module.css';
@@ -104,6 +104,11 @@ export default function H18ReviewPage({
     onBack,
 }: H18ReviewPageProps) {
     const [lecture, setLecture] = useState<Lecture | null>(null);
+    const [pdfOpenFor, setPdfOpenFor] = useState<string>();
+    const { importing, pickPdf, pickedFile } = useLecturePdf(courseId, lectureId, 'review', updated => {
+        setLecture(updated);
+        setPdfOpenFor(lectureId);
+    });
     const [course, setCourse] = useState<Course | null>(null);
     const [subs, setSubs] = useState<Subtitle[]>([]);
     const [note, setNote] = useState<Note | null>(null);
@@ -468,30 +473,6 @@ export default function H18ReviewPage({
         void runSummary(newTaskId, lectureId, lecture?.title);
     };
 
-    // Phase 7 Sprint 2 (S2.10) — retry the stop-pipeline finalize when a
-    // lecture is in `failed` status (audio + subtitles best-effort
-    // preserved but summary / index didn't finish). Falls back to a
-    // mustFinalizeSync drain.
-    const handleRetryFinalize = () => {
-        // Best-effort: kick off a fresh summarize task; the singleton's
-        // mustFinalizeSync handles the lower-level pipeline retry.
-        void recordingSessionService.mustFinalizeSync().catch((err) => {
-            console.warn(
-                '[H18ReviewPage] mustFinalizeSync retry failed:',
-                err,
-            );
-        });
-        // Also kick a fresh summarize task — that's the most user-visible
-        // missing piece.
-        if (hasProvider && subs.length > 0) {
-            const newTaskId = taskTrackerService.start({
-                kind: 'summarize',
-                label: '重試摘要',
-                lectureId,
-            });
-            void runSummary(newTaskId, lectureId, lecture?.title);
-        }
-    };
 
     // Phase 7 S3c-2 (F1A + S7) — submit edits from LectureEditDialog.
     // Caller (the dialog) closes itself after the promise resolves. We
@@ -603,7 +584,10 @@ export default function H18ReviewPage({
 
     const examCount = (note?.qa_records?.length ?? 0) + examMarks.length;
 
+    const pdfPath = lecture.id === lectureId ? lecture.pdf_path : undefined;
+    const showPdf = !!pdfPath && (pdfOpenFor === lectureId || subs.length === 0);
     const startSeek = (sec: number) => {
+        if (subs.length > 0) setPdfOpenFor(undefined);
         // Each click is a new request, including replaying the same mark.
         setSeekTo({ seconds: sec });
         // open audio bar if user wants to hear it
@@ -688,8 +672,9 @@ export default function H18ReviewPage({
                         }}
                     >
                         <span aria-hidden>⟳</span>
-                        正在儲存課堂…
-                        {recState.stopPhase ? ` · ${recState.stopPhase}` : ''}
+                        {recMatchesLecture && recState.status === 'stopping'
+                            ? '正在儲存課堂…'
+                            : '這堂課尚未確認儲存完成，請檢查錄音和字幕。'}
                     </div>
                 )}
                 {/* Phase 7 S2.10 — lecture.status='failed' banner.
@@ -712,16 +697,17 @@ export default function H18ReviewPage({
                         }}
                     >
                         <span style={{ flex: 1 }}>
-                            ⚠ 此堂課儲存時發生錯誤。錄音已盡力保留，部分摘要 /
-                            索引可能需手動重試。
+                            ⚠ 此堂課儲存時發生錯誤。請檢查現有的錄音和字幕，部分內容可能缺失。
                         </span>
-                        <button
-                            type="button"
-                            onClick={handleRetryFinalize}
-                            className={s.editBtn}
-                        >
-                            重試
-                        </button>
+                        {hasProvider && subs.length > 0 && !summaryTaskRunning && (
+                            <button
+                                type="button"
+                                onClick={() => handleRegenerateSummary(['summary'])}
+                                className={s.editBtn}
+                            >
+                                重新生成摘要
+                            </button>
+                        )}
                     </div>
                 )}
                 <div className={s.heroTopRow}>
@@ -790,6 +776,7 @@ export default function H18ReviewPage({
                     <button
                         type="button"
                         className={s.heroEditBtn}
+                        disabled={importing}
                         onClick={() => setEditOpen(true)}
                         aria-label="編輯課堂"
                         title="編輯課堂（標題 / 日期 / 課程 / 關鍵字）"
@@ -802,10 +789,28 @@ export default function H18ReviewPage({
                         lecture.keywords ? `關鍵字：${lecture.keywords}` : null,
                         lecture.audio_path ? '🎙 音訊' : null,
                         lecture.video_path ? '🎬 影片' : null,
-                        lecture.pdf_path ? '📄 PDF' : null,
                     ]
                         .filter(Boolean)
-                        .join(' · ') || '—'}
+                        .join(' · ')}
+                    {pdfPath && subs.length > 0 && (
+                        <button
+                            type="button"
+                            className={s.cloudSetup}
+                            onClick={() => setPdfOpenFor(showPdf ? undefined : lectureId)}
+                        >
+                            {showPdf ? '返回逐字稿' : '閱讀 PDF'}
+                        </button>
+                    )}
+                    {lecture.status === 'completed' && (subs.length > 0 || pdfPath) && (
+                        <button
+                            type="button"
+                            className={s.cloudSetup}
+                            onClick={() => void pickPdf()}
+                            disabled={importing || editOpen}
+                        >
+                            {importing ? '匯入中…' : pdfPath ? '更換教材' : '匯入 PDF 教材'}
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -868,8 +873,18 @@ export default function H18ReviewPage({
                 />
 
                 {/* Transcript */}
+                {showPdf && pdfPath ? (
+                    <div className={s.pdfPane}>
+                        <LecturePdf
+                            key={`${lectureId}:${pdfPath}`}
+                            lectureId={lectureId}
+                            path={pdfPath}
+                            data={pickedFile?.path === pdfPath ? pickedFile.data : undefined}
+                        />
+                    </div>
+                ) : (
                 <div className={s.transcript} ref={transcriptRef}>
-                    <div className={s.transcriptControls}>
+                    {subs.length > 0 && <div className={s.transcriptControls}>
                         <span className={s.transcriptHead}>
                             完整逐字稿 · {paragraphs.length} 段 · {subs.length} 句
                         </span>
@@ -910,19 +925,21 @@ export default function H18ReviewPage({
                         >
                             {autoFollow ? '◉' : '○'} 自動跟隨
                         </button>
-                    </div>
+                    </div>}
 
                     {subs.length === 0 ? (
                         <div className={s.transcriptEmpty}>
                             <H18EmptyState
                                 icon={<FileText size={24} />}
-                                heading="這堂課還沒有內容"
-                                description="可以匯入投影片 / 影片，或開始錄音。錄音 + 轉錄完成後會自動出現在這裡。"
-                                cta={{
-                                    label: '匯入材料',
-                                    onClick: () => setEditOpen(true),
+                                heading="這堂課還沒有逐字稿"
+                                description={lecture.status === 'completed'
+                                    ? '可以連結 PDF 教材，或在「筆記」記下課堂重點。'
+                                    : '請先確認錄音已儲存。'}
+                                cta={lecture.status === 'completed' && !importing && !editOpen ? {
+                                    label: '匯入 PDF 教材',
+                                    onClick: () => void pickPdf(),
                                     variant: 'primary',
-                                }}
+                                } : undefined}
                             />
                         </div>
                     ) : grouping === 'para' ? (
@@ -1020,6 +1037,7 @@ export default function H18ReviewPage({
                             ))
                     )}
                 </div>
+                )}
 
                 {/* Transcript ↔ Right splitter */}
                 <div

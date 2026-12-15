@@ -1,9 +1,10 @@
 import * as pdfjsLib from 'pdfjs-dist';
 
-// 設置 worker
-// 注意：在 Vite 中使用 pdfjs-dist 需要正確設置 worker
-// 這裡使用 CDN 版本以避免構建問題，或者可以配置 vite 插件
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+// Use the same bundled worker as PDFViewer, including when offline.
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+    'pdfjs-dist/build/pdf.worker.min.mjs',
+    import.meta.url,
+).toString();
 
 export const pdfService = {
     /**

@@ -15,7 +15,8 @@
 
 import { chunkingService, TextChunk } from './chunkingService';
 import { embeddingStorageService, SearchResult } from './embeddingStorageService';
-import { generateLocalEmbedding, generateLocalEmbeddingsBatch } from './embeddingService';
+import { generateLocalEmbeddingsBatch } from './embeddingService';
+import type { Lecture } from '../types';
 import { chat as llmChat, chatStream as llmChatStream, translateForRetrieval } from './llm';
 import { remoteOcrService } from './remoteOcrService';
 // `pdfService` pulls in pdfjs-dist at module load, which needs the
@@ -37,6 +38,7 @@ async function getPdfService() {
 import { storageService } from './storageService';
 import { authService } from './authService';
 import { bm25Service, reciprocalRankFusion } from './bm25Service';
+import { queryEvidence } from './retrievalTerms';
 
 async function computeContentHash(bytes: ArrayBuffer | Uint8Array): Promise<string> {
     const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -68,190 +70,183 @@ export interface IndexingProgress {
     message: string;
 }
 
+type IndexResult = { chunksCount: number; success: boolean };
+type PdfPage = { pageNumber: number; text: string };
+type Progress = (progress: IndexingProgress) => void;
+
+// Store only a fingerprint, not a second copy of a private local path.
+function attachmentKey(id: string) {
+    return `lecture_indexed_attachment_${id}`;
+}
+
+async function attachmentFingerprint(path?: string) {
+    return path ? computeContentHash(new TextEncoder().encode(path)) : '';
+}
+
 class RAGService {
-    /**
-     * 為課堂建立索引 (分塊 + 嵌入)
-     */
-    public async indexLecture(
+    // PDF extraction may still be running when recording stops. Serialize
+    // source updates per lecture, including the read before atomic replace.
+    private readonly pendingIndexes = new Map<string, Promise<IndexResult>>();
+
+    private async visibleLecture(lectureId: string, owner: string) {
+        if (authService.getUserIdSegment() !== owner) throw new Error('帳號已切換');
+        // listLectures filters both the owning account and deleted courses.
+        const lecture = (await storageService.listLectures()).find(l => l.id === lectureId && !l.is_deleted);
+        if (!lecture || authService.getUserIdSegment() !== owner) throw new Error('無法存取這堂課');
+        return lecture;
+    }
+
+    private async queueIndex(
         lectureId: string,
-        pdfText: string | null,
-        transcriptText: string | null,
-        onProgress?: (progress: IndexingProgress) => void
-    ): Promise<{ chunksCount: number; success: boolean }> {
+        run: (owner: string, lecture: Lecture) => Promise<IndexResult>,
+    ): Promise<IndexResult> {
+        const owner = authService.getUserIdSegment();
+        const key = JSON.stringify([owner, lectureId]);
+        const pending = this.pendingIndexes.get(key);
+        const task = (async () => {
+            try {
+                if (pending) await pending;
+                return await run(owner, await this.visibleLecture(lectureId, owner));
+            } catch (error) {
+                console.error('[RAGService] 索引失敗:', error);
+                return { chunksCount: 0, success: false };
+            }
+        })();
+        this.pendingIndexes.set(key, task);
         try {
-            const allChunks: TextChunk[] = [];
-
-            // 階段 1: 文本分塊
-            onProgress?.({
-                stage: 'chunking',
-                current: 0,
-                total: 2,
-                message: '正在分割文本...',
-            });
-
-            if (pdfText && pdfText.trim().length > 0) {
-                const pdfChunks = chunkingService.chunkText(pdfText, lectureId, 'pdf', { minChunkSize: 1 });
-                allChunks.push(...pdfChunks);
-                console.log(`[RAGService] PDF 分塊完成: ${pdfChunks.length} 個 chunks`);
-            }
-
-            onProgress?.({
-                stage: 'chunking',
-                current: 1,
-                total: 2,
-                message: '正在分割轉錄文本...',
-            });
-
-            if (transcriptText && transcriptText.trim().length > 0) {
-                const transcriptChunks = chunkingService.chunkText(transcriptText, lectureId, 'transcript', { minChunkSize: 1 });
-                allChunks.push(...transcriptChunks);
-                console.log(`[RAGService] 轉錄分塊完成: ${transcriptChunks.length} 個 chunks`);
-            }
-
-            if (allChunks.length === 0) {
-                console.log('[RAGService] 沒有可索引的內容');
-                return { chunksCount: 0, success: true };
-            }
-
-            // 階段 2: 生成嵌入向量
-            onProgress?.({
-                stage: 'embedding',
-                current: 0,
-                total: allChunks.length,
-                message: '正在生成嵌入向量...',
-            });
-
-            const texts = allChunks.map(c => c.text);
-            // Batch-embed in groups of 16 chunks. Batch-size hand-picked:
-            // small enough that the padded attention tensor stays within
-            // CPU L2 (16 × 512 tokens × 768 hidden = 6 MB f32), large
-            // enough to amortize the per-call overhead that was eating
-            // 70% of wall time before batching (tokenizer lock acquire
-            // + Tauri IPC serialize/deserialize × 100 chunks).
-            // v0.6.0: 16 → 32. BGE-small-en-v1.5 is ~33M params; a
-            // batch of 32 at seq_len 512 costs ~120 MB of activation
-            // memory, well within a desktop's headroom. Cuts wall time
-            // for a 70-min lecture's ~200 chunks from ~13 batches to
-            // ~7, and the embedding model's per-call Tauri IPC overhead
-            // halves accordingly.
-            const BATCH = 32;
-            const embeddings: number[][] = [];
-            for (let i = 0; i < texts.length; i += BATCH) {
-                const slice = texts.slice(i, i + BATCH);
-                const vecs = await generateLocalEmbeddingsBatch(slice);
-                embeddings.push(...vecs);
-                onProgress?.({
-                    stage: 'embedding',
-                    current: Math.min(i + BATCH, texts.length),
-                    total: texts.length,
-                    message: `生成嵌入向量 (${Math.min(i + BATCH, texts.length)}/${texts.length})`,
-                });
-            }
-
-            // 階段 3: 存儲到數據庫
-            onProgress?.({
-                stage: 'storing',
-                current: 0,
-                total: 1,
-                message: '正在存儲索引...',
-            });
-
-            // Atomicity: a single Rust-side transaction that deletes the old
-            // lecture embeddings AND inserts the new ones. Prior version did
-            // a JS-side delete-then-store; a failure in storeEmbeddings left
-            // the user with NO index at all (old deleted, new aborted) and
-            // the bug surfaced as a silent zero-embedding state (hasEmbeddings
-            // returned true from the new partial write, but retrieval was
-            // incomplete). See audit note F-4 in docs/follow-ups.
-            await embeddingStorageService.replaceEmbeddingsForLecture(lectureId, allChunks, embeddings);
-            // Keep the BM25 side in sync — dense embeddings and BM25 index
-            // must always describe the same chunk set for RRF fusion to
-            // produce sensible results.
-            bm25Service.invalidate(lectureId);
-
-            onProgress?.({
-                stage: 'storing',
-                current: 1,
-                total: 1,
-                message: '索引完成',
-            });
-
-            console.log(`[RAGService] 課堂 ${lectureId} 索引完成: ${allChunks.length} 個 chunks`);
-            return { chunksCount: allChunks.length, success: true };
-        } catch (error) {
-            console.error('[RAGService] 索引失敗:', error);
-            return { chunksCount: 0, success: false };
+            return await task;
+        } finally {
+            if (this.pendingIndexes.get(key) === task) this.pendingIndexes.delete(key);
         }
     }
 
-    /**
-     * Page-aware variant of indexLecture. Unlike the plain version
-     * above which chunks a flat pdfText string (losing pageNumber),
-     * this one chunks each page separately via chunkPdfByPages so
-     * every resulting chunk carries its source page. Auto-Follow
-     * alignment derives per-page embeddings by grouping on that
-     * field, so without it the whole slide-following feature is
-     * silently broken.
-     */
-    public async indexLectureFromPages(
+    /** null leaves a source unchanged. An explicit empty string removes its chunks. */
+    public indexLecture(
         lectureId: string,
-        pages: { pageNumber: number; text: string }[],
+        pdfText: string | null,
         transcriptText: string | null,
-        onProgress?: (progress: IndexingProgress) => void
-    ): Promise<{ chunksCount: number; success: boolean }> {
-        try {
-            const allChunks: TextChunk[] = [];
+        onProgress?: Progress,
+    ) {
+        return this.queueIndex(lectureId, (owner, lecture) =>
+            this.updateSources(owner, lecture, pdfText, transcriptText, onProgress));
+    }
 
-            onProgress?.({ stage: 'chunking', current: 0, total: 2, message: '正在分割 PDF 頁面...' });
-            if (pages.length > 0) {
-                const pdfChunks = chunkingService.chunkPdfByPages(pages, lectureId, { minChunkSize: 1 });
-                allChunks.push(...pdfChunks);
-                console.log(`[RAGService] PDF 分塊完成 (page-aware): ${pdfChunks.length} 個 chunks / ${pages.length} 頁`);
+    public indexLectureFromPages(
+        lectureId: string,
+        pages: PdfPage[],
+        transcriptText: string | null,
+        onProgress?: Progress,
+    ) {
+        return this.queueIndex(lectureId, (owner, lecture) =>
+            this.updateSources(owner, lecture, pages, transcriptText, onProgress));
+    }
+
+    /** Linking a file in the recorder never opts the user into remote OCR. */
+    public indexAttachedPdf(lectureId: string, path: string, bytes: ArrayBuffer, restored = false) {
+        // PDF.js transfers its buffer to a worker. Keep the viewer's bytes intact.
+        const data = bytes.slice(0);
+        return this.queueIndex(lectureId, async (owner, lecture) => {
+            if (lecture.pdf_path !== path) return { success: false, chunksCount: 0 };
+            const previous = await storageService.getSetting(attachmentKey(lectureId));
+            const changedFile = !!previous && previous !== await attachmentFingerprint(path);
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+            if (restored && !changedFile) {
+                const rows = await embeddingStorageService.getEmbeddingsByLecture(lectureId, false);
+                const saved = rows.filter(row => row.lectureId === lectureId && row.sourceType === 'pdf');
+                if (saved.length) return { success: true, chunksCount: saved.length };
             }
+            const pdf = await getPdfService();
+            const pages = (await pdf.extractAllPagesText(data))
+                .filter(p => p.text.trim()).map(p => ({ pageNumber: p.page, text: p.text }));
+            const result = await this.updateSources(owner, lecture, pages, null, undefined, '', changedFile);
+            // An image-only replacement must remove the previous PDF's
+            // searchable text, but must not be reported as a readable PDF.
+            return pages.length ? result : { success: false, chunksCount: 0 };
+        });
+    }
 
-            onProgress?.({ stage: 'chunking', current: 1, total: 2, message: '正在分割轉錄文本...' });
-            if (transcriptText && transcriptText.trim().length > 0) {
-                const transcriptChunks = chunkingService.chunkText(transcriptText, lectureId, 'transcript', { minChunkSize: 1 });
-                allChunks.push(...transcriptChunks);
-            }
-
-            if (allChunks.length === 0) {
-                return { chunksCount: 0, success: true };
-            }
-
-            onProgress?.({ stage: 'embedding', current: 0, total: allChunks.length, message: '正在生成嵌入向量...' });
-            // v0.6.0: 16 → 32. BGE-small-en-v1.5 is ~33M params; a
-            // batch of 32 at seq_len 512 costs ~120 MB of activation
-            // memory, well within a desktop's headroom. Cuts wall time
-            // for a 70-min lecture's ~200 chunks from ~13 batches to
-            // ~7, and the embedding model's per-call Tauri IPC overhead
-            // halves accordingly.
-            const BATCH = 32;
-            const texts = allChunks.map((c) => c.text);
-            const embeddings: number[][] = [];
-            for (let i = 0; i < texts.length; i += BATCH) {
-                const slice = texts.slice(i, i + BATCH);
-                const vecs = await generateLocalEmbeddingsBatch(slice);
-                embeddings.push(...vecs);
-                onProgress?.({
-                    stage: 'embedding',
-                    current: Math.min(i + BATCH, texts.length),
-                    total: texts.length,
-                    message: `生成嵌入向量 (${Math.min(i + BATCH, texts.length)}/${texts.length})`,
-                });
-            }
-
-            onProgress?.({ stage: 'storing', current: 0, total: 1, message: '正在存儲索引...' });
-            await embeddingStorageService.replaceEmbeddingsForLecture(lectureId, allChunks, embeddings);
-            bm25Service.invalidate(lectureId);
-            onProgress?.({ stage: 'storing', current: 1, total: 1, message: '索引完成' });
-
-            console.log(`[RAGService] 課堂 ${lectureId} page-aware 索引完成: ${allChunks.length} chunks`);
-            return { chunksCount: allChunks.length, success: true };
-        } catch (error) {
-            console.error('[RAGService] page-aware 索引失敗:', error);
-            return { chunksCount: 0, success: false };
+    private async updateSources(
+        owner: string,
+        lecture: Lecture,
+        pdf: string | PdfPage[] | null,
+        transcript: string | null,
+        onProgress?: Progress,
+        contentHash = '',
+        changedFile = false,
+    ): Promise<IndexResult> {
+        const lectureId = lecture.id;
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+        if (pdf === null && transcript === null) return { success: true, chunksCount: 0 };
+        const chunks: TextChunk[] = [];
+        onProgress?.({ stage: 'chunking', current: 0, total: 2, message: '正在分割 PDF 頁面...' });
+        if (Array.isArray(pdf)) {
+            chunks.push(...chunkingService.chunkPdfByPages(pdf, lectureId, { minChunkSize: 1 }));
+        } else if (pdf?.trim()) {
+            chunks.push(...chunkingService.chunkText(pdf, lectureId, 'pdf', { minChunkSize: 1 }));
         }
+        onProgress?.({ stage: 'chunking', current: 1, total: 2, message: '正在分割轉錄文本...' });
+        if (transcript?.trim()) {
+            chunks.push(...chunkingService.chunkText(transcript, lectureId, 'transcript', { minChunkSize: 1 }));
+        }
+
+        const changed = chunks.length;
+        const embeddings: number[][] = [];
+        const batch = 32;
+        for (let i = 0; i < changed; i += batch) {
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+            const texts = chunks.slice(i, i + batch).map(c => c.text);
+            try {
+                const vectors = await generateLocalEmbeddingsBatch(texts);
+                if (vectors.length !== texts.length) throw new Error('索引向量數量不符');
+                embeddings.push(...vectors);
+            } catch (error) {
+                // A newly linked handout replaces a different document.
+                // Keep the transcript, but never cite the previous file.
+                if (changedFile) await this.updateSources(owner, lecture, [], null);
+                throw error;
+            }
+            onProgress?.({
+                stage: 'embedding', current: embeddings.length, total: changed,
+                message: `生成嵌入向量 (${embeddings.length}/${changed})`,
+            });
+        }
+
+        const latest = await this.visibleLecture(lectureId, owner);
+        if (pdf !== null && latest.pdf_path !== lecture.pdf_path) throw new Error('教材已變更');
+        const fileFingerprint = await attachmentFingerprint(latest.pdf_path);
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+        if (pdf === null || transcript === null) {
+            // A standalone OCR import may have no associated path. Only
+            // discard PDF rows when a previously linked file was detached.
+            const priorPath = pdf === null ? await storageService.getSetting(attachmentKey(lectureId)) : null;
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+            const prior = await embeddingStorageService.getEmbeddingsByLecture(lectureId);
+            for (const row of prior) {
+                if (row.lectureId !== lectureId) continue;
+                if (row.sourceType === 'pdf' && (pdf !== null || (priorPath && priorPath !== fileFingerprint))) continue;
+                if (row.sourceType === 'transcript' && transcript !== null) continue;
+                chunks.push({
+                    id: row.id, lectureId, text: row.chunkText, sourceType: row.sourceType,
+                    position: row.position, pageNumber: row.pageNumber,
+                });
+                embeddings.push(row.embedding);
+            }
+        }
+
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+        onProgress?.({ stage: 'storing', current: 0, total: 1, message: '正在儲存索引...' });
+        await embeddingStorageService.replaceEmbeddingsForLecture(lectureId, chunks, embeddings);
+        bm25Service.invalidate(lectureId);
+        // A partial update invalidates the full OCR input fingerprint.
+        if (owner === authService.getUserIdSegment()) {
+            await Promise.all([
+                storageService.saveSetting(`lecture_content_hash_${lectureId}`, contentHash),
+                ...(pdf !== null
+                    ? [storageService.saveSetting(attachmentKey(lectureId), fileFingerprint)] : []),
+            ]);
+        }
+        onProgress?.({ stage: 'storing', current: 1, total: 1, message: '索引完成' });
+        return { chunksCount: changed, success: true };
     }
 
     /**
@@ -269,7 +264,8 @@ class RAGService {
         onProgress?: (progress: IndexingProgress) => void,
         forceRefresh: boolean = false // 是否強制刷新 (忽略緩存)
     ): Promise<{ chunksCount: number; success: boolean }> {
-        try {
+        return this.queueIndex(lectureId, async (owner, lecture) => {
+            if (!pdfData) return this.updateSources(owner, lecture, null, transcriptText, onProgress);
             // OCR decision tree. Settings → `ocr.mode` picks the
             // strategy; defaults to `auto` (remote preferred, pdfjs
             // fallback). Historical `local` values from the retired
@@ -282,9 +278,7 @@ class RAGService {
             type OcrBackend = { name: 'remote'; recognize: OcrRecognize } | null;
 
             const contentHashKey = `lecture_content_hash_${lectureId}`;
-            const pdfHash = pdfData
-                ? await computeContentHash(new Uint8Array(pdfData))
-                : 'no-pdf';
+            const pdfHash = await computeContentHash(new Uint8Array(pdfData));
             const contentHash = await computeContentHash(
                 new TextEncoder().encode(
                     JSON.stringify({
@@ -293,9 +287,7 @@ class RAGService {
                     }),
                 ),
             );
-            const persistContentHash = async () => {
-                await storageService.saveSetting(contentHashKey, contentHash);
-            };
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
 
             if (!forceRefresh) {
                 const storedHash = await storageService.getSetting(contentHashKey);
@@ -311,191 +303,117 @@ class RAGService {
 
             let backend: OcrBackend = null;
 
-            if (pdfData) {
-                const settings = await storageService.getAppSettings().catch(() => null);
-                const rawMode = settings?.ocr?.mode as string | undefined;
-                const mode = rawMode === 'local' ? 'off' : (rawMode ?? 'auto');
+            const settings = await storageService.getAppSettings().catch(() => null);
+            const rawMode = settings?.ocr?.mode as string | undefined;
+            const mode = rawMode === 'local' ? 'off' : (rawMode ?? 'auto');
 
-                if (mode !== 'off') {
-                    const remoteReady = await remoteOcrService.isAvailable();
-                    if (remoteReady) {
-                        backend = {
-                            name: 'remote',
-                            recognize: (pages, cb) =>
-                                remoteOcrService.recognizePages(pages, cb),
-                        };
-                    }
+            if (mode !== 'off') {
+                const remoteReady = await remoteOcrService.isAvailable();
+                if (remoteReady) {
+                    backend = {
+                        name: 'remote',
+                        recognize: (pages, cb) =>
+                            remoteOcrService.recognizePages(pages, cb),
+                    };
                 }
-
-                if (!backend) {
-                    // pdfjs-only fallback. Either OCR is off, or no
-                    // remote vision provider is ready.
-                    const reason = mode === 'off'
-                        ? '已停用 OCR，改用 PDF 文字提取'
-                        : '未偵測到可用 OCR，改用 PDF 文字提取';
-                    console.warn(`[RAGService] ${reason}`);
-                    onProgress?.({
-                        stage: 'chunking',
-                        current: 0,
-                        total: 1,
-                        message: reason,
-                    });
-                    // Per-page extraction instead of one flat string so
-                    // chunks keep pageNumber metadata. Auto-Follow later
-                    // derives page-level embeddings by grouping on that
-                    // field -- without it, the PDF index is unusable for
-                    // slide alignment.
-                    const pdfSvc = await getPdfService();
-                    const pagesText = await pdfSvc.extractAllPagesText(pdfData.slice(0));
-                    const indexResult = await this.indexLectureFromPages(
-                        lectureId,
-                        pagesText.filter((p) => p.text.trim().length > 0).map((p) => ({ pageNumber: p.page, text: p.text })),
-                        transcriptText,
-                        onProgress,
-                    );
-                    if (indexResult.success) {
-                        await persistContentHash();
-                    }
-                    return indexResult;
-                }
-                console.log(`[RAGService] Using OCR backend: ${backend.name}`);
             }
 
-            const allChunks: TextChunk[] = [];
-
-            // 階段 1: OCR 識別 PDF 頁面
-            if (pdfData) {
+            if (!backend) {
+                // pdfjs-only fallback. Either OCR is off, or no
+                // remote vision provider is ready.
+                const reason = mode === 'off'
+                    ? '已停用 OCR，改用 PDF 文字提取'
+                    : '未偵測到可用 OCR，改用 PDF 文字提取';
+                console.warn(`[RAGService] ${reason}`);
                 onProgress?.({
                     stage: 'chunking',
                     current: 0,
                     total: 1,
-                    message: '正在將 PDF 轉換為圖片...',
+                    message: reason,
                 });
-
-                // 複製 pdfData 避免 buffer detached 問題
-                const pdfDataCopy = pdfData.slice(0);
-
-                // 將 PDF 轉換為圖片 (使用 scale 3.0 獲得高解析度，約 216 DPI)
-                const { pdfToImageService } = await import('./pdfToImageService');
-                const pageImages = await pdfToImageService.renderPages(
-                    pdfDataCopy,
-                    undefined,
-                    3.0, // Scale 3.0 for better OCR accuracy
-                    (current, total) => {
-                        onProgress?.({
-                            stage: 'chunking',
-                            current,
-                            total: total * 2, // PDF 轉圖片 + OCR 兩階段
-                            message: `渲染頁面 ${current}/${total}...`,
-                        });
-                    }
+                // Per-page extraction instead of one flat string so
+                // chunks keep pageNumber metadata. Auto-Follow later
+                // derives page-level embeddings by grouping on that
+                // field -- without it, the PDF index is unusable for
+                // slide alignment.
+                const pdfSvc = await getPdfService();
+                const pagesText = await pdfSvc.extractAllPagesText(pdfData.slice(0));
+                if (!pagesText.length) return { chunksCount: 0, success: false };
+                return this.updateSources(
+                    owner, lecture, pagesText.map(p => ({ pageNumber: p.page, text: p.text })),
+                    transcriptText, onProgress, contentHash,
                 );
-
-                // OCR 識別 — dispatch via the selected backend (remote
-                // LLM vision). Progress label mentions the path so users
-                // can tell when pages are being sent to the provider.
-                if (!backend) {
-                    throw new Error('OCR backend not selected');
-                }
-                const backendLabel = '雲端';
-                const ocrResults = await backend.recognize(
-                    pageImages,
-                    (current, total) => {
-                        onProgress?.({
-                            stage: 'chunking',
-                            current: pageImages.length + current,
-                            total: pageImages.length + total,
-                            message: `OCR 識別頁面 ${current}/${total}（${backendLabel}）...`,
-                        });
-                    },
-                );
-
-                // 分塊處理 OCR 結果
-                const pages: { pageNumber: number; text: string }[] = [];
-                for (const result of ocrResults) {
-                    let pageText = result.text;
-
-                    // 如果 OCR 失敗，嘗試使用 PDF.js 提取文本 (Fallback)
-                    if (!result.success || !pageText) {
-                        console.warn(`[RAGService] 頁面 ${result.pageNumber} OCR 失敗，嘗試使用 PDF.js 提取文本...`);
-                        try {
-                            // 再次複製 pdfData 以避免 detached
-                            const pdfDataForFallback = pdfData.slice(0);
-                            pageText = await pdfToImageService.extractText(pdfDataForFallback, result.pageNumber);
-                            console.log(`[RAGService] 頁面 ${result.pageNumber} PDF.js 提取成功 (${pageText.length} 字)`);
-                        } catch (fallbackError) {
-                            console.error(`[RAGService] 頁面 ${result.pageNumber} PDF.js 提取失敗:`, fallbackError);
-                            continue; // 如果都失敗，跳過此頁
-                        }
-                    }
-
-                    if (pageText?.trim()) pages.push({ pageNumber: result.pageNumber, text: pageText });
-                }
-                // The storage layer reads chunk.pageNumber, not metadata.
-                // Page-aware chunking also avoids duplicate ids across pages.
-                allChunks.push(...chunkingService.chunkPdfByPages(pages, lectureId, { minChunkSize: 1 }));
-
-                console.log(`[RAGService] OCR PDF 分塊完成: ${allChunks.length} 個 chunks (${pageImages.length} 頁)`);
             }
+            console.log(`[RAGService] Using OCR backend: ${backend.name}`);
 
-            // 階段 2: 處理轉錄文本 (與原邏輯相同)
-            if (transcriptText && transcriptText.trim().length > 0) {
-                onProgress?.({
-                    stage: 'chunking',
-                    current: 1,
-                    total: 2,
-                    message: '正在分割轉錄文本...',
-                });
-
-                const transcriptChunks = chunkingService.chunkText(transcriptText, lectureId, 'transcript', { minChunkSize: 1 });
-                allChunks.push(...transcriptChunks);
-                console.log(`[RAGService] 轉錄分塊完成: ${transcriptChunks.length} 個 chunks`);
-            }
-
-            if (allChunks.length === 0) {
-                console.warn('[RAGService] 沒有內容可索引');
-                return { chunksCount: 0, success: false };
-            }
-
-            // 階段 3: 生成嵌入向量
-            const embeddings: number[][] = [];
-
-            for (let i = 0; i < allChunks.length; i++) {
-                onProgress?.({
-                    stage: 'embedding',
-                    current: i + 1,
-                    total: allChunks.length,
-                    message: `生成嵌入向量 ${i + 1}/${allChunks.length}...`,
-                });
-
-                const embedding = await generateLocalEmbedding(allChunks[i].text);
-                embeddings.push(embedding);
-            }
-
-            // 階段 4: 存儲 — atomic replace so a crash here doesn't leave
-            // the lecture with zero embeddings (the delete-then-store bug
-            // from the audit). Either the new index lands or the old
-            // index stays intact.
-            await embeddingStorageService.replaceEmbeddingsForLecture(lectureId, allChunks, embeddings);
-            // Keep the BM25 side in sync — dense embeddings and BM25 index
-            // must always describe the same chunk set for RRF fusion to
-            // produce sensible results.
-            bm25Service.invalidate(lectureId);
-            await persistContentHash();
-
+            // 階段 1: OCR 識別 PDF 頁面
             onProgress?.({
-                stage: 'storing',
-                current: 1,
+                stage: 'chunking',
+                current: 0,
                 total: 1,
-                message: 'OCR 索引完成',
+                message: '正在將 PDF 轉換為圖片...',
             });
 
-            console.log(`[RAGService] 課堂 ${lectureId} OCR 索引完成: ${allChunks.length} 個 chunks`);
-            return { chunksCount: allChunks.length, success: true };
-        } catch (error) {
-            console.error('[RAGService] OCR 索引失敗:', error);
-            return { chunksCount: 0, success: false };
-        }
+            // 複製 pdfData 避免 buffer detached 問題
+            const pdfDataCopy = pdfData.slice(0);
+
+            // 將 PDF 轉換為圖片 (使用 scale 3.0 獲得高解析度，約 216 DPI)
+            const { pdfToImageService } = await import('./pdfToImageService');
+            const pageImages = await pdfToImageService.renderPages(
+                pdfDataCopy,
+                undefined,
+                3.0, // Scale 3.0 for better OCR accuracy
+                (current, total) => {
+                    onProgress?.({
+                        stage: 'chunking',
+                        current,
+                        total: total * 2, // PDF 轉圖片 + OCR 兩階段
+                        message: `渲染頁面 ${current}/${total}...`,
+                    });
+                }
+            );
+
+            // OCR 識別 — dispatch via the selected backend (remote
+            // LLM vision). Progress label mentions the path so users
+            // can tell when pages are being sent to the provider.
+            const backendLabel = '雲端';
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+            const ocrResults = await backend.recognize(
+                pageImages,
+                (current, total) => {
+                    onProgress?.({
+                        stage: 'chunking',
+                        current: pageImages.length + current,
+                        total: pageImages.length + total,
+                        message: `OCR 識別頁面 ${current}/${total}（${backendLabel}）...`,
+                    });
+                },
+            );
+
+            // 分塊處理 OCR 結果
+            const pages: { pageNumber: number; text: string }[] = [];
+            for (const result of ocrResults) {
+                let pageText = result.text;
+
+                // 如果 OCR 失敗，嘗試使用 PDF.js 提取文本 (Fallback)
+                if (!result.success || !pageText) {
+                    console.warn(`[RAGService] 頁面 ${result.pageNumber} OCR 失敗，嘗試使用 PDF.js 提取文本...`);
+                    try {
+                        // 再次複製 pdfData 以避免 detached
+                        const pdfDataForFallback = pdfData.slice(0);
+                        pageText = await pdfToImageService.extractText(pdfDataForFallback, result.pageNumber);
+                        console.log(`[RAGService] 頁面 ${result.pageNumber} PDF.js 提取成功 (${pageText.length} 字)`);
+                    } catch (fallbackError) {
+                        console.error(`[RAGService] 頁面 ${result.pageNumber} PDF.js 提取失敗:`, fallbackError);
+                        continue; // 如果都失敗，跳過此頁
+                    }
+                }
+
+                if (pageText?.trim()) pages.push({ pageNumber: result.pageNumber, text: pageText });
+            }
+            if (!pages.length) return { chunksCount: 0, success: false };
+            return this.updateSources(owner, lecture, pages, transcriptText, onProgress, contentHash);
+        });
     }
 
     public retrieveContext(query: string, lectureId: string, topK = 5, currentPage?: number) {
@@ -533,20 +451,33 @@ class RAGService {
             const translated = await translateForRetrieval(question, 'en').catch(() => question);
             if (translated?.trim() && translated.trim() !== question) forms.push(translated.trim());
         }
+        // A single vector can lose the second subject of a comparison.
+        // Search each side independently without another provider call.
+        const comparison = forms[forms.length - 1].match(
+            /^(?:compare|contrast|(?:what(?:'s| is) the )?difference between)\s+(.+?)\s+(?:with|and|vs\.?)\s+(.+?)[?.]?$/i,
+        );
+        if (comparison) forms.push(comparison[1], comparison[2]);
         if (owner !== authService.getUserIdSegment()) return empty;
 
         const fanout = topK * 4;
         const rankings: string[][] = [];
         const byId = new Map<string, SearchResult>();
         const valid = (hit: SearchResult) => titles.has(hit.chunk.lectureId) && !!hit.chunk.chunkText.trim();
+        let succeeded = false;
         const dense = await Promise.all(forms.map(form =>
             ('lectureId' in scope
                 ? embeddingStorageService.semanticSearch(scope.lectureId, form, fanout, scope.currentPage)
                 : embeddingStorageService.semanticSearchByCourse(form, scope.courseId, fanout)
-            ).catch(() => []),
+            ).then(hits => { succeeded = true; return hits; }).catch(() => []),
         ));
-        for (const hits of dense) {
-            const relevant = hits.filter(hit => valid(hit) && hit.similarity >= RAGService.RELEVANCE_THRESHOLD);
+        for (const [i, hits] of dense.entries()) {
+            const relevant = hits.filter(hit => {
+                if (!valid(hit) || hit.similarity < RAGService.RELEVANCE_THRESHOLD) return false;
+                // Raw CJK vectors from an English encoder often agree only
+                // on the script. A weak semantic hit also needs corroboration.
+                return (!containsCJK(forms[i]) && /[a-z]{2}/i.test(hit.chunk.chunkText) && hit.similarity >= 0.70)
+                    || queryEvidence(forms[i], hit.chunk.chunkText, hit.similarity);
+            });
             rankings.push(relevant.map(hit => hit.chunk.id));
             for (const hit of relevant) {
                 const prev = byId.get(hit.chunk.id);
@@ -554,19 +485,28 @@ class RAGService {
             }
         }
 
-        // Preserve keyword search when the local embedding model cannot
-        // load. Only scan a whole course when its native search has no hits.
-        if ('lectureId' in scope || !byId.size) {
-            for (const form of forms) {
-                const sparse = (await Promise.all(visible.map(l =>
-                    bm25Service.search(l.id, form, fanout).catch(() => []),
-                ))).flat().sort((a, b) => b.score - a.score).slice(0, fanout);
-                rankings.push(sparse.map(hit => hit.chunkId));
-                for (const hit of sparse) {
-                    // A lexical hit has no measured cosine similarity.
-                    const match = { chunk: hit.chunk, similarity: 0 };
-                    if (valid(match) && !byId.has(hit.chunkId)) byId.set(hit.chunkId, match);
+        // Do not let an unrelated dense match suppress a code or name from
+        // a different lecture. Fetch only text for lexical search and bound
+        // concurrent IPC calls on large courses.
+        const sparseByForm = forms.map(() => [] as Awaited<ReturnType<typeof bm25Service.search>>);
+        for (let offset = 0; offset < visible.length; offset += 4) {
+            if (owner !== authService.getUserIdSegment()) return empty;
+            await Promise.all(visible.slice(offset, offset + 4).map(async lecture => {
+                for (const [i, form] of forms.entries()) {
+                    try {
+                        const hits = await bm25Service.search(lecture.id, form, fanout);
+                        succeeded = true;
+                        sparseByForm[i].push(...hits);
+                    } catch { /* semantic hits are still useful */ }
                 }
+            }));
+        }
+        for (const hits of sparseByForm) {
+            const sparse = hits.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId)).slice(0, fanout);
+            rankings.push(sparse.map(hit => hit.chunkId));
+            for (const hit of sparse) {
+                const match = { chunk: hit.chunk, similarity: 0 };
+                if (valid(match) && !byId.has(hit.chunkId)) byId.set(hit.chunkId, match);
             }
         }
 
@@ -574,9 +514,11 @@ class RAGService {
         if ('lectureId' in scope && scope.currentPage && scope.currentPage > 0) {
             const pages = await embeddingStorageService.getChunksByPage(scope.lectureId, scope.currentPage).catch(() => []);
             for (const chunk of pages) {
-                const hit = { chunk, similarity: 1 };
+                const hit = byId.get(chunk.id) ?? { chunk, similarity: 0 };
                 if (valid(hit) && chunk.sourceType === 'pdf' && chunk.pageNumber === scope.currentPage) {
                     ordered.set(chunk.id, hit);
+                    // Keep room for the queried passage from other pages.
+                    break;
                 }
             }
         }
@@ -586,6 +528,7 @@ class RAGService {
         }
 
         if (owner !== authService.getUserIdSegment()) return empty;
+        if (!succeeded && !ordered.size) throw new Error('目前無法讀取課堂索引。');
         const chunks = [...ordered.values()].slice(0, topK).map(({ chunk, similarity }) => ({
             similarity,
             chunk: { ...chunk, embedding: [], lectureTitle: titles.get(chunk.lectureId) },

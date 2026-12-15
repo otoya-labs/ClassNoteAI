@@ -23,6 +23,8 @@
  */
 
 import { formatRelativeTime } from '../utils/subtitleTimestamp';
+import type { Section, QARecord, ActionItem } from '../types';
+import type { ExamMark } from './examMarksStore';
 
 /** A subtitle row reduced to the bits we need for export. */
 export interface ExportSubtitle {
@@ -49,7 +51,11 @@ export interface ExportLectureMeta {
 /** Note payload used by the Markdown summary + sections blocks. */
 export interface ExportNote {
     summary?: string;
-    sections?: Array<{ heading: string; bullets: string[] }>;
+    sections?: Array<Section | { heading: string; bullets: string[] }>;
+    qa_records?: QARecord[];
+    action_items?: ActionItem[];
+    personalNotes?: string;
+    marks?: ExamMark[];
 }
 
 /** SRT export options. */
@@ -144,6 +150,17 @@ export function exportLectureMarkdown(
     }
     lines.push('');
 
+    if (note.personalNotes?.trim()) {
+        lines.push('## 我的筆記', '', note.personalNotes.trim(), '');
+    }
+    if (note.marks?.length) {
+        lines.push('## 考點', '');
+        for (const mark of note.marks) {
+            lines.push(`- [${formatRelativeTime(mark.elapsedSec)}] ${mark.label || '考點'} ${mark.text}`.trimEnd());
+        }
+        lines.push('');
+    }
+
     // ----- Summary -----
     if (note.summary) {
         lines.push('## 摘要');
@@ -157,12 +174,31 @@ export function exportLectureMarkdown(
         lines.push('## 章節');
         lines.push('');
         for (const sec of note.sections) {
-            lines.push(`### ${sec.heading}`);
-            for (const b of sec.bullets) {
+            if ('title' in sec) {
+                lines.push(`### [${formatRelativeTime(sec.timestamp)}] ${sec.title}`);
+                if (sec.content) lines.push('', sec.content, '');
+            } else {
+                lines.push(`### ${sec.heading}`);
+            }
+            for (const b of sec.bullets ?? []) {
                 lines.push(`- ${b}`);
             }
             lines.push('');
         }
+    }
+
+    if (note.qa_records?.length) {
+        lines.push('## 課堂問答', '');
+        for (const qa of note.qa_records) {
+            lines.push(`### ${qa.question}`, '', qa.answer, '');
+        }
+    }
+    if (note.action_items?.length) {
+        lines.push('## 待辦事項', '');
+        for (const item of note.action_items) {
+            lines.push(`- [ ] ${item.description}${item.due_date ? '（' + item.due_date + '）' : ''}`);
+        }
+        lines.push('');
     }
 
     // ----- Bilingual transcript -----
@@ -199,32 +235,37 @@ export async function exportLecture(
     const lecture = await storageService.getLecture(lectureId);
     if (!lecture) throw new Error(`Lecture ${lectureId} not found`);
 
-    const subtitles = ((await storageService.getSubtitles?.(lectureId)) ??
-        []) as ExportSubtitle[];
-    const note =
-        format === 'md'
-            ? ((await storageService.getNote?.(lectureId)) as ExportNote | null)
-            : null;
-
+    const subtitles = (await storageService.getSubtitles(lectureId)).map(row => ({
+        timestamp: row.timestamp,
+        text_en: row.fine_text || row.text_en,
+        text_zh: row.fine_translation || row.text_zh,
+    })).filter(row => row.text_en?.trim() || row.text_zh?.trim())
+        .sort((a, b) => a.timestamp - b.timestamp);
     let content: string;
     let suggestedName: string;
+    const safeName = lecture.title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').trim().slice(0, 120) || 'Lecture';
 
     if (format === 'srt') {
+        if (!subtitles.length) throw new Error('這堂課還沒有可匯出的字幕。');
         content = exportLectureSRT(subtitles);
-        suggestedName = `${lecture.title}.srt`;
+        suggestedName = `${safeName}.srt`;
     } else {
-        // Spread `lecture` first so explicitly-set fields (id, title) on the
-        // left override any same-named fields on the lecture row.
+        const { loadUserNotes } = await import('../components/h18/userNotesStore');
+        const { getExamMarks } = await import('./examMarksStore');
+        const note = await storageService.getNote(lectureId);
+        const course = lecture.course_id ? await storageService.getCourse(lecture.course_id) : null;
         content = exportLectureMarkdown(
             {
-                ...(lecture as Partial<ExportLectureMeta>),
+                date: lecture.date,
+                duration: lecture.duration,
+                courseName: course?.title,
                 id: lectureId,
                 title: lecture.title,
             },
-            note ?? {},
+            { ...note, personalNotes: loadUserNotes(lectureId), marks: getExamMarks(lectureId) },
             subtitles,
         );
-        suggestedName = `${lecture.title}.md`;
+        suggestedName = `${safeName}.md`;
     }
 
     const { save } = await import('@tauri-apps/plugin-dialog');

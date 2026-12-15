@@ -19,8 +19,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { readFile } from '@tauri-apps/plugin-fs';
+import { readFile, writeFile } from '@tauri-apps/plugin-fs';
+vi.mock('@tauri-apps/api/path', () => ({
+    appDataDir: async () => 'D:/test-profile',
+    join: async (...parts: string[]) => parts.join('/'),
+}));
 import { makeAppSettings } from '../../../test/h18-fixtures';
+import { ragService } from '../../../services/ragService';
+
+vi.mock('../../../services/ragService', () => ({
+    ragService: { indexAttachedPdf: vi.fn(async () => ({ success: true, chunksCount: 1 })) },
+}));
 
 // ─── Module mocks (must be declared before importing component) ──
 const mockRecorderInstance = {
@@ -345,8 +354,13 @@ describe('H18RecordingPage — layout, materials and live captions', () => {
         fireEvent.click(screen.getByRole('button', { name: '選擇 PDF' }));
         expect(await screen.findByText('PDF bytes 3')).toBeInTheDocument();
         expect(readFile).toHaveBeenCalledWith('D:/Documents/lesson.pdf');
+        const path = expect.stringMatching(/^D:\/test-profile\/lecture-pdfs\/[^/]+\/lesson\.pdf$/);
+        expect(writeFile).toHaveBeenCalledWith(path, new Uint8Array([1, 2, 3]), { createNew: true });
+        expect(ragService.indexAttachedPdf).toHaveBeenCalledWith(
+            'L1', path, new Uint8Array([1, 2, 3]).buffer,
+        );
         expect(storageService.saveLecture).toHaveBeenCalledWith(expect.objectContaining({
-            id: 'L1', pdf_path: 'D:/Documents/lesson.pdf', duration: 72, audio_path: 'saved.wav',
+            id: 'L1', pdf_path: path, duration: 72, audio_path: 'saved.wav',
         }));
         const viewer = screen.getByText('PDF bytes 3');
         fireEvent.click(screen.getByRole('button', { name: '字幕專注' }));
@@ -374,6 +388,18 @@ describe('H18RecordingPage — layout, materials and live captions', () => {
         expect(storageService.saveLecture).not.toHaveBeenCalled();
     });
 
+    it('checks whether a restored PDF is missing its local index without relinking the lecture', async () => {
+        const lecture = await storageService.getLecture('L1');
+        vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...lecture!, pdf_path: 'D:/notes.pdf' });
+        vi.mocked(readFile).mockResolvedValueOnce(new Uint8Array([8, 9]));
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        expect(await screen.findByText('PDF bytes 2')).toBeInTheDocument();
+        expect(ragService.indexAttachedPdf).toHaveBeenCalledWith(
+            'L1', 'D:/notes.pdf', new Uint8Array([8, 9]).buffer, true,
+        );
+        expect(storageService.saveLecture).not.toHaveBeenCalled();
+    });
+
     it('offers to reselect a linked PDF after a file grant expires', async () => {
         const lecture = await storageService.getLecture('L1');
         vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...lecture!, pdf_path: 'D:/notes.pdf' });
@@ -381,6 +407,7 @@ describe('H18RecordingPage — layout, materials and live captions', () => {
         vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(null);
         render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
         expect(await screen.findByText(/無法讀取原始檔案/)).toBeInTheDocument();
+        expect(ragService.indexAttachedPdf).not.toHaveBeenCalled();
         expect(screen.getByRole('button', { name: '更換教材' })).toBeEnabled();
         expect(storageService.saveLecture).not.toHaveBeenCalled();
     });

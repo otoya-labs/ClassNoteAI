@@ -105,12 +105,8 @@ class AuthService {
     }
 
     public async register(username: string, serverUrl?: string): Promise<void> {
-        // 1. Local Registration
-        try {
-            await invoke('register_local_user', { username });
-        } catch (error) {
-            console.error('Local registration failed:', error);
-        }
+        // A failed database write must leave the current account untouched.
+        await invoke('register_local_user', { username });
 
         const user: User = { username, isVerified: false };
         this.saveUser(user);
@@ -122,17 +118,11 @@ class AuthService {
     }
 
     public async login(username: string): Promise<boolean> {
-        try {
-            const isValid = await invoke('check_local_user', { username });
-            if (isValid) {
-                const user: User = { username, isVerified: false };
-                this.saveUser(user);
-                return true;
-            }
-        } catch (e) {
-            console.error(e);
-        }
-        return false;
+        // Only a missing account should trigger registration.
+        const exists = await invoke<boolean>('check_local_user', { username });
+        if (!exists) return false;
+        this.saveUser({ username, isVerified: false });
+        return true;
     }
 
     public async setCurrentUser(username: string) {

@@ -247,6 +247,7 @@ export default function CourseDetailPage({
     );
 
     const drafts = sortedLectures.filter((l) => l.status === 'draft');
+    const pending = sortedLectures.filter((l) => l.status === 'failed' || l.status === 'stopping');
     const completedCount = sortedLectures.filter((l) => l.status === 'completed').length;
     const inProgress = sortedLectures.find((l) => l.status === 'recording') ?? null;
 
@@ -402,7 +403,7 @@ export default function CourseDetailPage({
      * Click handler for "已過未錄" rows — creates a lecture record for
      * the slot (status=completed, date set to slot date so it sorts back
      * with the other completed lectures), then navigates to it. User can
-     * then drag-drop a recording / type notes there.
+     * then link a PDF or type notes there.
      *
      * Dedup: if a lecture already exists on the slot's date, jump to it
      * instead of creating a duplicate.
@@ -419,7 +420,7 @@ export default function CourseDetailPage({
         }
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
-        const cleanTitle = stripScheduleDatePrefix(slot.text) || `Lecture ${slot.index}`;
+        const cleanTitle = stripScheduleDatePrefix(slot.text) || `第 ${slot.index} 堂課`;
         try {
             await storageService.saveLecture({
                 id,
@@ -427,7 +428,7 @@ export default function CourseDetailPage({
                 title: cleanTitle,
                 date: slotIso,
                 duration: 0,
-                // 已過時間，建立成 completed → review 頁面接 import audio / notes
+                // 過去的課堂可直接進入複習頁，連結 PDF 或補寫筆記。
                 status: 'completed',
                 created_at: now,
                 updated_at: now,
@@ -503,7 +504,7 @@ export default function CourseDetailPage({
                             {schedule.length > 0 && (
                                 <span className={s.heroStatTotal}> / {schedule.length}</span>
                             )}
-                            <span> lectures</span>
+                            <span> 堂課</span>
                         </div>
                         <div className={s.heroStat}>
                             <b className={s.heroStatNum}>{totalRecorded(sortedLectures)}</b> 已錄
@@ -568,6 +569,7 @@ export default function CourseDetailPage({
                         </div>
                         <div className={s.lecturesSub}>
                             {completedCount} 已完成
+                            {pending.length > 0 ? ` · ${pending.length} 待確認儲存` : ''}
                             {inProgress ? ' · 1 進行中' : ''}
                             {schedule.length > sortedLectures.length
                                 ? ` · ${schedule.length - sortedLectures.length} 未開始`
@@ -589,6 +591,27 @@ export default function CourseDetailPage({
                                     >
                                         <span className={s.lectureRowTitle}>{lec.title}</span>
                                         <span className={s.lectureMeta}>{shortDateLabel(lec.date)} · 待錄音</span>
+                                    </button>
+                                ))}
+                            </div>
+                        </>
+                    )}
+
+                    {pending.length > 0 && (
+                        <>
+                            <div className={s.lecturesGroupHead}>待確認儲存 · {pending.length}</div>
+                            <div className={s.lecturesGroup}>
+                                {pending.map((lec) => (
+                                    <button
+                                        type="button"
+                                        key={lec.id}
+                                        className={s.lectureRow}
+                                        onClick={() => onSelectLecture(lec.id)}
+                                    >
+                                        <span className={s.lectureRowTitle}>{lec.title}</span>
+                                        <span className={s.lectureMeta}>
+                                            {shortDateLabel(lec.date)} · {lec.status === 'failed' ? '儲存失敗' : '尚未完成'}
+                                        </span>
                                     </button>
                                 ))}
                             </div>
@@ -651,7 +674,7 @@ export default function CourseDetailPage({
                                             key={`past-${slot.index}-${slot.text}`}
                                             className={`${s.lectureRow} ${s.scheduleRowPast}`}
                                             onClick={() => handleOpenPastSlot(slot)}
-                                            title="點開：建立這堂課的紀錄頁，可匯入錄音 / 寫筆記"
+                                            title="建立課堂紀錄，連結 PDF 或補寫筆記"
                                         >
                                             <span className={s.lectureCode}>
                                                 L{slot.index}
@@ -797,6 +820,9 @@ export default function CourseDetailPage({
                 <div className={s.rightHead}>這堂課的提醒</div>
                 <CanvasRemindersPanel
                     course={course}
+                    onOpenIntegrations={() => window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
+                        detail: { target: { kind: 'profile', tab: 'integrations' } },
+                    }))}
                     onPickEvent={(ev) =>
                         setCanvasPreview({ kind: 'event', data: ev })
                     }
@@ -808,7 +834,7 @@ export default function CourseDetailPage({
 
                 {keywords.length > 0 && (
                     <>
-                        <div className={s.rightHead}>關鍵字 · 常出現</div>
+                        <div className={s.rightHead}>課程關鍵字</div>
                         <div className={s.kwBox}>
                             {keywords.map((k) => (
                                 <span key={k} className={s.kw}>

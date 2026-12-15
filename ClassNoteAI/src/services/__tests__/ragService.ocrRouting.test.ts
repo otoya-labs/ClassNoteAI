@@ -65,6 +65,7 @@ vi.mock('../pdfService', () => ({
 vi.mock('../storageService', () => ({
     storageService: {
         getAppSettings: getAppSettingsMock,
+        listLectures: async () => [{ id: 'lecture-1' }, { id: 'lecture-legacy' }],
         getSetting: getSettingMock,
         saveSetting: saveSettingMock,
     },
@@ -156,7 +157,7 @@ describe('ragService.indexLectureWithOCR routing', () => {
         );
 
         generateLocalEmbeddingMock.mockResolvedValue([0.1, 0.2, 0.3]);
-        generateLocalEmbeddingsBatchMock.mockResolvedValue([[0.1, 0.2, 0.3]]);
+        generateLocalEmbeddingsBatchMock.mockImplementation(async (texts: string[]) => texts.map(() => [0.1, 0.2, 0.3]));
         invalidateMock.mockReturnValue(undefined);
     });
 
@@ -191,9 +192,6 @@ describe('ragService.indexLectureWithOCR routing', () => {
 
     it('falls back to PDF.js page extraction when remote OCR is unavailable', async () => {
         isAvailableMock.mockResolvedValueOnce(false);
-        const fallbackSpy = vi
-            .spyOn(ragService, 'indexLectureFromPages')
-            .mockResolvedValueOnce({ chunksCount: 1, success: true });
 
         const result = await ragService.indexLectureWithOCR(
             'lecture-1',
@@ -203,27 +201,24 @@ describe('ragService.indexLectureWithOCR routing', () => {
             true,
         );
 
-        expect(result).toEqual({ chunksCount: 1, success: true });
+        expect(result).toEqual({ chunksCount: 2, success: true });
         expect(isAvailableMock).toHaveBeenCalledTimes(1);
         expect(recognizePagesMock).not.toHaveBeenCalled();
         expect(renderPagesMock).not.toHaveBeenCalled();
         expect(extractAllPagesTextMock).toHaveBeenCalledTimes(1);
-        expect(fallbackSpy).toHaveBeenCalledWith(
+        expect(replaceEmbeddingsForLectureMock).toHaveBeenCalledWith(
             'lecture-1',
-            [{ pageNumber: 1, text: 'PDF.js page text' }],
-            'Transcript text',
-            undefined,
+            [
+                expect.objectContaining({ pageNumber: 1, text: 'PDF.js page text' }),
+                expect.objectContaining({ sourceType: 'transcript', text: 'Transcript text' }),
+            ],
+            [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]],
         );
-        expect(saveSettingMock).toHaveBeenCalledTimes(1);
-
-        fallbackSpy.mockRestore();
+        expect(saveSettingMock).toHaveBeenCalledWith('lecture_content_hash_lecture-1', expect.stringMatching(/^[a-f0-9]{64}$/));
     });
 
     it('treats historical local OCR mode as off and never probes remote OCR', async () => {
         getAppSettingsMock.mockResolvedValueOnce({ ocr: { mode: 'local' } });
-        const fallbackSpy = vi
-            .spyOn(ragService, 'indexLectureFromPages')
-            .mockResolvedValueOnce({ chunksCount: 1, success: true });
 
         const result = await ragService.indexLectureWithOCR(
             'lecture-legacy',
@@ -238,13 +233,10 @@ describe('ragService.indexLectureWithOCR routing', () => {
         expect(recognizePagesMock).not.toHaveBeenCalled();
         expect(renderPagesMock).not.toHaveBeenCalled();
         expect(extractAllPagesTextMock).toHaveBeenCalledTimes(1);
-        expect(fallbackSpy).toHaveBeenCalledWith(
+        expect(replaceEmbeddingsForLectureMock).toHaveBeenCalledWith(
             'lecture-legacy',
-            [{ pageNumber: 1, text: 'PDF.js page text' }],
-            null,
-            undefined,
+            [expect.objectContaining({ pageNumber: 1, text: 'PDF.js page text' })],
+            [[0.1, 0.2, 0.3]],
         );
-
-        fallbackSpy.mockRestore();
     });
 });

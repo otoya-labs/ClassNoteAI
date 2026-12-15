@@ -214,8 +214,7 @@ const FILTER_DEFS: FilterDef[] = [
         key: 'all',
         label: '待辦',
         emptyTitle: '沒有待處理',
-        emptyHint:
-            'Canvas 沒新公告也沒近期到期。\n自動每 60 秒會 refresh 一次。',
+        emptyHint: 'Canvas 沒有新的公告或近期到期的項目。',
     },
     {
         key: 'urgent',
@@ -483,7 +482,7 @@ export default function H18Inbox({
                 {/* Active filters — grouped by group bucket */}
                 {!isFlatList &&
                     GROUP_ORDER.filter(
-                        (g) => g !== 'later' && (grouped[g]?.length ?? 0) > 0,
+                        (g) => (grouped[g]?.length ?? 0) > 0,
                     ).map((g) => (
                         <div key={g}>
                             <div className={s.groupHead}>
