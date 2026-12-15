@@ -454,7 +454,7 @@ class RAGService {
         // A single vector can lose the second subject of a comparison.
         // Search each side independently without another provider call.
         const comparison = forms[forms.length - 1].match(
-            /^(?:compare|contrast|(?:what(?:'s| is) the )?difference between)\s+(.+?)\s+(?:with|and|vs\.?)\s+(.+?)[?.]?$/i,
+            /^(?:please\s+)?(?:compare|contrast|(?:what(?:'s| is) the )?difference between)\s+(.+?)\s+(?:with|and|vs\.?)\s+(.+?)[?.]?$/i,
         );
         if (comparison) forms.push(comparison[1], comparison[2]);
         if (owner !== authService.getUserIdSegment()) return empty;

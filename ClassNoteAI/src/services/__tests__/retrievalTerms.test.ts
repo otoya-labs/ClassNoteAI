@@ -17,6 +17,22 @@ describe('Search evidence and source boundaries', () => {
         expect(queryEvidence('Compare primary keys and foreign keys.', 'A foreign key links two tables.')).toBe(true);
     });
 
+    it('requires a matching subject as well as a clock reading for indirect time evidence', () => {
+        const slide = 'The hourly shuttle departs at 09:15.';
+        const transcript = 'The design review starts at 17:30.';
+        expect(queryEvidence('shuttle departure time', slide)).toBe(true);
+        expect(queryEvidence('time for reviewing', transcript)).toBe(true);
+        expect(queryEvidence('What time is the daily seminar?', 'Seminar starts at 8:30.')).toBe(true);
+        expect(queryEvidence('What time does the night shift start?', 'Nightly handover at 21:30.')).toBe(true);
+        expect(queryEvidence('time of nighttime support', 'Nightly handover at 21:30.')).toBe(true);
+        expect(queryEvidence('What is the difference between lecture time and exam time?',
+            'The difference between the two costs was small.')).toBe(false);
+        expect(queryEvidence('the time of the exam', slide, .63)).toBe(false);
+        expect(queryEvidence('the time of designing', 'Design section 30:72', .62)).toBe(false);
+        expect(queryEvidence('clock time', 'The time is 12:30.')).toBe(false);
+        expect(queryEvidence('exam time', 'Exam examples 24:00 and 12:62.')).toBe(false);
+    });
+
     it('preserves offsets, short pages, the last words, and unpunctuated spans within the window', () => {
         const input = '[PAGE:1]Hi[PAGE:2]' + 'Unit A. Unit B. '.repeat(20) + '資料'.repeat(300) + ' End.';
         const chunks = chunkingService.chunkText(input, 'lecture', 'pdf', { chunkSize: 128, chunkOverlap: 16 });
