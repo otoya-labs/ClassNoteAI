@@ -7,7 +7,7 @@
  *   2. Calendar feed — iCalendar (.ics), **per-user 全域**
  *      `https://canvas.{tenant}/feeds/calendars/user_xxx.ics`
  *
- * 不裝 RSS / iCal 套件。Atom 用 regex（Canvas 的 Atom 結構很穩定）；
+ * Atom 用 DOMParser 讀取 XML；
  * iCal 用 RFC 5545 line unfolding + key:value parser，純 string ops。
  *
  * Fetch 走 @tauri-apps/plugin-http 避開 webview CORS。
@@ -132,49 +132,41 @@ function stripHtmlToText(html: string): string {
 
 /* ════════════════════ Atom (Announcements) ════════════════════ */
 
-function pickAtomTag(block: string, tag: string): string | null {
-    const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`);
-    const m = block.match(re);
-    return m ? m[1].trim() : null;
+function atomText(element: Element, name: string): string {
+    return Array.from(element.children).find(child => child.localName === name)?.textContent?.trim() ?? '';
 }
 
-function pickAtomLinkHref(block: string): string | null {
-    // <link href="..." rel="..."/>
-    const m = block.match(/<link\b[^>]*\bhref="([^"]*)"/);
-    return m ? m[1] : null;
+function atomLink(element: Element): string {
+    const links = Array.from(element.children).filter(child => child.localName === 'link');
+    const link = links.find(child => !child.hasAttribute('rel') || child.getAttribute('rel') === 'alternate');
+    return (link ?? links[0])?.getAttribute('href') ?? '';
 }
 
 export function parseAnnouncementsAtom(xml: string): CanvasAnnouncementsFeed {
-    // Feed-level: pull just the metadata BEFORE the first <entry>
-    const firstEntryIdx = xml.indexOf('<entry>');
-    const head = firstEntryIdx >= 0 ? xml.slice(0, firstEntryIdx) : xml;
-
-    const feedTitle = pickAtomTag(head, 'title') ?? '';
-    const feedId = pickAtomTag(head, 'id') ?? '';
-    const feedUpdatedAt = pickAtomTag(head, 'updated') ?? '';
-    const feedLink = pickAtomLinkHref(head) ?? '';
-    const courseIdMatch = feedId.match(/courses\/(\d+)/);
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    const root = doc.documentElement;
+    if (root.localName !== 'feed' || doc.querySelector('parsererror')) {
+        throw new Error('無法辨識 Canvas 公告，請確認連結是課程的 Atom 訂閱網址。');
+    }
+    const feedTitle = atomText(root, 'title');
+    const feedUpdatedAt = atomText(root, 'updated');
+    const feedLink = atomLink(root);
+    const courseIdMatch = (atomText(root, 'id') + ' ' + feedLink).match(/courses\/(\d+)/);
     const canvasCourseId = courseIdMatch ? courseIdMatch[1] : '';
-
     const courseFullTitle = feedTitle.replace(/\s+Announcements\s+Feed\s*$/i, '');
 
-    // Per-entry
     const entries: CanvasAnnouncement[] = [];
-    const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
-    let m: RegExpExecArray | null;
-    while ((m = entryRe.exec(xml))) {
-        const block = m[1];
-        const rawTitle = pickAtomTag(block, 'title') ?? '';
+    for (const entry of Array.from(root.children)) {
+        if (entry.localName !== 'entry') continue;
+        const rawTitle = atomText(entry, 'title');
         const title = rawTitle.replace(/^Announcement:\s*/, '');
-        const author = pickAtomTag(block, 'name') ?? '';
-        const publishedAt = pickAtomTag(block, 'published') ?? '';
-        const updatedAt = pickAtomTag(block, 'updated') ?? publishedAt;
-        const id = pickAtomTag(block, 'id') ?? '';
-        const link = pickAtomLinkHref(block) ?? '';
-        const contentEncoded = pickAtomTag(block, 'content') ?? '';
-        // content is entity-encoded HTML; first decode to get real HTML, then keep it
-        const contentHtml = decodeEntities(contentEncoded);
-        const contentText = stripHtmlToText(contentEncoded);
+        const author = entry.getElementsByTagNameNS('*', 'name')[0]?.textContent?.trim() ?? '';
+        const updatedAt = atomText(entry, 'updated') || atomText(entry, 'published');
+        const publishedAt = atomText(entry, 'published') || updatedAt;
+        const id = atomText(entry, 'id');
+        const link = atomLink(entry);
+        const contentHtml = atomText(entry, 'content') || atomText(entry, 'summary');
+        const contentText = stripHtmlToText(contentHtml);
 
         entries.push({
             id,
@@ -234,7 +226,7 @@ function parseIcsLine(line: string): IcsLine | null {
  * "20260330T170000Z" → ISO 8601 "2026-03-30T17:00:00Z"
  * "20260405"          → "2026-04-05" (date-only)
  */
-function parseIcsDate(value: string): { iso: string; isAllDay: boolean } | null {
+function parseIcsDate(value: string, zone?: string): { iso: string; isAllDay: boolean } | null {
     if (/^\d{8}T\d{6}Z$/.test(value)) {
         const y = value.slice(0, 4);
         const mo = value.slice(4, 6);
@@ -258,8 +250,20 @@ function parseIcsDate(value: string): { iso: string; isAllDay: boolean } | null 
         const hh = value.slice(9, 11);
         const mi = value.slice(11, 13);
         const ss = value.slice(13, 15);
-        // Treat as UTC to be consistent (Canvas typically emits Z suffix anyway)
-        return { iso: `${y}-${mo}-${da}T${hh}:${mi}:${ss}Z`, isAllDay: false };
+        const local = `${y}-${mo}-${da}T${hh}:${mi}:${ss}`;
+        if (!zone) return { iso: local, isAllDay: false };
+        // Interpret the clock in the event's IANA zone, not the device's.
+        // Re-evaluate the offset at the candidate time for DST changes.
+        const formatter = new Intl.DateTimeFormat('en-US', {
+            timeZone: zone.replace(/^"|"$/g, ''), timeZoneName: 'longOffset',
+        });
+        const wall = Date.parse(local + 'Z');
+        let instant = wall;
+        for (let n = 0; n < 2; n++) {
+            const offset = formatter.formatToParts(instant).find(p => p.type === 'timeZoneName')?.value;
+            instant = offset && offset !== 'GMT' ? Date.parse(local + offset.slice(3)) : wall;
+        }
+        return { iso: new Date(instant).toISOString(), isAllDay: false };
     }
     return null;
 }
@@ -285,8 +289,11 @@ function uidToType(uid: string): { type: CanvasEventType; internalId: string } {
 }
 
 export function parseCalendarIcs(text: string): CanvasCalendarFeed {
-    const unfolded = unfoldIcs(text);
+    const unfolded = unfoldIcs(text.trim());
     const lines = unfolded.split(/\r?\n/);
+    if (lines[0] !== 'BEGIN:VCALENDAR' || lines[lines.length - 1] !== 'END:VCALENDAR') {
+        throw new Error('無法辨識 Canvas 行事曆，請確認連結是 iCalendar 訂閱網址。');
+    }
 
     let calendarName: string | null = null;
     const events: CanvasCalendarEvent[] = [];
@@ -359,10 +366,10 @@ function buildEvent(buf: IcsLine[]): CanvasCalendarEvent | null {
                 descriptionHtml = decodeIcsText(l.value);
                 break;
             case 'DTSTART':
-                dtstart = parseIcsDate(l.value);
+                dtstart = parseIcsDate(l.value, l.params.TZID);
                 break;
             case 'DTEND':
-                dtend = parseIcsDate(l.value);
+                dtend = parseIcsDate(l.value, l.params.TZID);
                 break;
         }
     }
@@ -379,7 +386,8 @@ function buildEvent(buf: IcsLine[]): CanvasCalendarEvent | null {
         : summary.trim();
 
     // canvas course id from URL
-    const ctxMatch = url.match(/include_contexts=course_(\d+)/);
+    const ctxMatch = url.match(/include_contexts(?:\[\]|%5B%5D)?=course_(\d+)/i)
+        ?? url.match(/\/courses\/(\d+)/);
     const canvasCourseId = ctxMatch ? ctxMatch[1] : null;
 
     return {
@@ -405,11 +413,12 @@ async function fetchText(url: string): Promise<string> {
     const res = await fetch(url, {
         method: 'GET',
         headers: { Accept: 'application/atom+xml, text/calendar, */*' },
+    }).catch(() => {
+        // Native HTTP errors may contain the private feed URL.
+        throw new Error('無法連線至 Canvas，請確認網路與訂閱網址。');
     });
     if (!res.ok) {
-        throw new Error(
-            `Canvas feed HTTP ${res.status} ${res.statusText}: ${url}`,
-        );
+        throw new Error(`Canvas feed HTTP ${res.status}`);
     }
     return await res.text();
 }

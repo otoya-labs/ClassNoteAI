@@ -32,6 +32,7 @@ import {
     type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { H18DayPicker } from './H18DayPicker';
+import { calendarDate, calendarDayKey } from '../../utils/calendarDate';
 import type { Course, Lecture } from '../../types';
 import s from './LectureEditDialog.module.css';
 
@@ -43,22 +44,10 @@ export interface LectureEditDialogProps {
     onClose: () => void;
     onSubmit: (updates: {
         title: string;
-        date: string;            // YYYY-MM-DD
+        date: string;            // Original timestamp unless a different day was picked
         course_id: string;
         keywords: string[];
     }) => Promise<void>;
-}
-
-function pad2(n: number): string {
-    return String(n).padStart(2, '0');
-}
-
-function formatYMD(d: Date): string {
-    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-function formatToday(): string {
-    return formatYMD(new Date());
 }
 
 /**
@@ -78,18 +67,7 @@ function parseKeywords(raw: string | undefined): string[] {
  * YYYY-MM-DD。空 → 今天。
  */
 function normalizeDate(raw: string | undefined): string {
-    if (!raw) return formatToday();
-    // YYYY-MM-DD prefix 直接拿
-    const m = /^(\d{4}-\d{2}-\d{2})/.exec(raw);
-    if (m) return m[1];
-    // fallback：parse 成 Date 再 format
-    try {
-        const d = new Date(raw);
-        if (!Number.isNaN(d.getTime())) return formatYMD(d);
-    } catch {
-        /* swallow */
-    }
-    return formatToday();
+    return (raw && calendarDayKey(raw)) || calendarDayKey(new Date());
 }
 
 export function LectureEditDialog({
@@ -107,10 +85,10 @@ export function LectureEditDialog({
     const [showDayPicker, setShowDayPicker] = useState<boolean>(false);
     const [submitting, setSubmitting] = useState<boolean>(false);
 
-    // Reset form when lecture identity changes (or modal re-opens with a
-    // different lecture). We key off lecture.id so editing the same lecture
-    // doesn't blow away in-flight edits.
+    // Restore saved values on reopen so a cancelled date isn't submitted
+    // later during an unrelated title or keyword edit.
     useEffect(() => {
+        if (!isOpen) return;
         setTitle(lecture.title);
         setDateStr(normalizeDate(lecture.date));
         setCourseId(lecture.course_id);
@@ -119,7 +97,7 @@ export function LectureEditDialog({
         setShowDayPicker(false);
         setSubmitting(false);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [lecture.id]);
+    }, [lecture.id, isOpen]);
 
     // Esc 關 modal（如果 DayPicker popover 開著就先關 popover；下次 Esc
     // 才關 modal — 對齊 H18-MODAL-CONVENTIONS §3）。
@@ -187,7 +165,7 @@ export function LectureEditDialog({
         try {
             await onSubmit({
                 title: trimmedTitle,
-                date: dateStr,
+                date: dateStr === calendarDayKey(lecture.date) ? lecture.date : dateStr,
                 course_id: courseId,
                 keywords,
             });
@@ -255,9 +233,9 @@ export function LectureEditDialog({
                     {showDayPicker && (
                         <div className={s.popoverWrap}>
                             <H18DayPicker
-                                value={dateStr ? new Date(dateStr) : null}
+                                value={dateStr ? calendarDate(dateStr) : null}
                                 onChange={(d) => {
-                                    setDateStr(formatYMD(d));
+                                    setDateStr(calendarDayKey(d));
                                     setShowDayPicker(false);
                                 }}
                             />

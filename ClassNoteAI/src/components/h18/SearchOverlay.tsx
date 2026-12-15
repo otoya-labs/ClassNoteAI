@@ -158,7 +158,7 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                         onKeyDown={onKey}
-                        placeholder="搜尋課程、課堂、動作…"
+                        placeholder="搜尋課程、課堂、筆記、動作…"
                         className={s.input}
                     />
                     <span className={s.kbdHint}>ESC</span>

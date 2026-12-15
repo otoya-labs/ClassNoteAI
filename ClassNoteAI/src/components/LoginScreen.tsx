@@ -97,7 +97,7 @@ export default function LoginScreen({ onComplete }: LoginScreenProps) {
                     )}
                 </button>
 
-                <p className={s.footnote}>您的數據將存儲在本地，並可同步至伺服器</p>
+                <p className={s.footnote}>課堂資料儲存在這部電腦。翻譯與 AI 服務可在設定中選擇。</p>
             </div>
         </div>
     );

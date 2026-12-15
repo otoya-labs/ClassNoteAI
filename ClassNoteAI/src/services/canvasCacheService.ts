@@ -99,6 +99,7 @@ export function saveCanvasCacheError(k: string, message: string): void {
 
 export function clearCanvasCache(k: string): void {
     try {
+        lastFetchAt.delete(key(k));
         localStorage.removeItem(key(k));
         dispatchChange(k);
     } catch {
@@ -129,12 +130,12 @@ export function subscribeCanvasCache(
 const lastFetchAt: Map<string, number> = new Map();
 
 function withinThrottle(k: string): boolean {
-    const last = lastFetchAt.get(k) ?? 0;
+    const last = lastFetchAt.get(key(k)) ?? 0;
     return Date.now() - last < MIN_REFETCH_INTERVAL_MS;
 }
 
 function markFetched(k: string) {
-    lastFetchAt.set(k, Date.now());
+    lastFetchAt.set(key(k), Date.now());
 }
 
 /* ════════════════════ React hook ════════════════════ */
@@ -165,41 +166,47 @@ export interface CanvasFeedState<T> {
 export function useCanvasFeed<T>(
     cacheKey: string,
     fetcher: () => Promise<T>,
-    opts: { disabled?: boolean } = {},
+    opts: { disabled?: boolean; source?: string } = {},
 ): CanvasFeedState<T> {
-    const { disabled = false } = opts;
-    const [state, setState] = useState<{
-        data: T | null;
-        fetchedAt: string | null;
-        isFetching: boolean;
-        error: string | null;
-    }>(() => {
-        const cur = loadCanvasCache<T>(cacheKey);
+    const { disabled = false, source } = opts;
+    const owner = key(cacheKey);
+    const request = useRef(0);
+    const previous = useRef({ owner, source });
+    const readCache = (): Omit<CanvasFeedState<T>, 'refresh'> & { owner: string } => {
+        const cur = disabled ? null : loadCanvasCache<T>(cacheKey);
         return {
+            owner,
             data: cur?.data ?? null,
             fetchedAt: cur?.fetched_at ?? null,
             isFetching: false,
             error: cur?.ok === false ? (cur.error ?? null) : null,
         };
-    });
+    };
+    const [state, setState] = useState(readCache);
 
     const fetcherRef = useRef(fetcher);
     fetcherRef.current = fetcher;
 
     const runFetch = async (force: boolean) => {
+        if (disabled || key(cacheKey) !== owner) return;
         if (!force && withinThrottle(cacheKey)) return;
-        markFetched(cacheKey);
+        const id = ++request.current;
         setState((s) => ({ ...s, isFetching: true, error: null }));
         try {
             const data = await fetcherRef.current();
+            if (id !== request.current || key(cacheKey) !== owner) return;
+            markFetched(cacheKey);
             saveCanvasCache(cacheKey, data);
             setState({
+                owner,
                 data,
                 fetchedAt: new Date().toISOString(),
                 isFetching: false,
                 error: null,
             });
         } catch (err) {
+            if (id !== request.current || key(cacheKey) !== owner) return;
+            markFetched(cacheKey);
             const message = (err as Error)?.message || String(err);
             saveCanvasCacheError(cacheKey, message);
             setState((s) => ({
@@ -211,28 +218,28 @@ export function useCanvasFeed<T>(
         }
     };
 
-    // Mount: SWR fetch (not forced — throttled)
+    // Switching accounts, courses or subscriptions must not display a prior
+    // response, including requests that complete after the switch.
     useEffect(() => {
+        if (previous.current.owner === owner && previous.current.source !== source) {
+            clearCanvasCache(cacheKey);
+        }
+        previous.current = { owner, source };
+        setState(readCache());
         if (disabled) return;
-        void runFetch(false);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [cacheKey, disabled]);
-
-    // Cross-component cache invalidation
-    useEffect(() => {
-        return subscribeCanvasCache(cacheKey, () => {
-            const cur = loadCanvasCache<T>(cacheKey);
-            setState((s) => ({
-                ...s,
-                data: cur?.data ?? s.data,
-                fetchedAt: cur?.fetched_at ?? s.fetchedAt,
-                error: cur?.ok === false ? (cur.error ?? null) : null,
-            }));
+        const unsubscribe = subscribeCanvasCache(cacheKey, () => {
+            if (key(cacheKey) === owner) setState(readCache());
         });
-    }, [cacheKey]);
+        void runFetch(false);
+        return () => {
+            request.current++;
+            unsubscribe();
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [owner, source, disabled]);
 
     return {
-        ...state,
+        ...(state.owner === owner && !disabled ? state : readCache()),
         refresh: () => runFetch(true),
     };
 }

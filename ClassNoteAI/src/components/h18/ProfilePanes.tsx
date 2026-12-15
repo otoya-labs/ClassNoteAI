@@ -18,6 +18,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../../services/authService';
 import { storageService } from '../../services/storageService';
+import {
+    DEFAULT_GEMMA_ENDPOINT,
+    gemmaLaunchArgs,
+    installedGemmaModel,
+    managedGemmaPort,
+    type GemmaSidecarStatus,
+    type GemmaVariant,
+} from '../../services/gemmaSidecar';
 import { confirmService } from '../../services/confirmService';
 import { toastService } from '../../services/toastService';
 import type { Course, Lecture } from '../../types';
@@ -28,6 +36,10 @@ import {
     GitHubIcon,
     GenericProviderIcon,
 } from './providerIcons';
+import { usageTracker } from '../../services/llm/usageTracker';
+import LocalOpenAIForm from '../LocalOpenAIForm';
+import { getDefaultProvider, setDefaultProvider } from '../../services/llm/defaultProvider';
+import { LOCAL_PROVIDER_ID, readLocalConnection } from '../../services/llm/providers/local-openai';
 import { keyStore } from '../../services/llm/keyStore';
 import { ChatGPTOAuthProvider } from '../../services/llm/providers/chatgpt-oauth';
 import { fetchCalendarFeed } from '../../services/canvasFeedService';
@@ -61,21 +73,19 @@ function dispatchProviderStatusChange() {
 
 function isProviderConfigured(providerId: string): boolean {
     if (providerId === 'openai') {
-        return (
-            keyStore.has('openai', 'apiKey') ||
-            keyStore.has('chatgpt-oauth', 'accessToken')
-        );
+        return keyStore.has('chatgpt-oauth', 'accessToken');
     }
+    if (providerId === LOCAL_PROVIDER_ID) return !!readLocalConnection();
     const field = PROVIDER_FIELDS[providerId];
     return field ? keyStore.has(providerId, field) : false;
 }
 
 function getProviderModeLabel(providerId: string): string {
     if (providerId === 'openai') {
-        if (keyStore.has('chatgpt-oauth', 'accessToken')) return '已連線 · 訂閱';
-        if (keyStore.has('openai', 'apiKey')) return '已連線 · API key';
+        if (keyStore.has('chatgpt-oauth', 'accessToken')) return '已設定 · 訂閱';
+        if (keyStore.has('openai', 'apiKey')) return '已存 API key · 尚未支援';
     }
-    return isProviderConfigured(providerId) ? '已連線' : '未設定';
+    return isProviderConfigured(providerId) ? '已設定' : '未設定';
 }
 
 function useProviderStatus(providerId: string) {
@@ -202,18 +212,21 @@ export function PInput({
     value,
     onChange,
     placeholder,
+    secret,
     monospace,
     wide,
 }: {
     value: string;
     onChange?: (v: string) => void;
     placeholder?: string;
+    secret?: boolean;
     monospace?: boolean;
     wide?: boolean;
 }) {
     return (
         <input
-            type="text"
+            type={secret ? 'password' : 'text'}
+            autoComplete={secret ? 'off' : undefined}
             value={value}
             onChange={(e) => onChange?.(e.target.value)}
             placeholder={placeholder}
@@ -295,7 +308,7 @@ export function POverview({
                 <div className={s.heroAvatar}>{initial}</div>
                 <div className={s.heroBody}>
                     <h2 className={s.heroName}>{username}</h2>
-                    <p className={s.heroSub}>本機帳號 · 資料未上雲</p>
+                    <p className={s.heroSub}>本機帳號 · 課堂資料儲存在這部電腦</p>
                 </div>
                 <button
                     type="button"
@@ -340,16 +353,10 @@ export function POverview({
                 <div className={s.bigHeroUnit}>
                     <span>
                         小時的學習{' '}
-                        <span className={s.bigHeroUnitVal}>{stats.lectures}</span> lectures
+                        <span className={s.bigHeroUnitVal}>{stats.lectures}</span> 堂課
                     </span>
                     <span>
-                        <span className={s.bigHeroUnitVal}>{stats.courses}</span> courses
-                    </span>
-                    <span>
-                        <span className={s.bigHeroUnitVal}>—</span> concepts
-                        <span style={{ color: 'var(--h18-text-faint)', marginLeft: 4 }}>
-                            (留白)
-                        </span>
+                        <span className={s.bigHeroUnitVal}>{stats.courses}</span> 門課程
                     </span>
                 </div>
             </div>
@@ -370,11 +377,6 @@ export function POverview({
                         前往
                     </PBtn>
                 }
-            />
-            <PRow
-                label="加入 Discord 社群"
-                hint="尚未開放 — 邀請連結就緒後在 PAbout 「使用者指南」一併放出"
-                right={<PBtn disabled>留白</PBtn>}
             />
         </div>
     );
@@ -776,6 +778,7 @@ function ModelCard({
     loaded,
     actionLabel,
     active,
+    activeLabel = '使用中',
     downloading,
     progress,
     onSelect,
@@ -789,6 +792,7 @@ function ModelCard({
     actionLabel?: string;
     /** True when this is the user's currently selected variant. */
     active?: boolean;
+    activeLabel?: string;
     /** Currently downloading this card's variant. */
     downloading?: boolean;
     /** Live progress for this variant during download. */
@@ -825,7 +829,7 @@ function ModelCard({
             ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
             : null;
     const btnLabel = active
-        ? '使用中'
+        ? activeLabel
         : downloading
         ? pctNum !== null
             ? `下載中 ${pctNum}%`
@@ -908,7 +912,7 @@ function ModelCard({
 type Engine = 'gemma' | 'google' | 'local';
 
 const SRC_LANG_OPTIONS: { label: string; value: string }[] = [
-    { label: '自動偵測', value: 'auto' },
+    { label: '預設（英文）', value: 'auto' },
     { label: '英文', value: 'en' },
     { label: '中文（繁）', value: 'zh-TW' },
     { label: '中文（簡）', value: 'zh-CN' },
@@ -931,44 +935,46 @@ function valueOf(opts: { label: string; value: string }[], label: string): strin
     return opts.find((o) => o.label === label)?.value || opts[0].value;
 }
 
-interface GemmaVariantStatus {
-    variant: 'b4' | 'b12' | 'b27' | string; // server may extend
-    label: string;
-    filename: string;
-    url: string;
-    present: boolean;
-    expected_size: number;
-}
-
-interface GemmaSidecarStatus {
-    binary_path: string | null;
-    /** Legacy 4B path (kept for backwards compat). */
-    model_path: string;
-    /** Legacy 4B presence (kept for backwards compat). */
-    model_present: boolean;
-    /** Legacy 4B size. */
-    model_size_bytes: number;
-    /** Legacy 4B url. */
-    model_url: string;
-    sidecar_running: boolean;
-    /** cp75.10 — per-variant presence, drives multi-card UI. */
-    variants?: GemmaVariantStatus[];
-}
-
-type SidecarBringUp =
-    | 'already_running'
-    | 'spawned'
-    | 'timeout'
-    | 'binary_not_found'
-    | 'spawn_error';
+type SidecarBringUp = 'already_running' | 'spawned' | 'timeout' | 'binary_not_found' | 'spawn_error' | 'port_in_use';
 
 const SIDECAR_BRING_UP_LABEL: Record<SidecarBringUp, string> = {
-    already_running: 'sidecar 已在執行',
-    spawned: 'sidecar 已啟動',
-    timeout: '/health 在 30 秒內沒回應 — GPU 可能滿了',
-    binary_not_found: '找不到 llama-server 二進位檔',
-    spawn_error: 'spawn 失敗（權限 / 缺 DLL？）',
+    already_running: '翻譯服務已在執行',
+    spawned: '翻譯服務已啟動',
+    timeout: '翻譯服務在 30 秒內未回應，請檢查可用記憶體。',
+    binary_not_found: '找不到本機翻譯程式 llama-server。',
+    spawn_error: '無法啟動翻譯服務，請先停止舊服務後重試。',
+    port_in_use: '連接埠已被其他程式使用，請在下方更換連接埠後再啟動。',
 };
+
+function SubtitleDisplayMode({ sub, update }: {
+    sub: import('../../types').AppSettings['subtitle'] | undefined;
+    update: ReturnType<typeof useAppSettings>['update'];
+}) {
+    return (
+        <PRow
+            label="錄音字幕顯示"
+            hint="沒有譯文時會顯示原文。只看原文仍會執行已開啟的自動翻譯。"
+            right={
+                <PSeg
+                    value={sub?.display_mode ?? 'both'}
+                    options={[
+                        { value: 'both', label: '雙語' },
+                        { value: 'en', label: '原文' },
+                        { value: 'zh', label: '譯文' },
+                    ]}
+                    onChange={(display_mode) => update({
+                        subtitle: {
+                            ...(sub ?? {
+                                font_size: 18, font_color: '#fff', background_opacity: 0.8, position: 'bottom',
+                            }),
+                            display_mode,
+                        },
+                    })}
+                />
+            }
+        />
+    );
+}
 
 export function PTranslate() {
     const { settings, update } = useAppSettings();
@@ -978,7 +984,6 @@ export function PTranslate() {
     const engine: Engine = (t?.provider as Engine) || 'gemma';
     const srcLabel = labelOf(SRC_LANG_OPTIONS, t?.source_language);
     const tgtLabel = labelOf(TGT_LANG_OPTIONS, t?.target_language);
-    const bilingual = sub?.display_mode === 'both';
 
     // Gemma sidecar lifecycle (移植自 legacy SettingsTranslation —
     // 沒這個 UI 使用者就沒地方手動啟動 / 重啟 llama-server。
@@ -991,6 +996,18 @@ export function PTranslate() {
         'idle',
     );
     const [sidecarMsg, setSidecarMsg] = useState<string | null>(null);
+    const [ct2Available, setCt2Available] = useState(false);
+    const selected = gemmaStatus && installedGemmaModel(gemmaStatus, t?.gemma_variant);
+    const canManage = !!gemmaStatus?.binary_path && managedGemmaPort(t?.gemma_endpoint) !== null;
+    // Older native builds advertised two mirrors that require credentials.
+    // Keep existing local files selectable, never offer those broken links.
+    const variants = gemmaStatus?.variants?.filter(v => v.present || v.variant === '4b');
+
+    useEffect(() => {
+        void invoke<{ nmt_local: boolean }>('get_build_features')
+            .then(features => setCt2Available(!!features?.nmt_local))
+            .catch(() => setCt2Available(false));
+    }, []);
 
     // S3g — Gemma model download flow. Moved from legacy SettingsTranslation
     // so that PTranslate is the single source of truth for the model. The
@@ -1037,11 +1054,9 @@ export function PTranslate() {
      *
      * Concurrent clicks are no-ops — guarded by the `downloading` state.
      */
-    // cp75.10 — accept a variant ('4b' | '12b' | '27b'). Defaults to '4b'
-    // when not supplied so existing call sites still work.
-    const handleDownload = async (variantArg?: '4b' | '12b' | '27b') => {
+    const handleDownload = async () => {
         if (downloading) return;
-        const variant = variantArg ?? '4b';
+        const variant = '4b';
         setDownloading(true);
 
         const { taskTrackerService } = await import(
@@ -1082,7 +1097,7 @@ export function PTranslate() {
             await refreshGemmaStatus();
             toastService.success(
                 `Gemma ${variantLabel} 模型下載完成`,
-                '可在 Provider=Gemma 時自動啟動 sidecar',
+                '選用 TranslateGemma 後，按「啟動」開始本機翻譯。',
             );
         } catch (err) {
             const msg = (err as Error)?.message || String(err);
@@ -1095,132 +1110,25 @@ export function PTranslate() {
         }
     };
 
-    /** cp75.12 — resolve the sidecar model_path for the user's selected
-     *  variant. Falls back to legacy gemmaStatus.model_path (4B) when
-     *  the variants list isn't surfaced yet (older binary) or the
-     *  selected one isn't downloaded. */
-    const resolveSelectedGemmaModelPath = (): string | null => {
-        const sel = t?.gemma_variant ?? '4b';
-        const match = gemmaStatus?.variants?.find(
-            (v) => v.variant.replace(/^b/, '') === sel && v.present,
-        );
-        if (match) {
-            // model_path is the legacy 4B path's directory; swap filename.
-            const dir = gemmaStatus?.model_path?.replace(/[^/\\]+$/, '');
-            return dir ? `${dir}${match.filename}` : null;
-        }
-        return gemmaStatus?.model_present
-            ? gemmaStatus.model_path
-            : null;
-    };
-
-    const handleStartSidecar = async () => {
-        const modelPath = resolveSelectedGemmaModelPath();
-        if (!modelPath) return;
-        setSidecarBusy('starting');
+    const handleStartSidecar = async (variant?: GemmaVariant) => {
+        const args = gemmaLaunchArgs(gemmaStatus, { ...t, gemma_variant: variant ?? t?.gemma_variant });
+        if (!args || sidecarBusy !== 'idle') return;
         setSidecarMsg(null);
         try {
-            const { invoke } = await import('@tauri-apps/api/core');
-            const result = await invoke<SidecarBringUp>('start_gemma_sidecar', {
-                modelPath,
-                port: null,
-            });
-            setSidecarMsg(SIDECAR_BRING_UP_LABEL[result] || result);
-            await refreshGemmaStatus();
-        } catch (err) {
-            setSidecarMsg(
-                (err as Error)?.message || String(err) || '啟動失敗',
-            );
-        } finally {
-            setSidecarBusy('idle');
-        }
-    };
-
-    /**
-     * cp75.12 — real Gemma variant hot-swap. Persists the new variant
-     * to settings.translation.gemma_variant AND, if the sidecar is
-     * currently up, stops + restarts it with the new model path. UI
-     * surfaces clear progress / success feedback so "切換不了" is no
-     * longer the user's experience.
-     */
-    const handleSwitchGemmaVariant = async (
-        variant: '4b' | '12b' | '27b',
-        label: string,
-        filename: string,
-    ) => {
-        // Already selected? No-op (button shows 使用中, can't get here
-        // anyway via normal click but defensive).
-        const current = t?.gemma_variant ?? '4b';
-        if (current === variant) return;
-
-        const variantPresent = gemmaStatus?.variants?.find(
-            (v) => v.variant.replace(/^b/, '') === variant,
-        )?.present;
-        if (!variantPresent) {
-            const { toastService } = await import(
-                '../../services/toastService'
-            );
-            toastService.warning(
-                `${label} 模型尚未下載`,
-                '請先按該卡片的「下載」取得模型後再切換。',
-            );
-            return;
-        }
-
-        const wasRunning = !!gemmaStatus?.sidecar_running;
-        const { invoke } = await import('@tauri-apps/api/core');
-        const { toastService } = await import('../../services/toastService');
-
-        try {
-            // 1. Persist new selected variant.
-            await update({
-                translation: { ...(t || {}), gemma_variant: variant },
-            });
-
-            // 2. If sidecar is up, stop it (was bound to the old variant's
-            //    model_path; cannot hot-swap models without a restart).
-            if (wasRunning) {
+            if (variant && gemmaStatus?.sidecar_running) {
                 setSidecarBusy('stopping');
-                try {
-                    await invoke('stop_gemma_sidecar');
-                } catch (err) {
-                    console.warn(
-                        '[PTranslate] stop_gemma_sidecar failed:',
-                        err,
-                    );
-                }
-            }
-
-            // 3. Start with new path.
-            const dir = gemmaStatus?.model_path?.replace(/[^/\\]+$/, '');
-            const newPath = dir ? `${dir}${filename}` : null;
-            if (!newPath) {
-                toastService.error(
-                    '無法解析模型路徑',
-                    '重啟後手動按 sidecar 列「啟動」即可。',
-                );
-                setSidecarBusy('idle');
-                return;
+                await invoke('stop_gemma_sidecar');
             }
             setSidecarBusy('starting');
-            const result = await invoke<SidecarBringUp>(
-                'start_gemma_sidecar',
-                { modelPath: newPath, port: null },
-            );
+            const result = await invoke<SidecarBringUp>('start_gemma_sidecar', args);
             setSidecarMsg(SIDECAR_BRING_UP_LABEL[result] || result);
-            await refreshGemmaStatus();
-            toastService.success(
-                `已切到 ${label}`,
-                wasRunning
-                    ? 'sidecar 已用新模型重啟，現在生效。'
-                    : '下次啟動 sidecar 會用此模型。',
-            );
+            if (variant && result === 'spawned') {
+                await update({ translation: { ...t, gemma_variant: variant } });
+            }
         } catch (err) {
-            toastService.error(
-                '切換變體失敗',
-                (err as Error)?.message || String(err),
-            );
+            setSidecarMsg((err as Error)?.message || String(err) || '啟動失敗');
         } finally {
+            await refreshGemmaStatus();
             setSidecarBusy('idle');
         }
     };
@@ -1231,7 +1139,7 @@ export function PTranslate() {
         try {
             const { invoke } = await import('@tauri-apps/api/core');
             await invoke('stop_gemma_sidecar');
-            setSidecarMsg('sidecar 已停止');
+            setSidecarMsg('翻譯服務已停止');
             await refreshGemmaStatus();
         } catch (err) {
             setSidecarMsg(
@@ -1263,7 +1171,11 @@ export function PTranslate() {
             />
             <PRow
                 label="翻譯後端"
-                hint="切換生效後新字幕會用新引擎；舊字幕需重新精修才會更新"
+                hint={ct2Available
+                    ? '只套用到新字幕，已儲存的字幕不會變更。'
+                    : engine === 'local'
+                        ? '此版本不支援舊的 CT2 設定，請選擇其他翻譯服務。'
+                        : '此版本未包含 CT2。如需本機翻譯，請選擇 TranslateGemma。'}
                 right={
                     <PSeg
                         value={engine}
@@ -1275,22 +1187,16 @@ export function PTranslate() {
                         options={[
                             { value: 'gemma', label: 'TranslateGemma' },
                             { value: 'google', label: 'Google Cloud' },
-                            { value: 'local', label: '本地 CT2' },
+                            ...(ct2Available ? [{ value: 'local' as const, label: '本地 CT2' }] : []),
                         ]}
                     />
                 }
             />
 
-            <PHead>TranslateGemma (主引擎)</PHead>
+            <PHead>TranslateGemma</PHead>
             <PRow
                 label="模型管理"
-                hint={(() => {
-                    const total = gemmaStatus?.variants?.length ?? 1;
-                    const have =
-                        gemmaStatus?.variants?.filter((v) => v.present).length ??
-                        (gemmaStatus?.model_present ? 1 : 0);
-                    return `已下載 ${have} / ${total} · 4B 速度最快、27B 品質最佳；下方可分別下載並切換`;
-                })()}
+                hint="可下載 4B 模型進行本機翻譯。已安裝的相容 12B 或 27B 模型也可選用。"
             >
                 <div
                     style={{
@@ -1300,98 +1206,47 @@ export function PTranslate() {
                         gap: 4,
                     }}
                 >
-                    {/* cp75.10 — render one card per variant. Falls back
-                        to the legacy single-button card when the backend
-                        doesn't return a `variants` array (older Tauri
-                        binary). */}
-                    {gemmaStatus?.variants && gemmaStatus.variants.length > 0 ? (
-                        gemmaStatus.variants.map((v) => {
-                            const variantKey = v.variant.replace(
-                                /^b/,
-                                '',
-                            ) as '4b' | '12b' | '27b';
-                            const sizeGb = (
-                                v.expected_size / 1_000_000_000
-                            ).toFixed(1);
-                            // cp75.12 — active = THIS is the user's selected
-                            // variant per settings. Sidecar running just
-                            // means *some* variant is up, not necessarily
-                            // this one — gemmaStatus.model_path tells us
-                            // which file the sidecar was started with.
-                            const selectedVariant =
-                                t?.gemma_variant ?? '4b';
-                            const isActive = selectedVariant === variantKey;
-                            return (
-                                <ModelCard
-                                    key={v.variant}
-                                    name={`translategemma-${v.label.toLowerCase()}`}
-                                    size={`${sizeGb} GB`}
-                                    wer={v.label}
-                                    hint={
-                                        v.label === '4B'
-                                            ? '速度最快 · 適合一般筆電 / iGPU'
-                                            : v.label === '12B'
-                                            ? '中等品質 · 需 ≥10 GB VRAM'
-                                            : '最佳品質 (SOTA) · 需 ≥24 GB VRAM'
-                                    }
-                                    loaded={v.present}
-                                    actionLabel="下載"
-                                    active={isActive}
-                                    downloading={downloading}
-                                    onSelect={() =>
-                                        handleSwitchGemmaVariant(
-                                            variantKey,
-                                            v.label,
-                                            v.filename,
-                                        )
-                                    }
-                                    onDownload={() =>
-                                        handleDownload(variantKey)
-                                    }
-                                />
-                            );
-                        })
+                    {variants?.length ? (
+                        variants.map((v) => (
+                            <ModelCard
+                                key={v.variant}
+                                name={`translategemma-${v.label.toLowerCase()}`}
+                                size={`${(v.expected_size / 1_000_000_000).toFixed(1)} GB`}
+                                wer={v.label}
+                                hint={v.variant === '4b' ? '支援 CPU 或 GPU' : '已安裝的本機模型'}
+                                loaded={v.present}
+                                active={v.present && (selected?.variant === v.variant || !canManage || sidecarBusy !== 'idle')}
+                                activeLabel={selected?.variant === v.variant ? '已選擇' : '已安裝'}
+                                downloading={downloading && v.variant === '4b'}
+                                onSelect={() => handleStartSidecar(v.variant)}
+                                onDownload={v.variant === '4b' ? handleDownload : undefined}
+                            />
+                        ))
                     ) : (
-                        // Legacy fallback (older Tauri build w/o variants list)
                         <ModelCard
                             name="translategemma-4b"
-                            size={`${(
-                                (gemmaStatus?.model_size_bytes ?? 0) /
-                                1_000_000_000
-                            ).toFixed(2)} GB`}
+                            size={`${((gemmaStatus?.model_size_bytes ?? 2489909312) / 1_000_000_000).toFixed(1)} GB`}
                             wer="4B"
-                            hint="速度最快 · 適合一般筆電 / iGPU"
+                            hint="支援 CPU 或 GPU"
                             loaded={!!gemmaStatus?.model_present}
-                            actionLabel="下載"
-                            active={!!gemmaStatus?.sidecar_running}
+                            active={!!gemmaStatus?.model_present}
+                            activeLabel="已選擇"
                             downloading={downloading}
-                            onSelect={() => undefined}
-                            onDownload={() => handleDownload('4b')}
+                            onDownload={handleDownload}
                         />
                     )}
                 </div>
             </PRow>
             <PRow
-                label="llama-server sidecar"
-                hint={
-                    sidecarMsg ? (
-                        <span
-                            style={{
-                                color: gemmaStatus?.sidecar_running
-                                    ? 'var(--h18-accent)'
-                                    : 'var(--h18-text-mid)',
-                            }}
-                        >
-                            {sidecarMsg}
-                        </span>
-                    ) : gemmaStatus?.sidecar_running ? (
-                        <span style={{ color: 'var(--h18-accent)' }}>
-                            ● 執行中（埠 {(t?.gemma_endpoint || 'http://127.0.0.1:8080').match(/:(\d+)/)?.[1] || '8080'}）
-                        </span>
-                    ) : (
-                        '未啟動。若使用本機 TranslateGemma，請先下載並啟動模型。'
-                    )
-                }
+                label="本機翻譯服務"
+                hint={sidecarMsg || (
+                    gemmaStatus?.sidecar_running ? '執行中。更換連接埠後請先停止，再重新啟動。'
+                    : !gemmaStatus ? '正在檢查本機翻譯服務…'
+                    : !gemmaStatus.binary_path ? SIDECAR_BRING_UP_LABEL.binary_not_found
+                    : !canManage ? '自訂服務請自行啟動。本機啟動需要 HTTP 位址和連接埠。'
+                    : !selected ? '請先下載 4B 模型。'
+                    : '按「啟動」即可開始使用本機模型。'
+                )}
                 right={
                     gemmaStatus?.sidecar_running ? (
                         <PBtn
@@ -1404,11 +1259,8 @@ export function PTranslate() {
                     ) : (
                         <PBtn
                             primary
-                            onClick={handleStartSidecar}
-                            disabled={
-                                !gemmaStatus?.model_present ||
-                                sidecarBusy !== 'idle'
-                            }
+                            onClick={() => handleStartSidecar()}
+                            disabled={!canManage || !selected || sidecarBusy !== 'idle'}
                         >
                             {sidecarBusy === 'starting' ? '啟動中…' : '啟動'}
                         </PBtn>
@@ -1416,16 +1268,18 @@ export function PTranslate() {
                 }
             />
             <PRow
-                label="endpoint"
-                hint="預設 127.0.0.1:8080。除非自己改 llama-server port 否則不用動"
+                label="翻譯服務位址"
+                hint={`預設 ${DEFAULT_GEMMA_ENDPOINT}。自訂遠端位址會將字幕文字送往該伺服器。`}
                 right={
                     <PInput
-                        value={t?.gemma_endpoint || 'http://127.0.0.1:8080'}
-                        onChange={(v) =>
-                            update({
-                                translation: { ...(t || {}), gemma_endpoint: v },
-                            })
-                        }
+                        value={t?.gemma_endpoint ?? ''}
+                        placeholder={DEFAULT_GEMMA_ENDPOINT}
+                        onChange={(v) => {
+                            setSidecarMsg(null);
+                            void update({
+                                translation: { ...t, gemma_endpoint: v.trim() },
+                            });
+                        }}
                         monospace
                         wide
                     />
@@ -1439,6 +1293,7 @@ export function PTranslate() {
                 right={
                     <PInput
                         placeholder="AIza...."
+                        secret
                         value={t?.google_api_key || ''}
                         onChange={(v) =>
                             update({
@@ -1475,7 +1330,7 @@ export function PTranslate() {
             />
             <PRow
                 label="目標語言"
-                hint="字幕、摘要、Q&A 翻譯到這個語言"
+                hint="將新字幕翻譯成這個語言。"
                 right={
                     <PSelect
                         value={tgtLabel}
@@ -1491,29 +1346,7 @@ export function PTranslate() {
                     />
                 }
             />
-            <PRow
-                label="雙語字幕"
-                hint="同時顯示來源與目標語言"
-                right={
-                    <PToggle
-                        on={bilingual}
-                        onChange={(v) =>
-                            update({
-                                subtitle: {
-                                    ...(sub || {
-                                        font_size: 16,
-                                        font_color: '#fff',
-                                        background_opacity: 0.6,
-                                        position: 'bottom',
-                                        display_mode: 'en',
-                                    }),
-                                    display_mode: v ? 'both' : 'en',
-                                },
-                            })
-                        }
-                    />
-                }
-            />
+            <SubtitleDisplayMode sub={sub} update={update} />
         </div>
     );
 }
@@ -1538,9 +1371,6 @@ interface ProviderInfo {
     multiMode?: boolean;
 }
 
-// v0.7.x: 暫時只留已實作 + 已驗過的 providers (GitHub Models / OpenAI)。
-// Anthropic / Gemini / Azure 之前 UI 雖然在但 backend provider 沒實作，
-// 留著只會誤導使用者；等真的接好再放回來。
 const PROVIDERS: ProviderInfo[] = [
     {
         id: 'github-models',
@@ -1554,38 +1384,51 @@ const PROVIDERS: ProviderInfo[] = [
     {
         id: 'openai',
         name: 'OpenAI',
-        auth: 'API key 或 ChatGPT 訂閱',
-        desc: 'GPT-5 / GPT-4o · 自備 key 或登入 ChatGPT Plus/Pro',
-        sub: 'API · 訂閱 雙模式',
+        auth: 'ChatGPT 訂閱 (OAuth)',
+        desc: '登入 ChatGPT Plus / Pro，暫不支援 OpenAI API key',
+        sub: 'ChatGPT 訂閱',
         icon: <OpenAIIcon size={26} />,
         iconColor: '#10a37f',
         multiMode: true,
     },
+    {
+        id: LOCAL_PROVIDER_ID,
+        name: '本機 AI',
+        auth: 'localhost · 無需金鑰',
+        desc: '透過本機伺服器或 SSH 通道使用自己的模型',
+        sub: 'OpenAI 相容 API',
+        icon: <GenericProviderIcon size={26} />,
+        iconColor: 'var(--h18-accent)',
+    },
 ];
 
-const OCR_LABEL: Record<'auto' | 'remote' | 'off', string> = {
-    auto: 'auto (推薦)',
-    remote: 'remote',
-    off: 'off',
-};
-
-const REFINE_LABEL: Record<'off' | 'light' | 'deep', string> = {
-    off: '關閉',
-    light: '輕 (預設)',
-    deep: '深',
-};
-
-const REFINE_PROVIDER_OPTIONS: NonNullable<
-    NonNullable<import('../../types').AppSettings['experimental']>['refineProvider']
->[] = ['auto', 'github-models', 'chatgpt-oauth'];
+function currentUsage() {
+    return usageTracker.totals().reduce((total, row) => ({
+        calls: total.calls + row.calls,
+        input: total.input + row.inputTokens,
+        output: total.output + row.outputTokens,
+    }), { calls: 0, input: 0, output: 0 });
+}
 
 export function PCloud() {
     const { settings, update } = useAppSettings();
-    const ocrMode = settings?.ocr?.mode || 'auto';
-    const exp = settings?.experimental || {};
-    const refineIntensity = exp.refineIntensity || 'light';
-    const refineProvider = exp.refineProvider || 'auto';
+    const [usage, setUsage] = useState(currentUsage);
+    useEffect(() => {
+        const refresh = () => setUsage(currentUsage());
+        const unsubscribe = usageTracker.subscribe(refresh);
+        const timer = window.setInterval(refresh, 60_000);
+        return () => {
+            unsubscribe();
+            window.clearInterval(timer);
+        };
+    }, []);
 
+    const [activeId, setActiveId] = useState(getDefaultProvider);
+    useEffect(() => {
+        const refresh = () => setActiveId(getDefaultProvider());
+        window.addEventListener(PROVIDER_STATUS_EVT, refresh);
+        return () => window.removeEventListener(PROVIDER_STATUS_EVT, refresh);
+    }, []);
     const [setupId, setSetupId] = useState<string | null>(null);
     const setupProvider = setupId ? PROVIDERS.find((p) => p.id === setupId) ?? null : null;
 
@@ -1593,94 +1436,42 @@ export function PCloud() {
         <div>
             <PHeader
                 title="雲端 AI 助理"
-                hint="摘要、Q&A、關鍵字、PDF OCR、字幕精修使用的雲端 LLM。挑一個 default provider；字幕精修可單獨指定其他 provider。"
+                hint="選擇雲端或本機模型，供摘要、問答、關鍵字、課綱和 PDF 文字辨識使用。"
             />
 
             <PHead first>Default Provider</PHead>
             <div className={s.providerGrid}>
                 {PROVIDERS.map((p) => (
-                    <ProviderCard key={p.id} p={p} onSetup={() => setSetupId(p.id)} />
+                    <ProviderCard
+                        key={p.id}
+                        p={{ ...p, active: activeId === (p.id === 'openai' ? 'chatgpt-oauth' : p.id) }}
+                        onSetup={() => setSetupId(p.id)}
+                    />
                 ))}
             </div>
 
-            <PHead>PDF OCR</PHead>
+            <PHead>PDF 文字辨識</PHead>
             <PRow
-                label="OCR 模式"
-                hint="auto = 優先用雲端 LLM vision，沒設定 fallback PDF 文字層 / remote = 只用雲端 / off = 跳過 OCR"
+                label="使用視覺模型辨識投影片"
+                hint="建立索引時，會將頁面圖片送到選定的視覺模型。關閉或沒有可用模型時，只擷取 PDF 文字層。"
                 right={
-                    <PSelect
-                        value={OCR_LABEL[ocrMode]}
-                        options={Object.values(OCR_LABEL)}
-                        onChange={(label) => {
-                            const entry = (
-                                Object.entries(OCR_LABEL) as [
-                                    'auto' | 'remote' | 'off',
-                                    string,
-                                ][]
-                            ).find(([, l]) => l === label);
-                            if (!entry) return;
-                            update({
-                                ocr: { mode: entry[0] },
-                            });
-                        }}
+                    <PToggle
+                        label="使用視覺模型辨識投影片"
+                        on={settings?.ocr?.mode !== 'off'}
+                        onChange={(on) => update({ ocr: { mode: on ? 'auto' : 'off' } })}
                     />
                 }
             />
 
-            <PHead>字幕精修</PHead>
-            <PRow
-                label="精修強度"
-                hint="輕 = 補標點 / 糾正術語。深 = 全段重寫順暢度。"
-                right={
-                    <PSelect
-                        value={REFINE_LABEL[refineIntensity]}
-                        options={Object.values(REFINE_LABEL)}
-                        onChange={(label) => {
-                            const entry = (
-                                Object.entries(REFINE_LABEL) as [
-                                    'off' | 'light' | 'deep',
-                                    string,
-                                ][]
-                            ).find(([, l]) => l === label);
-                            if (!entry) return;
-                            update({
-                                experimental: {
-                                    ...exp,
-                                    refineIntensity: entry[0],
-                                },
-                            });
-                        }}
-                    />
-                }
-            />
-            <PRow
-                label="精修 Provider 覆寫"
-                hint="字幕精修可單獨指定 provider，避免吃掉 default 的訂閱額度"
-                right={
-                    <PSelect
-                        value={refineProvider}
-                        options={REFINE_PROVIDER_OPTIONS as unknown as string[]}
-                        onChange={(v) =>
-                            update({
-                                experimental: {
-                                    ...exp,
-                                    refineProvider: v as typeof refineProvider,
-                                },
-                            })
-                        }
-                    />
-                }
-            />
-
-            <PHead>用量 (本機 24h retention)</PHead>
-            <p style={{ fontSize: 11, color: 'var(--h18-text-dim)', lineHeight: 1.55 }}>
-                Provider API 大多沒提供即時剩餘額度查詢，這裡是 ClassNote 在本機累積的呼叫紀錄。
+            <PHead>過去 24 小時的 AI 用量</PHead>
+            <p className={s.modalHelp}>
+                只統計本機記錄到的用量，部分模型不會回傳 token 數量。
             </p>
             <div className={s.usageGrid}>
-                <UsageStat label="Total 呼叫" value="—" sub="今日 (留白)" />
-                <UsageStat label="Input" value="—" sub="tokens" />
-                <UsageStat label="Output" value="—" sub="tokens" />
-                <UsageStat label="估價" value="—" sub="USD · 估算" />
+                <UsageStat label="呼叫紀錄" value={usage.calls.toLocaleString()} sub="次" />
+                <UsageStat label="輸入" value={usage.input.toLocaleString()} sub="tokens" />
+                <UsageStat label="輸出" value={usage.output.toLocaleString()} sub="tokens" />
+                <UsageStat label="總計" value={(usage.input + usage.output).toLocaleString()} sub="tokens" />
             </div>
 
             {setupProvider && (
@@ -1695,7 +1486,7 @@ export function PCloud() {
 
 function ProviderCard({ p, onSetup }: { p: ProviderInfo; onSetup: () => void }) {
     const status = useProviderStatus(p.id);
-    const configured = status.startsWith('已連線');
+    const configured = status.startsWith('已設定');
 
     const actionLabel = !configured
         ? p.multiMode
@@ -1706,7 +1497,7 @@ function ProviderCard({ p, onSetup }: { p: ProviderInfo; onSetup: () => void }) 
         : '管理';
 
     return (
-        <div className={`${s.providerCard} ${p.active ? s.providerCardActive : ''}`}>
+        <div role="group" aria-label={p.name} className={`${s.providerCard} ${p.active ? s.providerCardActive : ''}`}>
             <div className={s.providerHead}>
                 <div
                     className={s.providerIcon}
@@ -1763,10 +1554,8 @@ function ProviderSetupModal({
     })();
 
     const [mode, setMode] = useState<'choose' | 'apikey' | 'oauth'>(initialMode);
-    const [apiKey, setApiKey] = useState(() => {
-        const field = PROVIDER_FIELDS[provider.id] || 'apiKey';
-        return keyStore.get(provider.id, field) || '';
-    });
+    // Do not copy a stored token into the DOM when the user opens 管理.
+    const [apiKey, setApiKey] = useState('');
     const [endpoint, setEndpoint] = useState(
         () => keyStore.get('azure', 'endpoint') || '',
     );
@@ -1788,11 +1577,10 @@ function ProviderSetupModal({
     // Cancel any in-flight OAuth on unmount
     useEffect(() => {
         return () => {
-            if (oauthState === 'pending') {
-                void oauthProviderRef.current?.cancelSignIn();
-            }
+            const pending = oauthProviderRef.current;
+            oauthProviderRef.current = null;
+            void pending?.cancelSignIn();
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     const isAzure = provider.id === 'azure';
@@ -1804,10 +1592,16 @@ function ProviderSetupModal({
         setSaveError(null);
         try {
             const trimmed = apiKey.trim();
-            if (!trimmed) {
-                keyStore.clear(provider.id, apiKeyField);
-            } else {
+            if (trimmed) {
                 keyStore.set(provider.id, apiKeyField, trimmed);
+                if (keyStore.get(provider.id, apiKeyField) !== trimmed) {
+                    throw new Error('無法儲存金鑰，請檢查本機儲存空間。');
+                }
+            }
+            if (provider.id === 'github-models') {
+                if (!keyStore.has(provider.id, apiKeyField)) return;
+                setDefaultProvider(provider.id);
+                if (getDefaultProvider() !== provider.id) throw new Error('無法變更預設服務。');
             }
             if (isAzure) {
                 const ep = endpoint.trim();
@@ -1826,6 +1620,12 @@ function ProviderSetupModal({
 
     const handleClearApiKey = () => {
         keyStore.clear(provider.id, apiKeyField);
+        if (keyStore.has(provider.id, apiKeyField)) {
+            setSaveError('無法清除金鑰，請檢查本機儲存空間。');
+            return;
+        }
+        setSaveError(null);
+        if (getDefaultProvider() === provider.id) setDefaultProvider(null);
         if (isAzure) keyStore.clear('azure', 'endpoint');
         setApiKey('');
         if (isAzure) setEndpoint('');
@@ -1839,23 +1639,26 @@ function ProviderSetupModal({
         oauthProviderRef.current = oauthProvider;
         try {
             await oauthProvider.signIn();
+            if (oauthProviderRef.current !== oauthProvider) return;
+            setDefaultProvider('chatgpt-oauth');
             setOauthState('done');
             dispatchProviderStatusChange();
         } catch (err) {
+            if (oauthProviderRef.current !== oauthProvider) return;
             console.error('[ProviderSetup] OAuth signIn failed:', err);
             setOauthState('error');
             setOauthError(
                 (err as Error)?.message || '登入失敗或被取消。',
             );
         } finally {
-            oauthProviderRef.current = null;
+            if (oauthProviderRef.current === oauthProvider) oauthProviderRef.current = null;
         }
     };
 
     const handleCancelOAuth = async () => {
-        if (oauthProviderRef.current) {
-            await oauthProviderRef.current.cancelSignIn();
-        }
+        const pending = oauthProviderRef.current;
+        oauthProviderRef.current = null;
+        await pending?.cancelSignIn();
         setOauthState('idle');
         setOauthError('已取消登入。');
     };
@@ -1863,6 +1666,7 @@ function ProviderSetupModal({
     const handleSignOutOAuth = async () => {
         const provider = new ChatGPTOAuthProvider();
         await provider.signOut();
+        if (getDefaultProvider() === 'chatgpt-oauth') setDefaultProvider(null);
         setOauthState('idle');
         dispatchProviderStatusChange();
     };
@@ -1905,23 +1709,30 @@ function ProviderSetupModal({
                     </button>
                 </div>
 
+                {provider.id === LOCAL_PROVIDER_ID && (
+                    <LocalOpenAIForm onChange={() => {
+                        dispatchProviderStatusChange();
+                        onClose();
+                    }} />
+                )}
+
                 {provider.multiMode && mode === 'choose' && (
                     <div className={s.modalChoiceGrid}>
                         <button
                             type="button"
                             className={s.modalChoiceCard}
+                            disabled={!apiKeyConfigured}
                             onClick={() => setMode('apikey')}
                         >
                             <div className={s.modalChoiceTitle}>
-                                使用 API Key
+                                API Key（尚未支援）
                                 {apiKeyConfigured && (
                                     <span className={s.modalChoiceBadge}>已設定</span>
                                 )}
                             </div>
                             <div className={s.modalChoiceDesc}>
-                                自備 OpenAI Platform key，按 token 計費。適合輕度使用、開發者帳號。
+                                此版本無法使用 OpenAI Platform 金鑰。已儲存的金鑰可在這裡清除。
                             </div>
-                            <div className={s.modalChoicePill}>API · 按用量</div>
                         </button>
                         <button
                             type="button"
@@ -1942,7 +1753,20 @@ function ProviderSetupModal({
                     </div>
                 )}
 
-                {mode === 'apikey' && (
+                {mode === 'apikey' && provider.id === 'openai' && (
+                    <div className={s.modalForm}>
+                        <p className={s.modalHelp}>此版本尚未支援 OpenAI API key，請使用 ChatGPT 訂閱。</p>
+                        {saveError && <div role="alert" className={s.modalErrorBox}>{saveError}</div>}
+                        <div className={s.modalActions}>
+                            {apiKeyConfigured && (
+                                <PBtn danger onClick={handleClearApiKey}>清除已存的 key</PBtn>
+                            )}
+                            <PBtn primary onClick={() => setMode('oauth')}>使用 ChatGPT 訂閱</PBtn>
+                        </div>
+                    </div>
+                )}
+
+                {mode === 'apikey' && provider.id !== 'openai' && provider.id !== LOCAL_PROVIDER_ID && (
                     <div className={s.modalForm}>
                         {isAzure && (
                             <label className={s.modalField}>
@@ -1959,7 +1783,8 @@ function ProviderSetupModal({
                         <label className={s.modalField}>
                             <span className={s.modalLabel}>API Key</span>
                             <PInput
-                                placeholder={
+                                secret
+                                placeholder={apiKeyConfigured ? '已儲存，留空可沿用原金鑰' :
                                     provider.id === 'openai'
                                         ? 'sk-...'
                                         : provider.id === 'anthropic'
@@ -1977,11 +1802,11 @@ function ProviderSetupModal({
                             />
                         </label>
                         <p className={s.modalHelp}>
-                            Key 只存在本機 (localStorage，namespaced 在 llm.{provider.id}.{apiKeyField})，
-                            不會上傳。可隨時覆寫或清除。
+                            金鑰儲存在本機，連線時會傳給 GitHub 驗證身分。
+                            設為預設後，自動摘要與問答會將相關課堂文字傳給 GitHub Models。
                         </p>
                         {saveError && (
-                            <div className={s.modalErrorBox}>⚠ {saveError}</div>
+                            <div role="alert" className={s.modalErrorBox}>⚠ {saveError}</div>
                         )}
                         <div className={s.modalActions}>
                             {provider.multiMode && (
@@ -1999,7 +1824,7 @@ function ProviderSetupModal({
                                 onClick={handleSaveApiKey}
                                 disabled={!apiKey.trim() && !apiKeyConfigured}
                             >
-                                儲存
+                                儲存並設為預設
                             </PBtn>
                         </div>
                     </div>
@@ -2027,8 +1852,8 @@ function ProviderSetupModal({
                                     </>
                                 ) : (
                                     <>
-                                        按下「開啟登入」會在預設瀏覽器開啟 OpenAI 的 OAuth 頁，授權後
-                                        ClassNote 會收到 access token，接著就能用訂閱方案的額度。
+                                        此功能使用非官方的 Codex 登入流程。授權後，憑證會儲存在本機，
+                                        自動摘要與問答會將相關課堂文字傳給 OpenAI。
                                     </>
                                 )}
                             </div>
@@ -2056,8 +1881,12 @@ function ProviderSetupModal({
                                     取消登入
                                 </PBtn>
                             ) : oauthState === 'done' ? (
-                                <PBtn primary onClick={onClose}>
-                                    完成
+                                <PBtn primary onClick={() => {
+                                    setDefaultProvider('chatgpt-oauth');
+                                    dispatchProviderStatusChange();
+                                    onClose();
+                                }}>
+                                    設為預設
                                 </PBtn>
                             ) : (
                                 <>
@@ -2424,8 +2253,6 @@ export function PAudio() {
     const fontSize = sub?.font_size ?? 16;
     const fontLabel =
         FONT_SIZE_OPTIONS.find((o) => o.value === fontSize)?.label || '標準';
-    const bilingual = sub?.display_mode === 'both';
-
     const deviceLabels = devices.length > 0
         ? ['預設裝置', ...devices.map((d) => d.label || d.deviceId)]
         : ['預設裝置'];
@@ -2505,7 +2332,7 @@ export function PAudio() {
                                         font_color: '#fff',
                                         background_opacity: 0.6,
                                         position: 'bottom',
-                                        display_mode: 'en',
+                                        display_mode: 'both',
                                     }),
                                     font_size: sel.value,
                                 },
@@ -2514,29 +2341,7 @@ export function PAudio() {
                     />
                 }
             />
-            <PRow
-                label="雙語字幕"
-                hint="同時顯示來源 + 翻譯"
-                right={
-                    <PToggle
-                        on={bilingual}
-                        onChange={(v) =>
-                            update({
-                                subtitle: {
-                                    ...(sub || {
-                                        font_size: 16,
-                                        font_color: '#fff',
-                                        background_opacity: 0.6,
-                                        position: 'bottom',
-                                        display_mode: 'en',
-                                    }),
-                                    display_mode: v ? 'both' : 'en',
-                                },
-                            })
-                        }
-                    />
-                }
-            />
+            <SubtitleDisplayMode sub={sub} update={update} />
         </div>
     );
 }
@@ -2918,49 +2723,50 @@ export function PData() {
         }
     };
 
-    const handleNotImplemented = (label: string) => {
-        toastService.show({
-            message: `${label} 功能後端尚未實作`,
-            detail:
-                '前端 UI 已就緒，等對應 Tauri command (export/import/wipe) 寫好後 1 行接上。',
-            type: 'warning',
-        });
-    };
-
-    const handleDangerWipe = async () => {
-        const ok = await confirmService.ask({
-            title: '清空全部本機資料？',
-            message:
-                '這會刪除所有課程、課堂、字幕、筆記、AI 索引、設定。不可逆。\n\n（後端 wipe command 尚未實作，按下「確定」會出 toast 提示而非真清除。）',
-            confirmLabel: '我了解，繼續',
-            variant: 'danger',
-        });
-        if (!ok) return;
-        handleNotImplemented('清空全部');
+    const handleArchive = async (action: 'export' | 'import') => {
+        if (busy) return;
+        setBusy(true);
+        try {
+            const archive = await import('../../services/lectureArchive');
+            if (action === 'export') {
+                if (await archive.exportLectureArchive()) {
+                    toastService.success('文字備份已匯出', '請妥善保管這份未加密的 JSON 檔。');
+                }
+            } else {
+                const count = await archive.importLectureArchive();
+                if (count !== null) {
+                    toastService.success('已匯入文字備份', `新增 ${count} 堂課，原資料已保留。`);
+                }
+            }
+        } catch (err) {
+            toastService.error(action === 'export' ? '匯出失敗' : '匯入失敗', String(err));
+        } finally {
+            setBusy(false);
+        }
     };
 
     return (
         <div>
             <PHeader
                 title="資料管理"
-                hint="本機資料的匯入、匯出、備份；已刪除課程在這裡找得回來。"
+                hint="備份課堂文字，或從回收桶還原已刪除的課程和課堂。"
             />
 
-            <PHead first>匯入 / 匯出</PHead>
+            <PHead first>文字備份</PHead>
             <PRow
-                label="匯出整體 backup"
-                hint="把所有 course / lecture / note 打包成一個 .zip（後端命令尚未實作）"
+                label="匯出 JSON"
+                hint="包含目前帳號的課程、字幕、筆記與摘要。檔案未加密，請妥善保管。不含錄音、PDF、帳號與設定。"
                 right={
-                    <PBtn onClick={() => handleNotImplemented('匯出 backup')}>
+                    <PBtn disabled={busy} onClick={() => handleArchive('export')}>
                         匯出
                     </PBtn>
                 }
             />
             <PRow
-                label="匯入 backup"
-                hint="從 .zip 還原，merge 現有資料，重複 id 跳過（後端命令尚未實作）"
+                label="匯入 JSON"
+                hint="從 ClassNoteAI 文字備份建立新的課程與課堂。重複匯入會新增副本，原資料會保留。"
                 right={
-                    <PBtn onClick={() => handleNotImplemented('匯入 backup')}>
+                    <PBtn disabled={busy} onClick={() => handleArchive('import')}>
                         選擇檔案
                     </PBtn>
                 }
@@ -3185,16 +2991,6 @@ export function PData() {
                 )}
             </PRow>
 
-            <PHead>危險區</PHead>
-            <PRow
-                label="清空全部本機資料"
-                hint="刪除所有 course / lecture / note / 字幕 / RAG index / 設定。不可逆。"
-                right={
-                    <PBtn danger onClick={handleDangerWipe}>
-                        清空…
-                    </PBtn>
-                }
-            />
         </div>
     );
 }
@@ -3627,8 +3423,12 @@ export function PAbout() {
             />
             <PRow
                 label="使用者指南"
-                hint="基本操作 / FAQ / 鍵盤快捷鍵 — 尚無 docs URL，等網站上線後接"
-                right={<PBtn disabled>留白</PBtn>}
+                hint="在 GitHub 閱讀安裝步驟與使用說明"
+                right={
+                    <PBtn onClick={() => handleOpenGitHub(`${REPOSITORY_URL}#readme`)}>
+                        開啟說明
+                    </PBtn>
+                }
             />
         </div>
     );

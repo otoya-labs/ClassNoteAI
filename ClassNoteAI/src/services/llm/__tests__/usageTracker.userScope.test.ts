@@ -17,18 +17,8 @@
  * vi.resetModules between tests so the module-level `usageTracker`
  * singleton picks up the fresh authService mock for each scenario.
  *
- * cp75.37 · 5.6 — note on the vi.resetModules() pattern.
- *
- * usageTracker is a module-level singleton; its constructor reads from
- * localStorage and binds the (then-current) `authService.getUserIdSegment`
- * exactly once. Per-test mock re-assignment of `userIdSegmentMock`
- * therefore has NO effect on an already-imported singleton. The fix is
- * `vi.resetModules()` followed by a fresh `await import('../usageTracker')`
- * — every test that needs a different segment MUST use this pattern.
- *
- * Constraint: do NOT replace this with a top-of-file `import { usageTracker }`
- * — that would freeze the singleton at the very first segment we set.
- * The current per-test dynamic-import is intentional, not fragile.
+ * Tests include switching users without reloading the module, as the
+ * desktop app can do during sign-out and sign-in.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -96,6 +86,18 @@ describe('usageTracker · cp75.26 user-scoped storage', () => {
 
         // And "dana"'s blob is still where we left it.
         expect(localStorage.getItem('dana::llm.usageTracker.events.v1')).toBe(danaBlob);
+    });
+
+    it('switches the in-memory history when the account changes without a restart', async () => {
+        const { usageTracker } = await import('../usageTracker');
+        usageTracker.record({ providerId: 'p', model: 'm', task: 'chat', inputTokens: 10, outputTokens: 5 });
+        userIdSegmentMock = vi.fn(() => 'other');
+        expect(usageTracker.totals()).toEqual([]);
+        usageTracker.record({ providerId: 'p', model: 'm', task: 'chat', inputTokens: 3, outputTokens: 2 });
+        expect(usageTracker.totals()[0].inputTokens).toBe(3);
+        userIdSegmentMock = vi.fn(() => 'dana');
+        expect(usageTracker.latest()?.inputTokens).toBe(10);
+        expect(usageTracker.since()).toHaveLength(1);
     });
 
     it('falls back to the default_user segment when authService returns no user', async () => {

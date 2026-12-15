@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "lecture-archive",
+  "description": "Read and write text archives at paths selected in the main window's file dialog.",
+  "windows": ["main"],
+  "permissions": ["fs:allow-read-text-file", "fs:allow-write-text-file"]
+}

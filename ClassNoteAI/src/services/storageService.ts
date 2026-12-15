@@ -358,7 +358,7 @@ class StorageService {
       const description =
         preservedRaw?.trim() ?? course.description?.trim() ?? '';
       let pdfData = options.pdfData ?? null;
-      if (!pdfData) {
+      if (!pdfData && options.source !== 'description') {
         pdfData = await this.getCourseSyllabusPdfData(course.id);
       }
 
@@ -421,7 +421,10 @@ class StorageService {
       const refreshedCourse = (await this.getCourse(course.id)) ?? course;
       await this.saveCourse({
         ...refreshedCourse,
-        syllabus_info: buildFailedCourseSyllabusInfo(message, options.source),
+        syllabus_info: {
+          ...refreshedCourse.syllabus_info,
+          ...buildFailedCourseSyllabusInfo(message, options.source),
+        },
         updated_at: new Date().toISOString(),
       });
       // Best-effort: route fixable error toasts to the right settings tab.
@@ -466,8 +469,11 @@ class StorageService {
       await this.saveCourseSyllabusPdf(course.id, options.pdfData);
     }
 
+    // A text or URL re-import replaces the source. An old PDF may still
+    // exist on disk and must not be sent along with the new syllabus.
+    const priorSource = toCourseSyllabusRecord(course.syllabus_info)?.[COURSE_SYLLABUS_SOURCE_KEY];
     const source = getCourseSyllabusSource(
-      !!options.pdfData || !!options.forceRegenerate,
+      !!options.pdfData || (!!options.forceRegenerate && priorSource !== 'description'),
       description.length > 0,
     );
     const courseToSave = shouldGenerate
@@ -599,6 +605,7 @@ class StorageService {
   async deleteCourse(id: string): Promise<void> {
     const userId = authService.getUser()?.username || 'default_user';
     await invoke('delete_course', { id, userId });
+    window.dispatchEvent(new CustomEvent('classnote-search-changed'));
   }
 
   /**
@@ -617,6 +624,7 @@ class StorageService {
     // Ensure lecture has is_deleted
     const lectureToSave = { ...lecture, is_deleted: lecture.is_deleted ?? false };
     await invoke('save_lecture', { lecture: lectureToSave, userId: currentUser });
+    window.dispatchEvent(new CustomEvent('classnote-search-changed'));
   }
 
   /**
@@ -640,6 +648,7 @@ class StorageService {
   async deleteLecture(id: string): Promise<void> {
     const userId = authService.getUser()?.username || 'default_user';
     await invoke('delete_lecture', { id, userId });
+    window.dispatchEvent(new CustomEvent('classnote-search-changed'));
   }
 
   /**
@@ -1148,6 +1157,7 @@ class StorageService {
   async restoreCourse(id: string): Promise<void> {
     const userId = authService.getUser()?.username || 'default_user';
     await invoke('restore_course', { id, userId });
+    window.dispatchEvent(new CustomEvent('classnote-search-changed'));
   }
 
   /**
@@ -1156,6 +1166,7 @@ class StorageService {
   async restoreLecture(id: string): Promise<void> {
     const userId = authService.getUser()?.username || 'default_user';
     await invoke('restore_lecture', { id, userId });
+    window.dispatchEvent(new CustomEvent('classnote-search-changed'));
   }
 
   /**

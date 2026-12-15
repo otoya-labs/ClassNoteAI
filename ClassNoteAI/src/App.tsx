@@ -10,6 +10,7 @@ import ConfirmDialog from "./components/ConfirmDialog";
 import AIChatWindow from "./components/AIChatWindow";
 import type { RecoverableSession } from "./services/recordingRecoveryService";
 import { storageService } from "./services/storageService";
+import { gemmaLaunchArgs, type GemmaSidecarStatus } from "./services/gemmaSidecar";
 import { setupService } from "./services/setupService";
 import { toastService } from "./services/toastService";
 import { confirmService } from "./services/confirmService";
@@ -22,6 +23,7 @@ import { useAgentAutomationBridge } from "./services/agentAutomationService";
 import { useAgentAiStateBridge } from "./services/agentAiStateService";
 import { useAgentWorkflowBridge } from "./services/agentWorkflowService";
 import { useAuth } from "./contexts/AuthContext";
+import type { User } from "./services/authService";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type AppState = 'loading' | 'setup' | 'ready';
@@ -204,19 +206,19 @@ export async function runBootRecoveryThenSweep(
 }
 
 function App() {
-  const [appState, setAppState] = useState<AppState>('loading');
-  const [recoverableSessions, setRecoverableSessions] = useState<RecoverableSession[]>([]);
   const { user } = useAuth();
   useAgentAutomationBridge();
-  useAgentAiStateBridge();
-  useAgentWorkflowBridge();
+
+  // Credentials and defaults are scoped by the local username. AuthContext
+  // re-renders this gate after login or registration. Never mark setup done
+  // here, or mount the first-run forms against the anonymous storage bucket.
+  if (!user) return <LoginScreen onComplete={() => {}} />;
 
   // Detached AI 助教 webview: spawned by openDetachedAiTutor with the
   // `?aiTutorWindow=1` query flag. That window shares this bundle
   // (Tauri serves the same `/` index.html) so we branch at the top of
   // App to render a minimal standalone shell instead of H18DeepApp.
-  // Skips setup/login checks -- the main window already passed them
-  // when the user clicked the AI 助教 button.
+  // The main window already passed setup when the user opened the tutor.
   const aiTutorWindow = typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('aiTutorWindow') === '1';
   if (aiTutorWindow) {
@@ -228,6 +230,21 @@ function App() {
       </ErrorBoundary>
     );
   }
+
+  return <SignedInApp key={user.username} user={user} />;
+}
+
+function ReadyApp({ onRequestClose }: { onRequestClose: () => void }) {
+  // Model discovery may authenticate with the selected provider. Wait
+  // until the user has finished (or skipped) choosing one.
+  useAgentAiStateBridge();
+  useAgentWorkflowBridge();
+  return <H18DeepApp onRequestClose={onRequestClose} />;
+}
+
+function SignedInApp({ user }: { user: User }) {
+  const [appState, setAppState] = useState<AppState>('loading');
+  const [recoverableSessions, setRecoverableSessions] = useState<RecoverableSession[]>([]);
 
   // Check setup status on mount
   useEffect(() => {
@@ -339,42 +356,27 @@ function App() {
     };
   }, [appState, user]);
 
-  // App-level Gemma sidecar 自動啟動。Provider=gemma 時錄音中要靠
-  // llama-server 翻譯，但 H18 移植過程把舊 SettingsTranslation 的
-  // 「啟動 sidecar」按鈕拿掉（PTranslate 沒接進去）→ 使用者沒地方按
-  // → 字幕只有英文沒中文。改在啟動時自動 spawn：
-  //  - 如果 model 不存在 → no-op（使用者去設定頁下載）
-  //  - 如果 sidecar 已在跑 → idempotent (已 already_running)
-  //  - 如果 spawn 失敗 → 安靜（toast 不打擾，只 console warn）
-  // 真要 stop / restart 還是去 PTranslate 操作。
+  // Start only after login so the saved provider, opt-out, model and port
+  // apply before the first local translation request.
   useEffect(() => {
     if (appState !== 'ready' || !user) return;
-    const t = setTimeout(async () => {
+    let cancelled = false;
+    void (async () => {
       try {
-        const settings = await storageService.getAppSettings();
-        const provider = settings?.translation?.provider || 'gemma';
-        if (provider !== 'gemma') return;
+        const t = (await storageService.getAppSettings())?.translation;
+        if (cancelled || t?.enabled === false || (t?.provider ?? 'gemma') !== 'gemma') return;
         const { invoke } = await import('@tauri-apps/api/core');
-        const status = await invoke<{
-          model_present: boolean;
-          model_path: string;
-          sidecar_running: boolean;
-        }>('get_gemma_status').catch(() => null);
-        if (!status?.model_present) {
-          console.log('[App] Gemma model not downloaded — sidecar autostart skipped');
-          return;
-        }
-        if (status.sidecar_running) return;
-        const result = await invoke<string>('start_gemma_sidecar', {
-          modelPath: status.model_path,
-          port: null,
-        }).catch((err) => `error:${err}`);
+        const status = await invoke<GemmaSidecarStatus>('get_gemma_status');
+        if (cancelled || status?.sidecar_running) return;
+        const args = gemmaLaunchArgs(status, t);
+        if (!args) return;
+        const result = await invoke<string>('start_gemma_sidecar', args);
         console.log('[App] Gemma sidecar autostart:', result);
       } catch (err) {
         console.warn('[App] Gemma sidecar autostart failed (non-fatal):', err);
       }
-    }, 4000);
-    return () => clearTimeout(t);
+    })();
+    return () => { cancelled = true; };
   }, [appState, user]);
 
   // v0.5.2 audit follow-up: surface migration notices to the user.
@@ -577,14 +579,9 @@ function App() {
     return <SetupWizard onComplete={handleSetupComplete} />;
   }
 
-  // Show login screen if user not logged in
-  if (!user) {
-    return <LoginScreen onComplete={() => setAppState('ready')} />;
-  }
-
   return (
     <ErrorBoundary>
-      <H18DeepApp onRequestClose={() => void requestClose()} />
+      <ReadyApp onRequestClose={() => void requestClose()} />
       <RecoveryPromptModal
         sessions={recoverableSessions}
         onSessionResolved={(id) =>

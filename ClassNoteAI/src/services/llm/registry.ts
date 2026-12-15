@@ -7,19 +7,16 @@
  * rather than a code change.
  */
 
+import { getDefaultProvider } from './defaultProvider';
+import { LocalOpenAIProvider, LOCAL_PROVIDER_ID } from './providers/local-openai';
 import { ChatGPTOAuthProvider } from './providers/chatgpt-oauth';
 import { GitHubModelsProvider } from './providers/github-models';
 import { LLMProvider, LLMProviderDescriptor } from './types';
 
-// v0.5.2 ships only the two providers we've actually verified end-to-end:
-// GitHub Models (Copilot subscription PAT) and ChatGPT OAuth (Codex flow).
-// Anthropic / OpenAI / Gemini API-key providers exist in git history and
-// are re-addable when each is independently verified — removing them from
-// the picker keeps us from silently shipping broken options. See README /
-// CHANGELOG for the re-add roadmap.
 const PROVIDERS: Record<string, () => LLMProvider> = {
   'github-models': () => new GitHubModelsProvider(),
   'chatgpt-oauth': () => new ChatGPTOAuthProvider(),
+  [LOCAL_PROVIDER_ID]: () => new LocalOpenAIProvider(),
 };
 
 /** Cached instances so provider state (e.g. cached tokens) sticks around. */
@@ -46,6 +43,12 @@ export function getProvider(id: string): LLMProvider {
  * returns null so callers can show a "set up AI" prompt.
  */
 export async function resolveActiveProvider(preferredId?: string): Promise<LLMProvider | null> {
+  preferredId ??= getDefaultProvider();
+  // A local selection must never send course data to a cloud fallback.
+  if (preferredId === LOCAL_PROVIDER_ID) {
+    const local = getProvider(LOCAL_PROVIDER_ID);
+    return (await local.isConfigured()) ? local : null;
+  }
   const order = preferredId
     ? [preferredId, ...Object.keys(PROVIDERS).filter((id) => id !== preferredId)]
     : Object.keys(PROVIDERS);

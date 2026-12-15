@@ -53,6 +53,7 @@ vi.mock('../audioRecorder', () => ({
 
 vi.mock('../transcriptionService', () => ({
     transcriptionService: {
+        detachSubtitleBridge: vi.fn(),
         setLectureId: vi.fn(),
         start: vi.fn(async () => undefined),
         stop: vi.fn(async () => undefined),
