@@ -1,38 +1,14 @@
-/**
- * SetupWizard smoke tests.
- *
- * 999-line component with 8+ visual steps. This suite validates the
- * load-bearing contracts only — full per-step coverage is a follow-up
- * PR's job.
- *
- *   - mounts on the welcome step
- *   - "開始設置" advances to the language step
- *   - language step exposes the source/target dropdowns
- *   - regression #49 (from checklist Phase 1 §SetupWizard): the AI
- *     provider step is reachable in the wizard flow (sanity that the
- *     step exists at all; full provider validation deferred)
- *   - calls onComplete callback when the wizard finishes (we shortcut
- *     by setting initial state via setupService mock)
- *
- * AIProviderSettings is stubbed because it has its own service deps
- * that we don't want to drag into the wizard tests.
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { setMockInvokeResult } from '../../test/setup';
+import { storageService } from '../../services/storageService';
 import { render, screen, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
-vi.mock('../../services/setupService', () => ({
-    setupService: {
-        checkStatus: vi.fn(() =>
-            Promise.resolve({
-                is_complete: false,
-                missing_components: [],
-                installed_components: [],
-            }),
-        ),
-        installAll: vi.fn(() => Promise.resolve()),
-        markComplete: vi.fn(() => Promise.resolve()),
+vi.mock('../../services/storageService', () => ({
+    storageService: {
+        getAppSettings: vi.fn(async () => ({})),
+        saveAppSettings: vi.fn(async () => {}),
     },
 }));
 
@@ -40,7 +16,7 @@ vi.mock('../../services/consentService', () => ({
     consentService: {
         getRecordingConsentState: vi.fn(() =>
             Promise.resolve({
-                acknowledged: false,
+                acknowledged: true,
                 acknowledgedAt: undefined,
                 version: 1,
             }),
@@ -117,25 +93,62 @@ describe('SetupWizard — smoke', () => {
     });
 });
 
-describe('SetupWizard — language step', () => {
-    beforeEach(() => {
-        // No-op — wizard starts at welcome by default.
-    });
-
-    it('language step exposes source and target language pickers', async () => {
+describe('SetupWizard — first recording', () => {
+    async function openInstallation() {
         const user = userEvent.setup();
+        setMockInvokeResult('check_setup_status', {
+            is_complete: false,
+            total_download_size_mb: 851,
+            requirements: [
+                { id: 'nemotron_model', name: 'Nemotron INT8', category: 'Model', status: 'NotInstalled', install_size_mb: 851, is_optional: false },
+                { id: 'embedding_model', name: 'BGE', category: 'Model', status: 'NotInstalled', install_size_mb: 128, is_optional: true },
+            ],
+        });
         render(<SetupWizard onComplete={vi.fn()} />);
         await user.click(screen.getByRole('button', { name: /開始設置/ }));
-        // The language step renders source-lang + target-lang select-
-        // style controls. We assert the step exists by looking for any
-        // copy / control unique to it. The source-lang options include
-        // 'auto' and the target-lang default is 'zh-TW' — we can find
-        // these as visible text labels.
-        // Defer hunting the exact selector to a follow-up integration
-        // test; here we just confirm the step rendered.
-        // The language step heading is what we care about — assert by
-        // looking for the wizard's per-step container class.
-        const stepRoots = document.querySelectorAll('.setup-step');
-        expect(stepRoots.length).toBeGreaterThan(0);
+        expect(screen.getByText(/即時轉錄目前只支援英語/)).toBeInTheDocument();
+        expect(screen.getByText(/若選擇 Google，字幕文字會傳給 Google/)).toBeInTheDocument();
+        expect(screen.getAllByRole('combobox')).toHaveLength(1);
+        await user.click(screen.getByRole('button', { name: /繼續/ }));
+        await user.click(await screen.findByRole('button', { name: /跳過此步驟/ }));
+        await user.click(await screen.findByRole('button', { name: /繼續/ }));
+        await screen.findByText('Nemotron INT8');
+        return user;
+    }
+
+    it('defaults to the live English model without optional downloads', async () => {
+        const user = await openInstallation();
+        expect(storageService.saveAppSettings).toHaveBeenCalledWith(expect.objectContaining({
+            translation: { source_language: 'en', target_language: 'zh-TW' },
+        }));
+        await user.click(screen.getByRole('button', { name: /開始安裝/ }));
+        expect(invoke).toHaveBeenCalledWith('start_setup_installation', { requirementIds: ['nemotron_model'] });
+        expect(await screen.findByText('設置完成！')).toBeInTheDocument();
+        expect(invoke).toHaveBeenCalledWith('mark_setup_complete');
+        expect(screen.queryByText(/翻譯功能已就緒/)).not.toBeInTheDocument();
+    });
+
+    it('does not mark setup complete when cancellation races a successful download', async () => {
+        const user = await openInstallation();
+        let finish!: () => void;
+        setMockInvokeResult('start_setup_installation', new Promise<void>(resolve => {
+            finish = resolve;
+        }));
+        await user.click(screen.getByRole('button', { name: /開始安裝/ }));
+        await user.click(await screen.findByRole('button', { name: /取消安裝/ }));
+        expect(invoke).toHaveBeenCalledWith('cancel_setup_installation');
+        expect(screen.queryByRole('button', { name: /開始安裝/ })).not.toBeInTheDocument();
+        finish();
+        expect(await screen.findByRole('button', { name: /開始安裝/ })).toBeEnabled();
+        expect(invoke).not.toHaveBeenCalledWith('mark_setup_complete');
+    });
+
+    it('offers a retry instead of completing when model installation fails', async () => {
+        const user = await openInstallation();
+        setMockInvokeResult('start_setup_installation', new Error('incomplete download'));
+        await user.click(screen.getByRole('button', { name: /開始安裝/ }));
+        expect(await screen.findByText(/incomplete download/)).toBeInTheDocument();
+        expect(invoke).not.toHaveBeenCalledWith('mark_setup_complete');
+        expect(screen.getByRole('button', { name: /開始安裝/ })).toBeEnabled();
     });
 });

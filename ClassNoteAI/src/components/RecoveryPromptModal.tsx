@@ -38,7 +38,11 @@ export default function RecoveryPromptModal({
     const handleRecover = async (session: RecoverableSession) => {
         setActionState(session.lectureId, { inFlight: true });
         try {
-            const path = await recordingRecoveryService.recover(session.lectureId);
+            const path = await recordingRecoveryService.recover(
+                session.lectureId,
+                session.durationSeconds,
+                session.finalizedPath,
+            );
             console.log(`[Recovery] Recovered ${session.lectureId} → ${path}`);
             setActionState(session.lectureId, { inFlight: false, done: true });
             onSessionResolved(session.lectureId);
@@ -150,7 +154,7 @@ export default function RecoveryPromptModal({
                             未完成的錄音（{remaining.length}）
                         </h2>
                         <p className={s.description}>
-                            上次錄音時 app 沒有正常結束。這些音檔還保存在磁碟上，可以選擇還原成 WAV，或直接丟棄。
+                            上次錄音中斷了。還原後，可以在原本的課堂播放已儲存的音訊。
                         </p>
                     </div>
                     {remaining.length > 1 && (
@@ -164,7 +168,7 @@ export default function RecoveryPromptModal({
                                 <Sparkles size={12} />
                                 全部還原
                             </button>
-                            <button
+                            {!remaining.some(session => session.finalizedPath) && <button
                                 onClick={handleDiscardAll}
                                 disabled={anyInFlight}
                                 className={`${s.bulkBtn} ${s.bulkDiscard}`}
@@ -172,7 +176,7 @@ export default function RecoveryPromptModal({
                             >
                                 <Trash2 size={12} />
                                 全部丟棄
-                            </button>
+                            </button>}
                         </div>
                     )}
                 </div>
@@ -220,14 +224,22 @@ export default function RecoveryPromptModal({
                                         </div>
                                     )}
                                 </div>
-                                <button
+                                {session.finalizedPath ? (
+                                    <button
+                                        onClick={() => handleSkipUntilNextLaunch(session)}
+                                        disabled={state.inFlight}
+                                        className={s.rowBtn}
+                                    >
+                                        下次再處理
+                                    </button>
+                                ) : <button
                                     onClick={() => handleDiscard(session)}
                                     disabled={state.inFlight}
                                     className={`${s.rowBtn} ${s.rowDiscard}`}
                                 >
                                     <Trash2 size={12} />
                                     丟棄
-                                </button>
+                                </button>}
                                 <button
                                     onClick={() => handleRecover(session)}
                                     disabled={state.inFlight}
@@ -250,7 +262,6 @@ export default function RecoveryPromptModal({
                         <X size={11} />
                         關閉本視窗前請先處理所有項目
                     </span>
-                    <span className={s.footerVer}>v0.5.2 crash-recovery</span>
                 </div>
             </div>
         </div>

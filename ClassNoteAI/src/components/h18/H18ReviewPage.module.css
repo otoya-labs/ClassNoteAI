@@ -74,7 +74,8 @@
     white-space: nowrap;
 }
 
-.audioToggle {
+.audioToggle,
+.cloudSetup {
     margin-left: auto;
     padding: 6px 12px;
     font-size: 11px;
@@ -91,7 +92,12 @@
     transition: background 120ms, color 120ms;
 }
 
-.audioToggle:hover {
+.cloudSetup {
+    margin-left: 0;
+}
+
+.audioToggle:hover,
+.cloudSetup:hover {
     background: var(--h18-row-hover);
     color: var(--h18-text);
 }
@@ -323,10 +329,6 @@
     font-weight: 800;
     font-family: var(--h18-font-mono);
     margin-bottom: 10px;
-}
-
-.tocHeadGap {
-    margin-top: 20px;
 }
 
 .tocRow {
@@ -835,16 +837,6 @@
     color: var(--h18-text-dim);
     font-size: 12px;
     line-height: 1.6;
-}
-
-.tabEmptyTag {
-    margin-top: 8px;
-    font-size: 9px;
-    letter-spacing: 0.18em;
-    color: var(--h18-text-faint);
-    text-transform: uppercase;
-    font-family: var(--h18-font-mono);
-    font-weight: 800;
 }
 
 .notFound {

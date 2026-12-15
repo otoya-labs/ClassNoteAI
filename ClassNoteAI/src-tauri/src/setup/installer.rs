@@ -11,6 +11,8 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use super::progress::Progress;
+use super::requirements::ASR_MODEL_ID;
+use crate::asr::parakeet_model::{self, Variant};
 
 // Global cancellation flag
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
@@ -37,12 +39,13 @@ fn is_cancelled() -> bool {
 // that end users don't need. The app is self-contained after packaging.
 
 /// Download a file with progress reporting
-pub async fn download_file(
+async fn download_file(
     url: &str,
     dest: &Path,
     task_id: &str,
     task_name: &str,
     progress_tx: mpsc::Sender<Progress>,
+    expected_size: Option<u64>,
 ) -> Result<(), String> {
     progress_tx
         .send(Progress::pending(task_id, task_name))
@@ -88,7 +91,8 @@ pub async fn download_file(
 
     while let Some(chunk_result) = stream.next().await {
         if is_cancelled() {
-            // Clean up partial file
+            // Release the handle before removing the partial file on Windows.
+            drop(file);
             tokio::fs::remove_file(dest).await.ok();
             return Err("Download cancelled".to_string());
         }
@@ -117,64 +121,66 @@ pub async fn download_file(
         }
     }
 
-    progress_tx
-        .send(Progress::completed(task_id, task_name))
+    use tokio::io::AsyncWriteExt;
+    file.flush()
         .await
-        .ok();
+        .map_err(|e| format!("Write error: {}", e))?;
+    if let Some(expected) = expected_size {
+        verify_download_size(dest, downloaded, expected)?;
+    } else {
+        progress_tx
+            .send(Progress::completed(task_id, task_name))
+            .await
+            .ok();
+    }
     Ok(())
 }
 
-/// Download and extract a model archive
-pub async fn download_and_extract_model(
-    url: &str,
-    dest_dir: &Path,
-    task_id: &str,
-    task_name: &str,
-    progress_tx: mpsc::Sender<Progress>,
-) -> Result<(), String> {
-    let temp_zip = dest_dir.with_extension("zip");
-
-    // Download
-    download_file(url, &temp_zip, task_id, task_name, progress_tx.clone()).await?;
-
-    if is_cancelled() {
-        tokio::fs::remove_file(&temp_zip).await.ok();
-        return Err("Cancelled".to_string());
+fn verify_download_size(path: &Path, actual: u64, expected: u64) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!(
+            "模型檔案大小不符 ({})，預期 {} 位元組，實際 {} 位元組。請重新安裝。",
+            path.display(),
+            expected,
+            actual
+        ));
     }
+    Ok(())
+}
 
-    // Extract
-    progress_tx
-        .send(Progress::in_progress(task_id, task_name, 95, 100).with_message("正在解壓縮..."))
-        .await
-        .ok();
-
-    // Use std::fs for zip extraction (sync operation)
-    let zip_path = temp_zip.clone();
-    let dest = dest_dir.to_path_buf();
-
-    tokio::task::spawn_blocking(move || {
-        let file =
-            std::fs::File::open(&zip_path).map_err(|e| format!("Failed to open zip: {}", e))?;
-
-        let mut archive =
-            zip::ZipArchive::new(file).map_err(|e| format!("Failed to read zip: {}", e))?;
-
-        std::fs::create_dir_all(&dest).map_err(|e| format!("Failed to create directory: {}", e))?;
-
-        archive
-            .extract(&dest)
-            .map_err(|e| format!("Failed to extract: {}", e))?;
-
-        // Clean up zip file
-        std::fs::remove_file(&zip_path).ok();
-
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| format!("Task error: {}", e))??;
-
-    progress_tx
-        .send(Progress::completed(task_id, task_name))
+async fn install_asr(tx: mpsc::Sender<Progress>) -> Result<(), String> {
+    if parakeet_model::first_present().is_none() {
+        let variant = Variant::Int8;
+        for config in parakeet_model::all_download_configs(variant)? {
+            if is_cancelled() {
+                return Err("Installation cancelled by user".to_string());
+            }
+            let size = config.expected_size.ok_or("Missing Nemotron file size")?;
+            if std::fs::metadata(&config.output_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+            {
+                continue;
+            }
+            let name = config
+                .output_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            download_file(
+                &config.url,
+                &config.output_path,
+                ASR_MODEL_ID,
+                &format!("下載 Nemotron INT8 ({name})"),
+                tx.clone(),
+                Some(size),
+            )
+            .await?;
+        }
+        if !parakeet_model::is_present(variant) {
+            return Err("Nemotron 模型未完整下載，請重新安裝。".to_string());
+        }
+    }
+    tx.send(Progress::completed(ASR_MODEL_ID, "Nemotron 英語轉錄模型"))
         .await
         .ok();
     Ok(())
@@ -203,46 +209,9 @@ pub async fn install_requirements(
         }
 
         match req_id.as_str() {
-            // NOTE: Removed homebrew, cmake, ffmpeg install handlers
-            // These are development dependencies, not needed for end users
-            "whisper_model" => {
-                // Whisper models are single .bin files from Hugging Face
-                // 使用統一路徑: {app_data}/models/whisper/
-                let whisper_dir = crate::paths::get_whisper_models_dir()?;
-                std::fs::create_dir_all(&whisper_dir)
-                    .map_err(|e| format!("創建目錄失敗: {}", e))?;
-
-                let dest_file = whisper_dir.join("ggml-base.bin");
-                download_file(
-                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-                    &dest_file,
-                    "whisper_model",
-                    "下載 Whisper 模型",
-                    tx.clone(),
-                )
-                .await?;
-            }
-            "translation_model" => {
-                // Translation model from GitHub Releases (ZIP file to extract)
-                // 使用統一路徑: {app_data}/models/translation/
-                let translation_dir = crate::paths::get_translation_models_dir()?;
-                let dest = translation_dir.join("m2m100-418M-ct2-int8");
-                download_and_extract_model(
-                    "https://github.com/sklonely/ClassNoteAI/releases/download/v0.1.2-models/m2m100-418M-ct2-int8.zip",
-                    &dest,
-                    "translation_model",
-                    "下載翻譯模型",
-                    tx.clone()
-                ).await?;
-            }
+            ASR_MODEL_ID => install_asr(tx.clone()).await?,
             "embedding_model" => {
-                // Embedding model from Hugging Face (individual files).
-                // v0.5.2: switched from nomic-embed-text-v1 to BAAI/bge-small-en-v1.5.
-                // Reason: nomic uses NomicBert (rotary embeddings + SwiGLU), which
-                // Candle's stock BertModel::load cannot decode — it always fails
-                // with "cannot find tensor embeddings.position_embeddings.weight".
-                // bge-small-en-v1.5 is a standard BERT (384-d, ~33 MB) that loads
-                // cleanly. Cross-lingual zh→en queries are translated upstream.
+                // Optional PDF alignment and semantic search model.
                 let embedding_dir = crate::paths::get_embedding_models_dir()?;
                 let dest_dir = embedding_dir.join("bge-small-en-v1.5");
                 std::fs::create_dir_all(&dest_dir).map_err(|e| format!("創建目錄失敗: {}", e))?;
@@ -268,22 +237,31 @@ pub async fn install_requirements(
                         "embedding_model",
                         &format!("下載 Embedding 模型 ({})", local_file),
                         tx.clone(),
+                        None,
                     )
                     .await?;
                 }
             }
-            _ => {
-                println!("[Setup] Unknown requirement: {}", req_id);
-            }
+            _ => return Err(format!("無法自動安裝此項目：{req_id}")),
         }
     }
-
+    if is_cancelled() {
+        return Err("Installation cancelled by user".to_string());
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_model_cannot_finish_setup() {
+        let path = Path::new("encoder.onnx");
+        assert!(verify_download_size(path, 42, 42).is_ok());
+        assert!(verify_download_size(path, 41, 42).is_err());
+        assert!(verify_download_size(path, 43, 42).is_err());
+    }
 
     #[tokio::test]
     async fn test_cancel_flag() {

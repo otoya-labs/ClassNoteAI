@@ -1,4 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import { readFile } from "@tauri-apps/plugin-fs";
 import { invoke } from "@tauri-apps/api/core";
 import { mediaDialogExtensions } from "../utils/mediaFileTypes";
 
@@ -20,17 +21,16 @@ export async function selectPDFFile(): Promise<{ path: string; data: ArrayBuffer
     });
 
     if (selected && typeof selected === "string") {
-      // 使用 Tauri 命令讀取文件內容
-      const fileData = await invoke<number[]>("read_binary_file", { path: selected });
-      // 將 Vec<u8> 轉換為 ArrayBuffer
-      const arrayBuffer = new Uint8Array(fileData).buffer;
-      return { path: selected, data: arrayBuffer };
+      // The native picker grants plugin-fs access only to this selected file.
+      // The custom read_binary_file command is restricted to app data.
+      const bytes = await readFile(selected);
+      return { path: selected, data: bytes.buffer };
     }
 
     return null;
   } catch (error) {
     console.error("文件選擇失敗:", error);
-    return null;
+    throw new Error("無法讀取 PDF，請重新選擇檔案。");
   }
 }
 

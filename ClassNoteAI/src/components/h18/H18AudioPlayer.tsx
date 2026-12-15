@@ -20,7 +20,7 @@ export interface H18AudioPlayerProps {
     /** Notify parent of progress changes for transcript auto-follow. */
     onTimeUpdate?: (seconds: number) => void;
     /** Optional external seek requests (e.g. clicking transcript line). */
-    seekTo?: number | null;
+    seekTo?: { seconds: number } | null;
     onClose: () => void;
 }
 
@@ -123,7 +123,7 @@ export default function H18AudioPlayer({
     useEffect(() => {
         if (seekTo == null || !audioRef.current) return;
         try {
-            audioRef.current.currentTime = seekTo;
+            audioRef.current.currentTime = seekTo.seconds;
         } catch (err) {
             console.warn('[H18AudioPlayer] seek failed:', err);
         }

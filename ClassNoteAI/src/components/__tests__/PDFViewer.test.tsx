@@ -7,11 +7,8 @@
  *     pdfjs init, no crash)
  *   - The forwarded ref handle exposes scrollToPage + getCurrentPage
  *
- * Out of scope for this suite (deferred to E2E or future canvas-aware
- * harness): actual page rendering, IntersectionObserver-driven page
- * tracking, zoom interaction. jsdom has no real Canvas + no
- * IntersectionObserver, and pdfjs-dist requires DOMMatrix at module
- * load time. We mock pdfjs entirely so the module loads at all.
+ * Use two landscape slides to exercise page tracking and sizing.
+ * PDF.js rendering and browser layout are mocked in jsdom.
  *
  * The auto-follow regression #69 (subtitle page_number drives
  * setCurrentPage) is covered separately by the LectureView integration
@@ -20,37 +17,86 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRef } from 'react';
-import { render, cleanup } from '@testing-library/react';
+import { act, render, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 
 vi.mock('pdfjs-dist', () => ({
     GlobalWorkerOptions: { workerSrc: '' },
     getDocument: vi.fn(() => ({
-        promise: Promise.reject(new Error('not used in smoke tests')),
+        promise: Promise.resolve({
+            numPages: 2,
+            getPage: async () => ({
+                getViewport: ({ scale }: { scale: number }) => ({
+                    width: 768 * scale,
+                    height: 576 * scale,
+                }),
+                render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+            }),
+        }),
     })),
 }));
 
-// IntersectionObserver isn't in jsdom — provide a no-op stub so the
-// component's mount-time observer init doesn't throw.
+let report: (entries: { target: HTMLCanvasElement; intersectionRatio: number; isIntersecting: boolean }[]) => void;
+const observed = new Set<Element>();
 beforeEach(() => {
-    Object.defineProperty(globalThis, 'IntersectionObserver', {
-        configurable: true,
-        writable: true,
-        value: vi.fn(() => ({
-            observe: vi.fn(),
-            unobserve: vi.fn(),
-            disconnect: vi.fn(),
-            takeRecords: vi.fn(() => []),
-        })),
+    observed.clear();
+    vi.stubGlobal('IntersectionObserver', class {
+        constructor(callback: typeof report) { report = callback; }
+        observe(target: Element) { observed.add(target); }
+        disconnect() { observed.clear(); }
     });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(768);
 });
 
 afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
 });
 
 import PDFViewer, { PDFViewerHandle } from '../PDFViewer';
 
 describe('PDFViewer (smoke)', () => {
+    it('keeps the most visible page across partial visibility updates', async () => {
+        const onPageChange = vi.fn();
+        const ref = createRef<PDFViewerHandle>();
+        const { container } = render(
+            <PDFViewer ref={ref} pdfData={new ArrayBuffer(8)} onPageChange={onPageChange} />,
+        );
+        await screen.findByText('第 1 頁 / 共 2 頁');
+        const [first, second] = Array.from(container.querySelectorAll('canvas'));
+        // React can paint the page count before its passive effect subscribes.
+        await waitFor(() => {
+            expect(observed.has(first)).toBe(true);
+            expect(observed.has(second)).toBe(true);
+        });
+        act(() => report([
+            { target: first, intersectionRatio: 1, isIntersecting: true },
+            { target: second, intersectionRatio: 0.16, isIntersecting: true },
+        ]));
+        act(() => report([{ target: second, intersectionRatio: 0.4, isIntersecting: true }]));
+        expect(ref.current?.getCurrentPage()).toBe(1);
+        expect(onPageChange).toHaveBeenCalledExactlyOnceWith(1);
+        act(() => report([{ target: first, intersectionRatio: 0.2, isIntersecting: true }]));
+        expect(screen.getByText('第 2 頁 / 共 2 頁')).toBeInTheDocument();
+        expect(onPageChange).toHaveBeenLastCalledWith(2);
+        act(() => report([{ target: second, intersectionRatio: 0, isIntersecting: false }]));
+        expect(ref.current?.getCurrentPage()).toBe(1);
+    });
+
+    it('can zoom past the viewport and return to fit width', async () => {
+        const { container } = render(<PDFViewer pdfData={new ArrayBuffer(8)} />);
+        await screen.findByText('第 1 頁 / 共 2 頁');
+        const canvas = container.querySelector('canvas')!;
+        await waitFor(() => expect(canvas.width).toBe(768));
+        fireEvent.click(screen.getByTitle('放大 (Ctrl++)'));
+        await waitFor(() => expect(canvas.width).toBe(960));
+        expect(canvas.style.maxWidth).toBe('none');
+        expect(screen.getByText('125%')).toBeInTheDocument();
+        fireEvent.click(screen.getByTitle('適應寬度 (Ctrl+0)'));
+        await waitFor(() => expect(canvas.width).toBe(768));
+    });
+
     it('mounts cleanly with no PDF source provided', () => {
         const { container } = render(<PDFViewer />);
         // Empty state — no canvas, no error spam. Just confirms the

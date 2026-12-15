@@ -9,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 export interface TranslationResult {
   translated_text: string;
   source: 'rough' | 'fine';
+  provider?: 'local' | 'gemma' | 'google';
   confidence?: number;
 }
 
@@ -145,6 +146,9 @@ export async function translateRough(
       try {
         const { storageService } = await import('./storageService');
         const settings = await storageService.getAppSettings();
+        if (settings?.translation?.enabled === false) {
+          return { translated_text: '', source: 'rough' };
+        }
         if (settings?.translation?.provider) {
           actualProvider = settings.translation.provider;
           console.log('[TranslationService] 從設置讀取 provider:', actualProvider);
@@ -154,9 +158,7 @@ export async function translateRough(
       }
     }
 
-    // 預設使用 gemma — pin here so the cache key downstream is stable.
-    // Repeated downstream `actualProvider = actualProvider || 'gemma'`
-    // line later is now a no-op for cache purposes.
+    // Keep new and unconfigured profiles on the local engine.
     actualProvider = actualProvider || 'gemma';
 
     // 檢查緩存 — provider-aware key (cp75.5)
@@ -190,18 +192,6 @@ export async function translateRough(
       }
     }
 
-    // 預設使用 gemma（如果 sidecar 沒跑，translateRough 會自動 fallback）。
-    // 早期預設 'local' 造成大量 dev build 失敗（沒 nmt-local feature）。
-    actualProvider = actualProvider || 'gemma';
-
-    console.log('[TranslationService] 翻譯配置:', {
-      provider: actualProvider,
-      hasApiKey: !!actualApiKey,
-      apiKeyLength: actualApiKey?.length || 0,
-      textLength: text.length,
-      textPreview: text.substring(0, 50),
-    });
-
     // For Gemma provider, also resolve endpoint from settings if caller
     // didn't pass one explicitly. Empty string → backend uses its default.
     let actualGemmaEndpoint = gemmaEndpoint;
@@ -215,20 +205,11 @@ export async function translateRough(
       }
     }
 
-    // Generic fallback chain: try the user's choice first, then the
-    // remaining backends in priority order. Stops at the first one that
-    // returns non-empty text. Replaces the old "localâgoogle empty-string
-    // only" path; that one never triggered when the backend threw (e.g.
-    // "nmt-local not compiled" in dev builds), so subtitles silently
-    // dropped to English-only with no Chinese rendered.
-    const tried = new Set<string>();
-    const order: Array<'local' | 'gemma' | 'google'> = [];
-    for (const p of [actualProvider, 'gemma' as const, 'google' as const]) {
-      if (!tried.has(p)) {
-        tried.add(p);
-        order.push(p as 'local' | 'gemma' | 'google');
-      }
-    }
+    // Google sends subtitle text off-device even without an API key.
+    // Only an explicit Google selection may use that provider.
+    const order: Array<'gemma' | 'google' | 'local'> = actualProvider === 'gemma'
+      ? [actualProvider]
+      : [actualProvider, 'gemma' as const];
 
     let result: TranslationResult | null = null;
     let firstError: unknown = null;
@@ -239,27 +220,21 @@ export async function translateRough(
           sourceLang,
           targetLang,
           provider: tryProvider,
-          googleApiKey: actualApiKey,
-          gemmaEndpoint: actualGemmaEndpoint,
+          googleApiKey: tryProvider === 'google' ? actualApiKey : undefined,
+          gemmaEndpoint: actualProvider === 'gemma' ? actualGemmaEndpoint : undefined,
         });
         if (r.translated_text && r.translated_text.trim() !== '') {
-          if (tryProvider !== actualProvider) {
-            console.log(
-              `[TranslationService] èªåå¾ ${actualProvider} fallback å° ${tryProvider}`,
-            );
-          }
-          result = r;
+          result = { ...r, provider: tryProvider };
           break;
         }
-        console.warn(`[TranslationService] ${tryProvider} åå³ç©ºçµæï¼åè©¦ä¸å backend`);
+        console.warn(`[TranslationService] ${tryProvider} 未回傳翻譯`);
       } catch (e) {
         if (firstError === null) firstError = e;
-        const msg = String((e as { message?: string })?.message ?? e ?? '');
-        console.warn(`[TranslationService] ${tryProvider} å¤±æ: ${msg.slice(0, 120)}`);
+        console.warn(`[TranslationService] ${tryProvider} 翻譯失敗`);
       }
     }
     if (!result) {
-      throw firstError ?? new Error('ææç¿»è­¯å¾ç«¯åä¸å¯ç¨');
+      throw firstError ?? new Error('翻譯服務無法使用');
     }
 
     // 保存到緩存 — keep the resolved provider in the key so a future
