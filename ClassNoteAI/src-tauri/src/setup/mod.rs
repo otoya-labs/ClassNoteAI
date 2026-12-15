@@ -1,13 +1,6 @@
 pub mod installer;
 pub mod progress;
-/**
- * Setup Module - First-Run Environment Detection & Installation
- *
- * This module handles:
- * 1. System environment detection (Homebrew, CMake, FFmpeg)
- * 2. Model availability checking (Whisper, CTranslate2)
- * 3. Automated installation with progress reporting
- */
+// First-run checks and installation of local speech and embedding models.
 pub mod requirements;
 
 use serde::{Deserialize, Serialize};
@@ -77,6 +70,9 @@ pub async fn save_setup_status(complete: bool) -> Result<(), String> {
     }
 
     if complete {
+        if crate::asr::parakeet_model::first_present().is_none() {
+            return Err("缺少完整的 Nemotron 英語轉錄模型，請重新檢查。".to_string());
+        }
         let status = serde_json::json!({
             "complete": true,
             "completed_at": chrono::Utc::now().to_rfc3339(),
@@ -108,12 +104,12 @@ pub async fn get_setup_status() -> Result<SetupStatus, String> {
 
     let total_download_size_mb: u64 = requirements
         .iter()
-        .filter(|r| !matches!(r.status, RequirementStatus::Installed))
+        .filter(|r| !r.is_optional && !matches!(r.status, RequirementStatus::Installed))
         .map(|r| r.install_size_mb)
         .sum();
 
-    // Rough estimate: 10MB per minute at 1MB/s, plus 2 minutes for installations
-    let estimated_time_minutes = (total_download_size_mb / 10).max(1) as u32 + 2;
+    // Approximate download duration at 1 MiB/s.
+    let estimated_time_minutes = total_download_size_mb.div_ceil(60) as u32;
 
     Ok(SetupStatus {
         is_complete,

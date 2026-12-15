@@ -4,7 +4,7 @@
  * First-run setup wizard for detecting and installing dependencies.
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import {
     CheckCircle,
     XCircle,
@@ -93,8 +93,6 @@ interface GpuDetection {
     driver_hint?: DriverHint | null;
 }
 
-type SourceLang = 'auto' | 'en' | 'ja' | 'ko' | 'fr' | 'de' | 'es' | 'zh-TW' | 'zh-CN';
-
 export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [step, setStep] = useState<WizardStep>('welcome');
     const [status, setStatus] = useState<SetupStatus | null>(null);
@@ -102,11 +100,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [includeOptional, setIncludeOptional] = useState(false);
     const [progressMap, setProgressMap] = useState<Record<string, Progress>>({});
     const [isInstalling, setIsInstalling] = useState(false);
+    const cancelRequested = useRef(false);
 
-    // v0.5.1: first-run language pair. Persisted to AppSettings at the
-    // end of the language step so transcriptionService picks it up when
-    // the user eventually starts a lecture.
-    const [sourceLang, setSourceLang] = useState<SourceLang>('auto');
+    // Nemotron streaming currently accepts English speech only.
     const [targetLang, setTargetLang] = useState<string>('zh-TW');
     // v0.5.2: wizard LLM steps. `selectedProviderId` is null on ai-provider
     // until the user picks a card; once set, we advance to ai-config and
@@ -167,6 +163,16 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         }
     }, []);
 
+    const finishSetup = useCallback(async () => {
+        try {
+            await setupService.markComplete();
+            setStep('complete');
+        } catch (err) {
+            setError(`無法完成設置：${err}`);
+            setStep('review');
+        }
+    }, []);
+
     const continueFromGpuCheck = useCallback(async () => {
         // Persist the auto preference so the ImportModal / settings
         // both pick it up on first open. User can override in settings.
@@ -184,12 +190,11 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             /* non-fatal; settings can be set later */
         }
         if (status?.is_complete) {
-            await setupService.markComplete();
-            setStep('complete');
+            await finishSetup();
         } else {
             setStep('review');
         }
-    }, [status]);
+    }, [status, finishSetup]);
 
     const advanceToRecordingConsent = useCallback(async () => {
         const state = await consentService.getRecordingConsentState();
@@ -206,6 +211,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const startInstallation = useCallback(async () => {
         if (!status) return;
 
+        cancelRequested.current = false;
         setStep('installing');
         setIsInstalling(true);
         setError(null);
@@ -230,34 +236,32 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         });
         setProgressMap(initialProgress);
 
-        // Listen for progress updates
-        const unlisten = await setupService.onProgress((progress) => {
-            setProgressMap(prev => ({
-                ...prev,
-                [progress.task_id]: progress
-            }));
-        });
-
+        let unlisten: (() => void) | undefined;
         try {
+            unlisten = await setupService.onProgress((progress) => {
+                setProgressMap(prev => ({ ...prev, [progress.task_id]: progress }));
+            });
+            if (cancelRequested.current) return;
             await setupService.startInstallation(idsToInstall);
-            await setupService.markComplete();
-            setStep('complete');
+            if (!cancelRequested.current) await finishSetup();
         } catch (err) {
-            setError(`安裝失敗: ${err}`);
+            if (!cancelRequested.current) setError(`安裝失敗：${err}`);
+            setStep('review');
         } finally {
+            if (cancelRequested.current) setStep('review');
             setIsInstalling(false);
-            unlisten();
+            unlisten?.();
         }
-    }, [status, includeOptional]);
+    }, [status, includeOptional, finishSetup]);
 
-    // Cancel installation
+    // Wait for the installer to exit before offering a retry. Starting a
+    // second download early would reset the first one's cancellation flag.
     const cancelInstallation = useCallback(async () => {
+        cancelRequested.current = true;
         try {
             await setupService.cancelInstallation();
-            setIsInstalling(false);
-            setStep('review');
         } catch (err) {
-            console.error('Failed to cancel:', err);
+            setError(`無法取消安裝：${err}`);
         }
     }, []);
 
@@ -309,12 +313,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 <div className="feature-card">
                     <Mic className="feature-icon" />
                     <h3>語音轉錄</h3>
-                    <p>使用 Whisper AI 即時轉錄課堂內容</p>
+                    <p>使用 Nemotron 在本機即時轉錄英語課程</p>
                 </div>
                 <div className="feature-card">
                     <Languages className="feature-icon" />
                     <h3>自動翻譯</h3>
-                    <p>本地 AI 翻譯，無需網路連線</p>
+                    <p>選用翻譯功能時，請另行設定翻譯模型或服務</p>
                 </div>
                 <div className="feature-card">
                     <Zap className="feature-icon" />
@@ -344,8 +348,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
             <h2 className="setup-subtitle">選擇語言</h2>
             <p className="setup-description">
-                設定課堂的講者語言（來源）和你想看到的翻譯語言（目標）。
-                之後隨時可以在「設定 → 轉錄與翻譯」修改。
+                即時轉錄目前只支援英語。請選擇翻譯的目標語言。
+                翻譯模型或服務可在「個人頁 → 翻譯」設定。
             </p>
 
             {/* v0.5.2 styling fix: the prior inline `background: 'white'`
@@ -353,27 +357,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 in the dark-themed wizard. Switch to a dark-native styled
                 select so the chosen option is actually visible. */}
             <div className="w-full max-w-md mx-auto mt-6 mb-4 flex flex-col gap-4 text-left">
-                <label className="block">
-                    <span className="block text-sm font-medium mb-1.5 text-white/90">
-                        講者語言（來源）
-                    </span>
-                    <select
-                        value={sourceLang}
-                        onChange={(e) => setSourceLang(e.target.value as SourceLang)}
-                        className="w-full px-3 py-2.5 rounded-lg border border-white/20 bg-slate-800 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                    >
-                        <option value="auto">自動偵測（推薦）</option>
-                        <option value="en">English</option>
-                        <option value="ja">日本語 (Japanese)</option>
-                        <option value="ko">한국어 (Korean)</option>
-                        <option value="fr">Français (French)</option>
-                        <option value="de">Deutsch (German)</option>
-                        <option value="es">Español (Spanish)</option>
-                        <option value="zh-TW">繁體中文</option>
-                        <option value="zh-CN">簡體中文</option>
-                    </select>
-                </label>
-
                 <label className="block">
                     <span className="block text-sm font-medium mb-1.5 text-white/90">
                         目標語言
@@ -404,7 +387,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             ...existing,
                             translation: {
                                 ...(existing.translation || {}),
-                                source_language: sourceLang,
+                                source_language: 'en',
                                 target_language: targetLang,
                             },
                         });
@@ -881,7 +864,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         return (
             <div className="setup-step review-step">
                 <h2 className="setup-subtitle">硬體加速偵測</h2>
-                <p className="setup-description">可用的 Whisper 加速後端</p>
+                <p className="setup-description">硬體資訊供參考。實際加速支援取決於安裝版本。</p>
 
                 {driverHint && (
                     // Non-blocking driver-version advisory. Matches the
@@ -1001,11 +984,21 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
     // Render review step
     const renderReview = () => {
-        if (!status) return null;
+        if (!status) return (
+            <div className="setup-step review-step">
+                <div className="setup-error">{error}</div>
+                <button className="setup-button secondary" onClick={checkRequirements}>
+                    重新檢查
+                </button>
+            </div>
+        );
 
         const missingRequired = setupService.getMissingRequirements(status);
         const missingOptional = setupService.getOptionalMissing(status);
         const allInstalled = missingRequired.length === 0;
+        const systemBlocked = missingRequired.some(r => r.category === 'System');
+        const downloadSize = status.total_download_size_mb +
+            (includeOptional ? missingOptional.reduce((sum, req) => sum + req.install_size_mb, 0) : 0);
 
         return (
             <div className="setup-step review-step">
@@ -1051,8 +1044,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             {missingOptional.length > 0 && `，${missingOptional.length} 個可選項目`}
                         </p>
                         <p className="install-estimate">
-                            總計約 {status.total_download_size_mb}MB，
-                            預計需要 {status.estimated_time_minutes} 分鐘
+                            {systemBlocked
+                                ? '請先確認作業系統及可用磁碟空間，再重新檢查。'
+                                : `預計下載約 ${downloadSize} MB`}
                         </p>
 
                         {missingOptional.length > 0 && (
@@ -1079,10 +1073,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     {allInstalled ? (
                         <button
                             className="setup-button primary"
-                            onClick={async () => {
-                                await setupService.markComplete();
-                                setStep('complete');
-                            }}
+                            onClick={finishSetup}
                         >
                             繼續 <ArrowRight className="w-5 h-5" />
                         </button>
@@ -1090,6 +1081,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         <button
                             className="setup-button primary"
                             onClick={startInstallation}
+                            disabled={systemBlocked || isInstalling}
                         >
                             <Download className="w-5 h-5" /> 開始安裝
                         </button>
@@ -1180,21 +1172,13 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
             <h2 className="setup-subtitle">設置完成！</h2>
             <p className="setup-description">
-                所有必要的元件已安裝完成，您可以開始使用 ClassNoteAI 了。
+                翻譯可在「個人頁 → 翻譯」另行設定。
             </p>
 
             <div className="feature-summary">
                 <div className="feature-item">
                     <CheckCircle className="w-5 h-5 text-green-500" />
-                    <span>語音轉錄功能已就緒</span>
-                </div>
-                <div className="feature-item">
-                    <CheckCircle className="w-5 h-5 text-green-500" />
-                    <span>本地翻譯功能已就緒</span>
-                </div>
-                <div className="feature-item">
-                    <CheckCircle className="w-5 h-5 text-green-500" />
-                    <span>雲端翻譯備援已就緒</span>
+                    <span>已安裝 Nemotron 英語轉錄模型</span>
                 </div>
             </div>
 
