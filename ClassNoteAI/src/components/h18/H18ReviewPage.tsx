@@ -740,7 +740,9 @@ export default function H18ReviewPage({
                         {[
                             shortDate(lecture.date),
                             lecture.duration > 0
-                                ? `${Math.round(lecture.duration / 60)} 分鐘`
+                                ? lecture.duration < 60
+                                    ? `${lecture.duration} 秒`
+                                    : `${Math.round(lecture.duration / 60)} 分鐘`
                                 : null,
                             subs.length > 0 ? `${subs.length} 句字幕` : null,
                             note?.summary ? '已摘要' : null,

@@ -157,7 +157,8 @@ class GlobalSearchService {
                         label: lec.title,
                         sub: [
                             c.title,
-                            lec.duration > 0 ? `${Math.round(lec.duration / 60)}m` : null,
+                            lec.duration <= 0 ? null : lec.duration < 60
+                                ? `${lec.duration}s` : `${Math.round(lec.duration / 60)}m`,
                             shortDate(lec.date),
                         ]
                             .filter(Boolean)
