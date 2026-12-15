@@ -1,14 +1,3 @@
-/**
- * Update Service
- * 
- * Handles application updates using Tauri's updater plugin.
- * Supports both automatic and manual update checks.
- */
-
-import { openPath } from '@tauri-apps/plugin-opener';
-import { writeFile, BaseDirectory } from '@tauri-apps/plugin-fs';
-import { fetch } from '@tauri-apps/plugin-http';
-import { downloadDir, join } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { storageService } from './storageService';
@@ -16,42 +5,9 @@ import { REPOSITORY_URL } from '../utils/projectLinks';
 
 export type ReleaseChannel = 'stable' | 'beta' | 'alpha';
 
-/**
- * v0.6.1: the updater's `target` must match the platform key in the
- * merged `latest.json`. Default Tauri mapping is `windows-x86_64` /
- * `darwin-aarch64` etc., but we now ship two Windows variants (CPU vs
- * CUDA). The CUDA binary reports build variant "cuda" via a compile-
- * time cfg and we append `-cuda` to the platform key so the updater
- * pulls the right artifact.
- *
- * macOS has a single build (Metal always on via `cfg(target_os =
- * "macos")`) so no suffix needed. Returning undefined lets the plugin
- * use its default auto-detected target.
- */
-async function pickUpdaterTarget(): Promise<string | undefined> {
-    let variant: string;
-    try {
-        variant = await invoke<string>('get_build_variant');
-    } catch {
-        // Older binary without the command — fall back to default
-        // Tauri auto-detection.
-        return undefined;
-    }
-    switch (variant) {
-        case 'cuda':
-            return 'windows-x86_64-cuda';
-        case 'vulkan':
-            // Reserved for when we ship Windows/Linux Vulkan builds.
-            return 'windows-x86_64-vulkan';
-        case 'metal':
-        case 'cpu':
-        default:
-            return undefined; // auto-detect
-    }
-}
-
 export interface UpdateInfo {
     available: boolean;
+    channel?: ReleaseChannel;
     version?: string;
     body?: string;
     date?: string;
@@ -64,7 +20,7 @@ export interface UpdateProgress {
 }
 
 class UpdateService {
-    private pendingChannel: string | null = null;
+    private installing = false;
 
     /**
      * Which release channel the user is subscribed to. Defaults to
@@ -98,135 +54,67 @@ class UpdateService {
         }
 
         const channel = await this.getReleaseChannel();
-        try {
-            await pickUpdaterTarget();
-            const result = await invoke('check_update_for_channel', { channel });
-            this.pendingChannel = channel;
-            return result as UpdateInfo;
-        } catch (error) {
-            console.error('[UpdateService] Failed to check for updates:', error);
-            if (error instanceof Error) {
-                if (error.message.toLowerCase().includes('network')) {
-                    throw new Error('無法連接到更新伺服器，請檢查網路連線。');
-                }
-            }
-            throw error;
+        // The Rust plugin selects CPU, CUDA or Apple Silicon from the
+        // installed build, including when the default channel is stable.
+        const result = await invoke<{
+            available: boolean;
+            version?: string | null;
+            notes?: string | null;
+            date?: string | null;
+        }>('check_update_for_channel', { channel });
+        if (!result || typeof result.available !== 'boolean' || (result.available && !result.version)) {
+            throw new Error('更新資訊不完整，請稍後再試。');
         }
+        return {
+            available: result.available,
+            version: result.version ?? undefined,
+            channel,
+            body: result.notes ?? undefined,
+            date: result.date ?? undefined,
+        };
     }
 
-    /**
-     * Download and install the update with progress callback.
-     * All channels use the Tauri updater for signature verification,
-     * installation and relaunch.
-     */
     async downloadAndInstall(
-        onProgress?: (progress: UpdateProgress) => void
+        onProgress: ((progress: UpdateProgress) => void) | undefined,
+        offer: UpdateInfo,
     ): Promise<void> {
-        const channel = this.pendingChannel ?? await this.getReleaseChannel();
-
-        if (!onProgress) {
-            await invoke('download_and_install_update', { channel });
-            return;
-        }
-
-        const progressCallback = onProgress;
-        let downloaded = 0;
-        const unlisten = await listen<{
-            chunkLength: number;
-            contentLength: number | null;
-        }>('update-progress', (event) => {
-            downloaded += event.payload.chunkLength;
-            const total = event.payload.contentLength ?? 0;
-            if (total > 0) {
-                progressCallback({
-                    downloaded,
-                    total,
-                    percentage: Math.round((downloaded / total) * 100),
-                });
-            }
-        });
-
+        if (this.installing) throw new Error('正在安裝更新。');
+        const { channel, version } = offer;
+        if (!offer.available || !version || !channel) throw new Error('請先重新檢查更新。');
+        this.installing = true;
+        let unlisten: (() => void) | undefined;
         try {
-            await invoke('download_and_install_update', { channel });
+            if (channel !== await this.getReleaseChannel()) {
+                throw new Error('更新通道已變更，請重新檢查。');
+            }
+            let downloaded = 0;
+            if (onProgress) {
+                unlisten = await listen<{ chunkLength: number; contentLength: number | null }>(
+                    'update-progress', ({ payload }) => {
+                        downloaded += payload.chunkLength;
+                        const total = payload.contentLength ?? 0;
+                        onProgress({
+                            downloaded, total,
+                            percentage: total > 0 ? Math.min(100, Math.round(downloaded / total * 100)) : 0,
+                        });
+                    },
+                );
+            }
+            const { recordingSessionService } = await import('./recordingSessionService');
+            const { status, stopPhase } = recordingSessionService.getState();
+            if (status !== 'idle' && (status !== 'stopped' || stopPhase === 'failed')) {
+                throw new Error('請先結束並儲存錄音，再安裝更新。');
+            }
+            await invoke('download_and_install_update', { channel, expectedVersion: version });
         } finally {
-            unlisten();
+            this.installing = false;
+            unlisten?.();
         }
     }
-    /**
-     * Helper to manually download and open the DMG for macOS
-     * This bypasses the strict signature checks of the updater plugin
-     */
-    async downloadAndOpenDmg(version: string, onProgress?: (percentage: number) => void): Promise<void> {
-        try {
-            console.log(`[UpdateService] Manual download requested for version v${version}`);
 
-            // Construct DMG URL (assuming Apple Silicon for this user as verified)
-            const filename = `ClassNoteAI_${version}_aarch64.dmg`;
-            const url = `${REPOSITORY_URL}/releases/download/v${version}/${filename}`;
-            console.log(`[UpdateService] Downloading from: ${url}`);
-
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s connect timeout
-
-            const response = await fetch(url, {
-                method: 'GET',
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-
-            if (!response.ok) {
-                throw new Error(`Failed to download DMG: ${response.statusText} (${response.status})`);
-            }
-
-            const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
-            let downloaded = 0;
-
-            // Prepare to write to Downloads folder
-            const downloadDirPath = await downloadDir();
-            const filePath = await join(downloadDirPath, filename);
-            console.log(`[UpdateService] Saving to: ${filePath}`);
-
-            // Streaming download for progress
-            const reader = response.body?.getReader();
-            if (!reader) throw new Error('Failed to initialize download stream');
-
-            const chunks: Uint8Array[] = [];
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                if (value) {
-                    chunks.push(value);
-                    downloaded += value.length;
-                    if (onProgress && contentLength > 0) {
-                        onProgress(Math.round((downloaded / contentLength) * 100));
-                    }
-                }
-            }
-
-            // Combine chunks
-            const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-            const combined = new Uint8Array(totalLength);
-            let offset = 0;
-            for (const chunk of chunks) {
-                combined.set(chunk, offset);
-                offset += chunk.length;
-            }
-
-            // Write file
-            await writeFile(filename, combined, { baseDir: BaseDirectory.Download });
-            console.log('[UpdateService] Download complete, opening file...');
-
-            // Open the specific file path
-            // Note: plugin-opener's open() usually takes a path or URL. 
-            // We need the absolute path.
-            await openPath(filePath);
-
-        } catch (error) {
-            console.error('[UpdateService] Failed to manually download/open DMG:', error);
-            throw error;
-        }
+    async openReleasePage(version: string): Promise<void> {
+        const { openUrl } = await import('@tauri-apps/plugin-opener');
+        await openUrl(REPOSITORY_URL + '/releases/tag/v' + encodeURIComponent(version));
     }
 }
 

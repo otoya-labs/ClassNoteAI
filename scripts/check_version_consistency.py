@@ -313,11 +313,19 @@ def validate_published_release(
     owner, project = repo.split("/", 1)
     for channel in expected_channels(expected_version):
         channel_url = f"https://{owner}.github.io/{project}/updater/{channel}/latest.json"
-        channel_manifest = fetch_json(
-            channel_url,
-            retries=retries,
-            retry_delay_seconds=retry_delay_seconds,
-        )
+        # Pages can return HTTP 200 with the prior version while the new
+        # deployment and CDN caches catch up. Retry stale data as well.
+        for attempt in range(1, retries + 1):
+            try:
+                channel_manifest = fetch_json(channel_url, retries=1, retry_delay_seconds=0)
+            except ValidationError:
+                if attempt == retries:
+                    raise
+            else:
+                if channel_manifest == release_manifest or attempt == retries:
+                    break
+            print(f"[version-check] waiting for {channel} ({attempt}/{retries})")
+            time.sleep(retry_delay_seconds)
         if not isinstance(channel_manifest, dict):
             raise ValidationError(f"Channel manifest for {channel} did not return an object")
 
