@@ -12,6 +12,7 @@
  * 底部有「在 Canvas 開啟」CTA，按下才真的呼叫 openUrl 跳瀏覽器。
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useEffect, useMemo, useRef, type MouseEvent } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
@@ -37,7 +38,7 @@ export interface CanvasItemPreviewModalProps {
 /* ────────── time formatting ────────── */
 
 function formatAbsoluteTime(iso: string): string {
-    const d = new Date(iso);
+    const d = calendarDate(iso);
     if (isNaN(d.getTime())) return iso;
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -48,7 +49,7 @@ function formatAbsoluteTime(iso: string): string {
 }
 
 function formatRelativeTime(iso: string): string {
-    const d = new Date(iso);
+    const d = calendarDate(iso);
     if (isNaN(d.getTime())) return '';
     const diffMs = Date.now() - d.getTime();
     const futureMs = -diffMs;

@@ -315,7 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_progress = Instant::now();
     for (i, sent) in sentences.iter().enumerate() {
         let t0 = Instant::now();
-        let result = gemma::translate(&sent.text, None).await;
+        let result = gemma::translate(&sent.text, "en", "zh-TW", None).await;
         let dt = t0.elapsed().as_millis();
         let (translated, error) = match result {
             Ok(r) => {

@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { readFile } from '@tauri-apps/plugin-fs';
 import { FileText, BookOpen } from 'lucide-react';
-import type { Course, Lecture } from '../../types';
+import type { AppSettings, Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
 import { toastService } from '../../services/toastService';
 import { confirmService } from '../../services/confirmService';
@@ -369,7 +369,13 @@ export default function H18RecordingPage({
                 {layout === 'C' && videoPath && (
                     <video className={s.videoPanel} controls src={convertFileSrc(videoPath)} />
                 )}
-                <SubPane session={session} focus={layout === 'B'} follow={followMode} />
+                <SubPane
+                    session={session}
+                    focus={layout === 'B'}
+                    follow={followMode}
+                    mode={settings?.subtitle?.display_mode ?? 'both'}
+                    fontSize={settings?.subtitle?.font_size}
+                />
             </div>
 
             {/* Transport bar — per prototype RV2Transport */}
@@ -584,16 +590,23 @@ interface SubPaneProps {
     session: ReturnType<typeof useRecordingSession>;
     focus: boolean;
     follow: boolean;
+    mode: AppSettings['subtitle']['display_mode'];
+    fontSize?: number;
 }
 
-function SubPane({ session, focus, follow }: SubPaneProps) {
+function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
+    const last = session.segments[session.segments.length - 1];
+    // Translation updates can also republish the last committed source
+    // as the interim transcript. Show it only once, in the selected mode.
+    const currentText = session.currentText !== (last?.displayText || last?.text)
+        ? session.currentText : '';
     const streamRef = useRef<HTMLDivElement | null>(null);
     // Every subtitle update publishes a new array, including translations
     // that can grow existing rows. Only the follow switch pauses scrolling.
     useLayoutEffect(() => {
         const stream = streamRef.current;
         if (stream && follow) stream.scrollTop = stream.scrollHeight;
-    }, [follow, focus, session.segments, session.currentText]);
+    }, [follow, focus, mode, fontSize, session.segments, currentText]);
 
     return (
         <div className={`${s.subPane} ${focus ? s.subPaneFocus : ''}`}>
@@ -610,7 +623,7 @@ function SubPane({ session, focus, follow }: SubPaneProps) {
                 role="log"
                 aria-label="即時字幕"
             >
-                {session.segments.length === 0 && !session.currentText && (
+                {session.segments.length === 0 && !currentText && (
                     <div className={s.subEmpty}>
                         {session.status === 'recording'
                             ? '正在聆聽，辨識到英文語音後會顯示字幕。'
@@ -627,22 +640,28 @@ function SubPane({ session, focus, follow }: SubPaneProps) {
                     const elapsedSec = baseMs > 0
                         ? Math.max(0, Math.floor((seg.startTime - baseMs) / 1000))
                         : 0;
+                    const source = seg.displayText || seg.text;
+                    const translated = seg.displayTranslation?.trim();
                     return (
                         <div key={seg.id} className={s.subRow}>
                             <div className={s.subTime}>
                                 {fmtElapsed(elapsedSec) || '—'}
                             </div>
-                            <div className={s.subEn}>{seg.displayText || seg.text}</div>
-                            {seg.displayTranslation && (
-                                <div className={s.subZh}>{seg.displayTranslation}</div>
+                            <div className={s.subEn} style={{ fontSize }}>
+                                {mode === 'zh' && translated ? translated : source}
+                            </div>
+                            {mode === 'both' && translated && (
+                                <div className={s.subZh} style={{ fontSize: fontSize && Math.round(fontSize * 0.9) }}>
+                                    {translated}
+                                </div>
                             )}
                         </div>
                     );
                 })}
-                {session.currentText && (
+                {currentText && (
                     <div className={s.subCurrent}>
                         <div className={s.subCurrentEyebrow}>● 即時轉錄</div>
-                        <div className={s.subCurrentText}>{session.currentText}</div>
+                        <div className={s.subCurrentText} style={{ fontSize }}>{currentText}</div>
                     </div>
                 )}
             </div>

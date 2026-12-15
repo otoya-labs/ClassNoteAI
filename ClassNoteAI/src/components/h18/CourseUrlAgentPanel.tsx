@@ -73,6 +73,8 @@ export default function CourseUrlAgentPanel({
             let last: IteratorResult<AgentProgress, AgentResult>;
             while (true) {
                 last = await gen.next();
+                // AI extraction can finish after cancellation or unmount.
+                if (controller.signal.aborted) return;
                 if (last.done) break;
                 const ev = last.value;
                 setRun((cur) =>
@@ -89,10 +91,7 @@ export default function CourseUrlAgentPanel({
             );
             onResult(result);
         } catch (err) {
-            if (controller.signal.aborted) {
-                setRun({ kind: 'idle', progress: [] });
-                return;
-            }
+            if (controller.signal.aborted) return;
             const ae =
                 err instanceof AgentError
                     ? err

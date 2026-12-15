@@ -131,7 +131,10 @@ describe('saveCourseWithSyllabus — happy path with pdfData', () => {
 describe('saveCourseWithSyllabus — background failure path', () => {
     it('writes failed state + fires toast when extractSyllabus throws', async () => {
         mockedExtractSyllabus.mockRejectedValue(new Error('rate limit'));
-        const course = makeCourse({ description: 'short' });
+        const course = makeCourse({
+            description: 'short',
+            syllabus_info: { time: 'Mon 10:00-11:00', canvas_announcements_rss: 'https://example.test/course.atom' },
+        });
         const pdfData = new ArrayBuffer(4);
         setMockInvokeResult('get_course', course);
 
@@ -152,6 +155,7 @@ describe('saveCourseWithSyllabus — background failure path', () => {
         const failedCourse = (failedCall![1] as { course: Course }).course;
         const meta = failedCourse.syllabus_info as Record<string, unknown>;
         expect(meta['_classnote_error_message']).toContain('rate limit');
+        expect(meta).toMatchObject(course.syllabus_info!);
         // Production toast signature evolved to (title, description, action?).
         // Match title + description, ignore the navRequest action object.
         expect(mockedToast.error).toHaveBeenCalledWith(

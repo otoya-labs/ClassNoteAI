@@ -22,6 +22,7 @@
  *  - 鍵盤快速鍵 footer 顯示但 disabled。
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { storageService } from '../../services/storageService';
@@ -67,7 +68,7 @@ export interface H18PreviewProps {
 function shortDate(iso?: string): string {
     if (!iso) return '';
     try {
-        const d = new Date(iso);
+        const d = calendarDate(iso);
         return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
     } catch {
         return '';
@@ -121,7 +122,7 @@ function computeNextLecture(course: Course): NextLecture | null {
 
     let endLimit: Date | null = null;
     if (sy.end_date) {
-        const end = new Date(sy.end_date);
+        const end = calendarDate(sy.end_date);
         if (!isNaN(end.getTime())) {
             endLimit = new Date(end.getFullYear(), end.getMonth(), end.getDate());
         }
@@ -129,7 +130,7 @@ function computeNextLecture(course: Course): NextLecture | null {
 
     let startLimit: Date | null = null;
     if (sy.start_date) {
-        const start = new Date(sy.start_date);
+        const start = calendarDate(sy.start_date);
         if (!isNaN(start.getTime())) {
             startLimit = new Date(start.getFullYear(), start.getMonth(), start.getDate());
         }
@@ -193,8 +194,8 @@ export default function H18Preview({
                 if (cancelled) return;
                 // newest first
                 const sorted = [...lst].sort((a, b) => {
-                    const da = new Date(a.date).getTime();
-                    const db = new Date(b.date).getTime();
+                    const da = calendarDate(a.date).getTime();
+                    const db = calendarDate(b.date).getTime();
                     return db - da;
                 });
                 setLectures(sorted);
@@ -231,14 +232,14 @@ export default function H18Preview({
     const annFeed = useCanvasFeed(
         `announcements:${course?.id ?? '_'}`,
         () => fetchAnnouncementsFeed(announcementsUrl!),
-        { disabled: !announcementsUrl },
+        { disabled: !announcementsUrl, source: announcementsUrl },
     );
     // Calendar: global feed shared across all courses; same cache key as
     // PIntegrations / virtual-course detection so they stay in sync.
     const calFeed = useCanvasFeed(
         `calendar:global`,
         () => fetchCalendarFeed(calendarUrlFromSettings!),
-        { disabled: !calendarUrlFromSettings },
+        { disabled: !calendarUrlFromSettings, source: calendarUrlFromSettings },
     );
 
     // Filter calendar events to this course (by canvas_course_id) and
@@ -247,14 +248,15 @@ export default function H18Preview({
         if (!course?.canvas_course_id || !calFeed.data) return [];
         const events = calFeed.data.events;
         const now = Date.now();
+        const today = new Date(now).setHours(0, 0, 0, 0);
         const horizonMs = 90 * 24 * 60 * 60 * 1000;
         return events
             .filter((e) => e.canvasCourseId === course.canvas_course_id)
             .filter((e) => {
-                const t = new Date(e.startAt).getTime();
-                return !isNaN(t) && t >= now - 60 * 60 * 1000 && t <= now + horizonMs;
+                const t = calendarDate(e.startAt).getTime();
+                return !isNaN(t) && t >= (e.isAllDay ? today : now - 60 * 60 * 1000) && t <= now + horizonMs;
             })
-            .sort((a, b) => new Date(a.startAt).getTime() - new Date(b.startAt).getTime())
+            .sort((a, b) => calendarDate(a.startAt).getTime() - calendarDate(b.startAt).getTime())
             .slice(0, 5);
     }, [calFeed.data, course?.canvas_course_id]);
 
@@ -533,7 +535,7 @@ function extractTimeRange(timeStr: string): string {
 }
 
 function formatCalendarDue(ev: CanvasCalendarEvent): string {
-    const d = new Date(ev.startAt);
+    const d = calendarDate(ev.startAt);
     if (isNaN(d.getTime())) return '';
     const now = new Date();
     const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -551,7 +553,7 @@ function formatCalendarDue(ev: CanvasCalendarEvent): string {
 }
 
 function formatRelativeTime(iso: string): string {
-    const d = new Date(iso);
+    const d = calendarDate(iso);
     if (isNaN(d.getTime())) return '';
     const diffMs = Date.now() - d.getTime();
     const mins = Math.floor(diffMs / (1000 * 60));

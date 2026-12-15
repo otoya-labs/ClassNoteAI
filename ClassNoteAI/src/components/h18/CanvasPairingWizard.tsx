@@ -128,6 +128,10 @@ export default function CanvasPairingWizard({
         counts[d.kind]++;
     }
     const hasChanges = counts.pair + counts.create + counts.ignore > 0;
+    const incomplete = todoRows.some(row => {
+        const d = decisions.get(row.canvasCourseId);
+        return (d?.kind === 'create' && !d.title.trim()) || (d?.kind === 'pair' && !d.localCourseId);
+    });
 
     const handleCommit = async () => {
         if (!hasChanges) {
@@ -301,7 +305,7 @@ export default function CanvasPairingWizard({
                         <button
                             type="button"
                             onClick={handleCommit}
-                            disabled={busy || !hasChanges}
+                            disabled={busy || !hasChanges || incomplete}
                             className={s.btnPrimary}
                         >
                             {busy ? '套用中…' : hasChanges ? '✓ 套用變更' : '無變更'}
@@ -370,7 +374,7 @@ function PairingRow({
                                         : firstAvail?.id ?? '',
                             });
                         }}
-                        disabled={pairableLocal.length === 0}
+                        disabled={kind !== 'pair' && !pairableLocal.some(c => !usedLocalIds.has(c.id))}
                         title={pairableLocal.length === 0 ? '沒有可對應的本機課（全部已配對）' : '對應到本機課'}
                     >
                         ⇄ 對應

@@ -1,3 +1,4 @@
+import { getDefaultProvider, setDefaultProvider } from './defaultProvider';
 import { storageService } from '../storageService';
 
 export const DEFAULT_PROVIDER_KEY = 'llm.defaultProvider';
@@ -8,6 +9,8 @@ export function readPreferredProviderFromLocalStorage(): string | undefined {
 }
 
 export async function readPreferredProviderId(): Promise<string | undefined> {
+  const scoped = getDefaultProvider();
+  if (scoped) return scoped;
   const shared = await storageService.getSetting(DEFAULT_PROVIDER_KEY).catch(() => null);
   if (shared) return shared;
 
@@ -19,6 +22,7 @@ export async function readPreferredProviderId(): Promise<string | undefined> {
 }
 
 export async function writePreferredProviderId(providerId: string | null): Promise<void> {
+  setDefaultProvider(providerId);
   if (typeof localStorage !== 'undefined') {
     if (providerId) {
       localStorage.setItem(DEFAULT_PROVIDER_KEY, providerId);

@@ -20,6 +20,7 @@
  *  - 加權平均成績 — 沒 grade 欄位
  */
 
+import { calendarDate, calendarDayKey } from '../../utils/calendarDate';
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../../services/authService';
@@ -48,7 +49,7 @@ const GRADING_COLORS = ['#3451b2', '#1f7a4f', '#9e3a24', '#6a3da0', '#1d6477'];
 function shortDateLabel(iso?: string): string {
     if (!iso) return '';
     try {
-        const d = new Date(iso);
+        const d = calendarDate(iso);
         const now = new Date();
         const days = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
         if (days <= 0) return '今天';
@@ -236,8 +237,8 @@ export default function CourseDetailPage({
     const sortedLectures = useMemo(
         () =>
             [...lectures].sort((a, b) => {
-                const da = new Date(a.date).getTime();
-                const db = new Date(b.date).getTime();
+                const da = calendarDate(a.date).getTime();
+                const db = calendarDate(b.date).getTime();
                 return db - da;
             }),
         [lectures],
@@ -281,7 +282,7 @@ export default function CourseDetailPage({
     const yearHint = useMemo(() => {
         const sd = course?.syllabus_info?.start_date;
         if (sd) {
-            const d = new Date(sd);
+            const d = calendarDate(sd);
             if (!isNaN(d.getTime())) return d.getFullYear();
         }
         return today0.getFullYear();
@@ -292,7 +293,7 @@ export default function CourseDetailPage({
         const sd = course?.syllabus_info?.start_date;
         const time = course?.syllabus_info?.time || '';
         if (!sd || !time) return null;
-        const start = new Date(sd);
+        const start = calendarDate(sd);
         if (isNaN(start.getTime())) return null;
         // ISO weekday: Mon=1..Sun=7
         const weekdays = new Set<number>();
@@ -404,9 +405,9 @@ export default function CourseDetailPage({
      */
     const handleOpenPastSlot = async (slot: ScheduleSlot) => {
         const slotIso = slot.date ? slot.date.toISOString() : new Date().toISOString();
-        const slotDayKey = slotIso.slice(0, 10); // YYYY-MM-DD
+        const slotDayKey = calendarDayKey(slotIso);
         const existing = sortedLectures.find(
-            (l) => l.date && l.date.slice(0, 10) === slotDayKey,
+            (l) => l.date && calendarDayKey(l.date) === slotDayKey,
         );
         if (existing) {
             onSelectLecture(existing.id);

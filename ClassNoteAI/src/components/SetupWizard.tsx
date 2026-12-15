@@ -323,7 +323,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 <div className="feature-card">
                     <Zap className="feature-icon" />
                     <h3>智能摘要</h3>
-                    <p>AI 生成課堂重點與筆記</p>
+                    <p>設定本機或雲端 AI 後，產生課堂重點與筆記</p>
                 </div>
             </div>
 
@@ -441,10 +441,10 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         <Zap className="w-16 h-16 text-purple-500" />
                     </div>
                 </div>
-                <h2 className="setup-subtitle">選擇 AI 服務提供商（可選）</h2>
+                <h2 className="setup-subtitle">設定雲端 AI（可選）</h2>
                 <p className="setup-description">
-                    AI 助教問答、自動摘要、關鍵字提取、字幕精修、跨語言 RAG 檢索 都需要雲端 LLM。<br />
-                    <strong>可以先跳過</strong>，之後在「設定 → 雲端 AI 助理」也能配置。
+                    錄音和英語轉錄不需要雲端 AI。啟用後，自動摘要和問答會將相關課堂文字傳給選定的服務。<br />
+                    若要使用本機 AI，請先跳過，完成後到「個人頁 → 雲端 AI 助理 → 本機 AI」設定。
                 </p>
 
                 <div className="w-full max-w-md mx-auto my-4 flex flex-col gap-3 text-left">
@@ -455,15 +455,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                                 setSelectedProviderId(p.id);
                                 setStep('ai-config');
                             }}
-                            className="group p-4 rounded-lg border border-white/20 bg-white/5 hover:bg-white/10 hover:border-blue-400 transition-colors text-left"
+                            className="group p-4 rounded-lg border border-[var(--h18-border)] hover:border-blue-400 transition-colors text-left"
                         >
                             <div className="flex items-start justify-between gap-3">
                                 <div className="flex-1 min-w-0">
-                                    <div className="font-semibold text-white">{p.title}</div>
-                                    <div className="text-xs text-white/60 mt-1">{p.tagline}</div>
-                                    <div className="text-[11px] text-white/40 mt-1">{p.caveat}</div>
+                                    <div className="font-semibold">{p.title}</div>
+                                    <div className="text-xs text-[var(--h18-text-mid)] mt-1">{p.tagline}</div>
+                                    <div className="text-xs text-[var(--h18-text-mid)] mt-1">{p.caveat}</div>
                                 </div>
-                                <ArrowRight className="w-4 h-4 text-white/50 group-hover:text-blue-400 group-hover:translate-x-0.5 transition-transform flex-shrink-0 mt-1" />
+                                <ArrowRight className="w-4 h-4 group-hover:text-blue-400 group-hover:translate-x-0.5 transition-transform flex-shrink-0 mt-1" />
                             </div>
                         </button>
                     ))}
@@ -504,7 +504,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 設定 {selectedProviderId === 'chatgpt-oauth' ? 'ChatGPT' : 'GitHub Models'}
             </h2>
             <p className="setup-description">
-                填入 token 或登入 OAuth 後，點「下一步」繼續。
+                {selectedProviderId === 'chatgpt-oauth'
+                    ? '完成瀏覽器授權後，點「繼續」。'
+                    : '輸入 GitHub 個人存取權杖並按 Save，再點「繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}
             </p>
 
             <div className="w-full max-w-lg mx-auto my-4 text-left">
@@ -658,7 +660,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         font_color: '#fff',
                         background_opacity: 0.6,
                         position: 'bottom',
-                        display_mode: 'en',
+                        display_mode: 'both',
                     },
                     theme: 'light',
                 };
@@ -1173,7 +1175,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
             <h2 className="setup-subtitle">設置完成！</h2>
             <p className="setup-description">
-                翻譯可在「個人頁 → 翻譯」另行設定。
+                翻譯可在「個人頁 → 翻譯」另行設定。摘要與問答可在「個人頁 → 雲端 AI 助理」選擇本機或雲端服務。
             </p>
 
             <div className="feature-summary">

@@ -38,6 +38,7 @@ import type {
     ActionItem,
 } from '../../types';
 import { courseColor } from './courseColor';
+import { calendarDayKey } from '../../utils/calendarDate';
 import { groupSubsBySections } from './groupSubsBySections';
 import H18AudioPlayer from './H18AudioPlayer';
 import H18RecordingPage from './H18RecordingPage';
@@ -92,13 +93,7 @@ function fmtSavedTime(ts: number): string {
 }
 
 function shortDate(iso?: string): string {
-    if (!iso) return '';
-    try {
-        const d = new Date(iso);
-        return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
-    } catch {
-        return '';
-    }
+    return iso ? calendarDayKey(iso).replace(/-/g, '/') : '';
 }
 
 // Para + groupSubsBySections extracted to ./groupSubsBySections (cp75.28).

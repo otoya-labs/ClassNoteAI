@@ -1,8 +1,8 @@
 /**
  * Remote LLM OCR service.
  *
- * Routes page images through whatever cloud LLM the user already has
- * configured (GitHub Models / ChatGPT OAuth), so OCR "just works"
+ * Routes page images through the vision-capable LLM the user has
+ * configured (local or cloud), so OCR "just works"
  * without any extra local daemon. When no vision-capable provider is
  * configured, callers fall back to pdfjs text extraction.
  *
@@ -73,6 +73,7 @@ const OCR_SYSTEM_PROMPT =
     'Extract ALL text, equations, tables, and figure captions from the image. ' +
     'Output ONLY clean Markdown — no preamble, no explanation of what the image is. ' +
     'Rules:\n' +
+    '- Read from the very top edge. First transcribe any small header above the title, including the course code at left and page counter at right. Then transcribe the title and body.\n' +
     '- Preserve heading hierarchy (# / ## / ###) matching visual prominence.\n' +
     '- Render math in LaTeX inside $ ... $ (inline) or $$ ... $$ (display).\n' +
     '- Render tables with GFM pipe syntax.\n' +

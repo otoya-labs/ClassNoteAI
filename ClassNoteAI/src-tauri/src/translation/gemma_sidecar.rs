@@ -38,7 +38,7 @@ use crate::utils::command::no_window;
 /// Default localhost port. Picked to match the dev-time manual command
 /// documented in `SettingsTranslation.tsx` so settings + sidecar agree
 /// out of the box.
-pub const DEFAULT_PORT: u16 = 8080;
+pub const DEFAULT_PORT: u16 = 17887;
 
 /// Health-check probe deadline. llama-server cold-starts in ~1-3 s on
 /// CPU + ~5 s when GPU offload (-ngl) loads weights. 30 s headroom for
@@ -49,9 +49,15 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// owned by us" — either because the user picked a non-Gemma provider, or
 /// because we detected a pre-existing sidecar (e.g. one the dev started
 /// manually) and chose not to manage it.
-static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+struct ManagedChild {
+    process: Child,
+    port: u16,
+    model: PathBuf,
+}
 
-fn child_lock() -> &'static Mutex<Option<Child>> {
+static CHILD: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
+
+fn child_lock() -> &'static Mutex<Option<ManagedChild>> {
     CHILD.get_or_init(|| Mutex::new(None))
 }
 
@@ -75,29 +81,37 @@ fn spawn_lock() -> &'static Mutex<()> {
 /// True if a sidecar process is currently running under our supervision.
 /// Cheap probe; doesn't HTTP-check.
 pub fn is_running() -> bool {
+    running_model().is_some()
+}
+
+fn running_model() -> Option<(u16, PathBuf)> {
     let mut guard = match child_lock().lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     if let Some(child) = guard.as_mut() {
-        match child.try_wait() {
-            Ok(None) => true, // still alive
+        match child.process.try_wait() {
+            Ok(None) => Some((child.port, child.model.clone())),
             Ok(Some(status)) => {
                 eprintln!(
                     "[gemma_sidecar] child exited unexpectedly: {status:?} — clearing handle"
                 );
                 *guard = None;
-                false
+                None
             }
             Err(e) => {
                 eprintln!("[gemma_sidecar] try_wait failed: {e} — assuming dead");
                 *guard = None;
-                false
+                None
             }
         }
     } else {
-        false
+        None
     }
+}
+
+pub fn owns_port(port: u16) -> bool {
+    running_model().is_some_and(|(active, _)| active == port)
 }
 
 /// Locate the llama-server binary. See module docs for resolution order.
@@ -196,6 +210,8 @@ fn configure_sidecar_command(cmd: &mut std::process::Command, bin: &std::path::P
 async fn probe_health(port: u16) -> bool {
     let url = format!("http://127.0.0.1:{port}/health");
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
     {
@@ -210,7 +226,10 @@ async fn probe_health(port: u16) -> bool {
 async fn wait_for_health(port: u16) -> bool {
     let deadline = Instant::now() + HEALTH_TIMEOUT;
     while Instant::now() < deadline {
-        if probe_health(port).await {
+        if !owns_port(port) {
+            return false;
+        }
+        if probe_health(port).await && owns_port(port) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -267,6 +286,8 @@ fn server_args(model_path: &str, port: u16) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BringUpResult {
+    /// Unrelated listener. Never send it lecture text or stop it.
+    PortInUse,
     /// A sidecar was already healthy at this port (we didn't spawn).
     AlreadyRunning,
     /// We spawned a fresh sidecar and `/health` came back green.
@@ -286,6 +307,7 @@ pub enum BringUpResult {
 /// "we ourselves spawned" so the async caller can pick the right
 /// `BringUpResult`.
 enum SpawnDecision {
+    PortInUse,
     /// We spawned a fresh `Child`. Caller must `wait_for_health`.
     JustSpawned,
     /// A managed child was already alive when we acquired the lock —
@@ -314,8 +336,16 @@ fn try_spawn_under_lock(
     // Re-check under lock: another caller may have spawned while we
     // waited. `is_running` does its own try_wait + slot-clear, so a
     // dead handle is reset to None and we'll respawn below.
-    if is_running() {
-        return SpawnDecision::AlreadySpawned;
+    if let Some((active, model)) = running_model() {
+        return if active == port && model == std::path::Path::new(model_path) {
+            SpawnDecision::AlreadySpawned
+        } else {
+            SpawnDecision::SpawnError
+        };
+    }
+    // A successful /health from another server does not identify a model.
+    if port == 0 || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_err() {
+        return SpawnDecision::PortInUse;
     }
 
     // Locate binary
@@ -379,7 +409,11 @@ fn try_spawn_under_lock(
 
     {
         let mut guard = child_lock().lock().unwrap_or_else(|p| p.into_inner());
-        *guard = Some(child);
+        *guard = Some(ManagedChild {
+            process: child,
+            port,
+            model: model_path.into(),
+        });
     }
 
     SpawnDecision::JustSpawned
@@ -406,20 +440,13 @@ pub async fn ensure_running(
     port: u16,
     app_resource_dir: Option<PathBuf>,
 ) -> BringUpResult {
-    // 1. Fast path — already healthy? (dev started manually, or prior
-    //    call kept it alive). Lock-free, async; safe even under
-    //    concurrent callers because at worst they all return
-    //    AlreadyRunning without spawning.
-    if probe_health(port).await {
-        return BringUpResult::AlreadyRunning;
-    }
-
-    // 2. Lock-protected spawn decision. Re-checks `is_running()` under
+    // Lock-protected spawn decision. Re-checks `is_running()` under
     //    the lock so a racing caller can't double-spawn. Returns
     //    synchronously; we await health below.
     let decision = try_spawn_under_lock(model_path, port, app_resource_dir.as_ref());
 
     match decision {
+        SpawnDecision::PortInUse => return BringUpResult::PortInUse,
         SpawnDecision::BinaryNotFound => return BringUpResult::BinaryNotFound,
         SpawnDecision::SpawnError => return BringUpResult::SpawnError,
         SpawnDecision::AlreadySpawned | SpawnDecision::JustSpawned => {
@@ -434,13 +461,16 @@ pub async fn ensure_running(
         match decision {
             SpawnDecision::JustSpawned => BringUpResult::Spawned,
             SpawnDecision::AlreadySpawned => BringUpResult::AlreadyRunning,
+            SpawnDecision::PortInUse => BringUpResult::PortInUse,
             // unreachable — early-returned above
             SpawnDecision::BinaryNotFound => BringUpResult::BinaryNotFound,
             SpawnDecision::SpawnError => BringUpResult::SpawnError,
         }
     } else {
         eprintln!("[gemma_sidecar] /health timeout — killing sidecar");
-        shutdown();
+        if owns_port(port) {
+            shutdown();
+        }
         BringUpResult::Timeout
     }
 }
@@ -463,10 +493,10 @@ pub fn shutdown() {
     let mut guard = child_lock().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut child) = guard.take() {
         // Best-effort SIGTERM-ish. On Windows this is TerminateProcess.
-        if let Err(e) = child.kill() {
+        if let Err(e) = child.process.kill() {
             eprintln!("[gemma_sidecar] kill failed: {e}");
         }
-        let _ = child.wait();
+        let _ = child.process.wait();
         println!("[gemma_sidecar] sidecar shut down");
     }
 }

@@ -14,6 +14,7 @@
  * 沒事件 (per "留白" rule)。事件點擊 → 跳對應 course detail。
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar } from 'lucide-react';
 import type { Course } from '../../types';
@@ -72,7 +73,7 @@ function semesterWeekNumber(displayedMonday: Date, courses: Course[]): number | 
     for (const c of courses) {
         const sd = c.syllabus_info?.start_date;
         if (!sd) continue;
-        const d = new Date(sd);
+        const d = calendarDate(sd);
         if (isNaN(d.getTime())) continue;
         if (!earliestStart || d < earliestStart) earliestStart = d;
     }

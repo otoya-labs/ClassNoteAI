@@ -34,7 +34,55 @@ use super::{TranslationError, TranslationResult, TranslationSource};
 
 /// Default llama-server endpoint. Can be overridden via the
 /// `gemma_url` field in the front-end translation settings.
-pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:17887";
+
+fn reports_translate_gemma(info: &serde_json::Value) -> bool {
+    let matches = |name: &str| name.to_ascii_lowercase().contains("translategemma");
+    info["model_path"].as_str().is_some_and(matches)
+        || info["data"].as_array().is_some_and(|models| {
+            models
+                .iter()
+                .any(|model| model["id"].as_str().is_some_and(matches))
+        })
+}
+
+// A custom server can be managed by the user. Check its model without
+// sending any lecture text first. A generic healthy HTTP listener is not enough.
+async fn check_endpoint(
+    client: &reqwest::Client,
+    base: &str,
+    explicit: bool,
+) -> Result<(), TranslationError> {
+    let parsed = reqwest::Url::parse(base)
+        .map_err(|_| TranslationError::LocalError("無效的翻譯服務網址".into()))?;
+    if parsed.host_str() == Some("127.0.0.1")
+        && parsed.scheme() == "http"
+        && parsed.port().is_some_and(super::gemma_sidecar::owns_port)
+    {
+        return Ok(());
+    }
+    if explicit {
+        for probe in ["props", "v1/models"] {
+            let url = format!("{}/{probe}", base.trim_end_matches('/'));
+            let response = client
+                .get(url)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                .map_err(|e| classify_error(e, base))?;
+            if response.status().is_success() {
+                if let Ok(info) = response.json::<serde_json::Value>().await {
+                    if reports_translate_gemma(&info) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(TranslationError::LocalError(
+        "TranslateGemma 未啟動或服務使用其他模型，請在翻譯設定確認。".into(),
+    ))
+}
 
 /// Per-request HTTP timeout. TranslateGemma 4B Q4_K_M on RTX 4060 Ti
 /// generates ~80 t/s on GPU; a single lecture sentence (≤200 tokens)
@@ -45,11 +93,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum tokens to generate per request. Caps runaway generations
 /// while still covering long lecture sentences.
 ///
-/// cp75.15: trimmed 400 → 300. With the vLLM-style delimiter prompt
-/// (no instructional preamble), echoed-prompt failures are bounded by
-/// stop tokens, not by n_predict. 300 is enough headroom for a 60-word
-/// sentence's Chinese expansion (~150–250 target tokens) while limiting
-/// the worst-case bleed if the model ever ignores the stop sequences.
 const MAX_TOKENS: u32 = 300;
 
 /// Refuse inputs longer than this character count *before* we hit the
@@ -61,43 +104,40 @@ const MAX_TOKENS: u32 = 300;
 /// approaching `-c 4096`.
 const MAX_INPUT_CHARS: usize = 3_000;
 
-/// Gemma chat template for raw `/completion`.
-///
-/// cp75.15 — switched to vLLM-style structured delimiter format wrapped
-/// in a Gemma chat turn. Combines two findings from the 2026-04-29
-/// translation-prompt research:
-///
-///   - **Option A (vLLM TranslateGemma fork)**: production deployments
-///     of TranslateGemma feed the model `<<<source>>>{src}<<<target>>>{tgt}<<<text>>>{text}`
-///     as the user content. The delimiters mirror the structured-content
-///     fields the model's training-time chat template expected; the
-///     model recognises them as a translation request without any
-///     natural-language instruction.
-///   - **Option D (TranslateGemma-Studio plain mode)**: minimal prompt
-///     plus a wide stop-sequence net catches the model when it tries to
-///     continue past the translation (e.g. emitting another `<<<source>>>`
-///     turn or an English `Source:` echo).
-///
-/// Why the previous cp74.3 multi-rule prompt failed:
-///   - Per Google's TranslateGemma model card, the model "does not
-///     support separate system prompts or instruction-style parameters"
-///     — any text in the user turn is treated as content to translate.
-///     The five English "Rules:" lines were being faithfully translated
-///     into the output instead of being followed.
-///
-/// We don't need natural-language naming of the language ("Traditional
-/// Chinese") in the prompt: the BCP-47 code (`zh-TW` vs `zh-CN`) is the
-/// signal the model was trained on, and lang_label's character-class
-/// nudge ("never Simplified") was itself getting echoed.
+fn language_name(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "en" | "auto" => "English",
+        "zh-TW" | "zh-Hant" => "Traditional Chinese",
+        "zh-CN" | "zh-Hans" => "Simplified Chinese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        _ => return None,
+    })
+}
+
+// Render the text turn embedded in the shipped GGUF. The raw completion
+// endpoint does not expand the translation-specific Jinja template. Naming
+// the script as well as the code distinguishes the two Chinese settings.
 fn build_prompt(text: &str, source_lang: &str, target_lang: &str) -> String {
-    format!(
-        "<start_of_turn>user\n\
-         <<<source>>>{src_code}<<<target>>>{tgt_code}<<<text>>>{text}<end_of_turn>\n\
-         <start_of_turn>model\n",
-        src_code = source_lang,
-        tgt_code = target_lang,
-        text = text,
-    )
+    let source_lang = if source_lang == "auto" {
+        "en"
+    } else {
+        source_lang
+    };
+    if let (Some(src), Some(tgt)) = (language_name(source_lang), language_name(target_lang)) {
+        return format!(
+            "<start_of_turn>user\nYou are a professional {src} ({source_lang}) to {tgt} ({target_lang}) translator. \
+             Your goal is to accurately convey the meaning and nuances of the original {src} text while adhering to {tgt} grammar, \
+             vocabulary, and cultural sensitivities.\nProduce only the {tgt} translation, without any additional explanations or \
+             commentary. Please translate the following {src} text into {tgt}:\n\n\n{text}<end_of_turn>\n<start_of_turn>model\n",
+            text = text.trim(),
+        );
+    }
+    // Preserve the previous wire format for other language codes used by the CLI.
+    format!("<start_of_turn>user\n<<<source>>>{source_lang}<<<target>>>{target_lang}<<<text>>>{text}<end_of_turn>\n<start_of_turn>model\n")
 }
 
 #[derive(Serialize)]
@@ -134,7 +174,7 @@ struct CompletionResponse {
 /// Translate `text` from `source_lang` to `target_lang` using TranslateGemma.
 ///
 /// `endpoint` should point at the llama-server root (e.g.
-/// `http://127.0.0.1:8080`); the `/completion` path is appended here.
+/// `http://127.0.0.1:17887`); the `/completion` path is appended here.
 /// Pass `None` to use [`DEFAULT_ENDPOINT`].
 ///
 /// `source_lang` / `target_lang` are ISO-639-1 (or BCP-47 region) codes,
@@ -148,10 +188,6 @@ struct CompletionResponse {
 /// release the function was hardcoded English → Traditional Chinese; the
 /// PTranslate language pickers had no runtime effect.
 ///
-/// cp75.15 — switched to vLLM-style structured-delimiter prompt; dropped
-/// natural-language language naming + behaviour rules (Google's model
-/// card confirms the model treats them as input to translate, not as
-/// instructions).
 pub async fn translate(
     text: &str,
     source_lang: &str,
@@ -176,25 +212,13 @@ pub async fn translate(
         )));
     }
 
+    let endpoint = endpoint.map(str::trim).filter(|s| !s.is_empty());
     let base = endpoint.unwrap_or(DEFAULT_ENDPOINT);
     let url = format!("{}/completion", base.trim_end_matches('/'));
     let body = CompletionRequest {
         prompt: build_prompt(text, source_lang, target_lang),
-        // cp75.15 sampling tuning — aligned with WaveSpeedAI's published
-        // TranslateGemma defaults (the closest-to-official guidance we
-        // have, since Google's docs deliberately don't pin sampling
-        // params): temperature 0.2 / top_p 0.9 / repetition_penalty 1.02.
-        //   - temperature 0.1 → 0.2: WaveSpeedAI recommends 0.2–0.4.
-        //     The bump gives the model room to pick correct collocations
-        //     on rare-vocabulary inputs without becoming creative.
-        //   - top_p 0.9: unchanged.
-        //   - min_p 0.05: kept as belt-and-braces vs top_p — filters
-        //     absolute low-probability junk on long-tail inputs.
-        //   - repeat_penalty 1.1 → 1.02: 1.1 was distorting the model's
-        //     natural connector usage in long Chinese sentences (它它它
-        //     loops were a rough-mode artefact and shouldn't dominate
-        //     the param choice for the well-formed default case).
-        temperature: 0.2,
+        // Greedy decoding makes repeated caption requests reproducible.
+        temperature: 0.0,
         top_p: 0.9,
         min_p: 0.05,
         repeat_penalty: 1.02,
@@ -232,10 +256,13 @@ pub async fn translate(
     };
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| TranslationError::RemoteError(format!("HTTP client init: {e}")))?;
 
+    check_endpoint(&client, base, endpoint.is_some()).await?;
     let resp = client
         .post(&url)
         .json(&body)
@@ -245,10 +272,8 @@ pub async fn translate(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let detail = resp.text().await.unwrap_or_default();
         return Err(TranslationError::RemoteError(format!(
-            "llama-server returned {status}: {}",
-            detail.chars().take(200).collect::<String>()
+            "llama-server returned {status}"
         )));
     }
 
@@ -257,6 +282,11 @@ pub async fn translate(
         .await
         .map_err(|e| TranslationError::RemoteError(format!("response parse: {e}")))?;
 
+    if parsed.content.trim().is_empty() {
+        return Err(TranslationError::LocalError(
+            "TranslateGemma 未回傳翻譯".into(),
+        ));
+    }
     Ok(TranslationResult {
         translated_text: parsed.content.trim().to_string(),
         source: TranslationSource::Rough,
@@ -286,6 +316,41 @@ fn classify_error(e: reqwest::Error, endpoint: &str) -> TranslationError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_translate_gemma_identifies_a_manually_started_server() {
+        use serde_json::json;
+        assert!(!reports_translate_gemma(&json!({"status":"ok"})));
+        assert!(!reports_translate_gemma(
+            &json!({"data":[{"id":"other-model"}]})
+        ));
+        assert!(reports_translate_gemma(
+            &json!({"data":[{"id":"TranslateGemma-4B"}]})
+        ));
+        assert!(reports_translate_gemma(
+            &json!({"model_path":"/tmp/translategemma-4b.gguf"})
+        ));
+        assert_eq!(
+            DEFAULT_ENDPOINT,
+            format!(
+                "http://127.0.0.1:{}",
+                super::super::gemma_sidecar::DEFAULT_PORT
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_listener_cannot_receive_subtitles() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = super::super::gemma_sidecar::ensure_running("test.gguf", port, None).await;
+        assert_eq!(
+            result,
+            super::super::gemma_sidecar::BringUpResult::PortInUse
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    }
+
     #[tokio::test]
     async fn empty_text_short_circuits() {
         let result = translate("", "en", "zh-TW", None).await.unwrap();
@@ -314,8 +379,8 @@ mod tests {
     #[tokio::test]
     async fn oversized_input_short_circuits_before_network() {
         let huge = "word ".repeat(800); // 4000 chars, well over MAX_INPUT_CHARS
-        // Point at port 1 — if the size guard fails we'd get a connect
-        // error instead of LocalError, which is what the assertion catches.
+                                        // Point at port 1 — if the size guard fails we'd get a connect
+                                        // error instead of LocalError, which is what the assertion catches.
         let err = translate(&huge, "en", "zh-TW", Some("http://127.0.0.1:1"))
             .await
             .unwrap_err();
@@ -327,81 +392,38 @@ mod tests {
         }
     }
 
-    /// cp75.15 — vLLM-style delimiter format. The prompt body is a
-    /// single line of structured tokens between Gemma chat boundaries:
-    /// no English instructions, no rules, no charset hints. This test
-    /// pins the exact wire format we're sending to TranslateGemma so a
-    /// stray newline or reordered delimiter shows up immediately.
     #[test]
-    fn prompt_uses_vllm_delimiter_format() {
-        let p = build_prompt("Hello world.", "en", "zh-TW");
-
-        // Must open and close with the Gemma chat markers (the
-        // `--no-jinja` raw-completion path requires these literally).
-        assert!(p.starts_with("<start_of_turn>user\n"), "prompt = {p:?}");
-        assert!(p.contains("<end_of_turn>\n<start_of_turn>model\n"), "prompt = {p:?}");
-
-        // Must contain the three vLLM delimiters in order, with the
-        // raw lang codes (no human-readable names).
-        let body_pos_source = p.find("<<<source>>>en").expect("source delimiter");
-        let body_pos_target = p.find("<<<target>>>zh-TW").expect("target delimiter");
-        let body_pos_text = p.find("<<<text>>>Hello world.").expect("text delimiter");
-        assert!(body_pos_source < body_pos_target);
-        assert!(body_pos_target < body_pos_text);
+    fn prompt_renders_the_translation_turn_and_preserves_the_input() {
+        let p = build_prompt("ACME Corp launched OmniGPT.", "en", "zh-TW");
+        assert!(p.starts_with("<start_of_turn>user\nYou are a professional English (en) to Traditional Chinese (zh-TW)"));
+        assert!(
+            p.ends_with("\n\n\nACME Corp launched OmniGPT.<end_of_turn>\n<start_of_turn>model\n")
+        );
+        assert_eq!(p.matches("ACME Corp launched OmniGPT.").count(), 1);
     }
 
-    /// cp75.15 — the new prompt has zero natural-language instructions.
-    /// The TranslateGemma model card says any text in the user turn is
-    /// translated, so words like "translate" or "rules" leaking into
-    /// the prompt are the original cp74.3 echo-bug.
     #[test]
-    fn prompt_contains_no_english_instructions() {
-        let p = build_prompt("Some text.", "en", "zh-TW");
-        let lower = p.to_lowercase();
-        for forbidden in ["translate", "output only", "rules:", "preserve", "register"] {
-            assert!(
-                !lower.contains(forbidden),
-                "prompt must not contain instruction word {forbidden:?}, got: {p}"
-            );
+    fn script_specific_names_distinguish_chinese_targets() {
+        assert!(build_prompt("Hello.", "en", "zh-TW").contains("Traditional Chinese (zh-TW)"));
+        assert!(build_prompt("Hello.", "en", "zh-CN").contains("Simplified Chinese (zh-CN)"));
+    }
+
+    #[test]
+    fn recording_source_defaults_to_english_and_respects_selected_targets() {
+        for (code, name) in [("ko", "Korean"), ("ja", "Japanese")] {
+            assert!(build_prompt("Hello.", "auto", code)
+                .contains(&format!("English (en) to {name} ({code})")));
         }
     }
 
-    /// cp75.15 — character-class hints (繁體 / 简体) are no longer
-    /// emitted. The lang code itself (`zh-TW` vs `zh-CN`) is the
-    /// signal TranslateGemma was trained on; the natural-language
-    /// hint was being translated into the output.
     #[test]
-    fn prompt_omits_charset_hints_for_chinese() {
-        let p_tw = build_prompt("Hello.", "en", "zh-TW");
-        let p_cn = build_prompt("Hello.", "en", "zh-CN");
-        assert!(!p_tw.contains("繁體"));
-        assert!(!p_tw.contains("Traditional"));
-        assert!(!p_cn.contains("简体"));
-        assert!(!p_cn.contains("Simplified"));
-
-        // …but the lang codes themselves must land verbatim.
-        assert!(p_tw.contains("<<<target>>>zh-TW"));
-        assert!(p_cn.contains("<<<target>>>zh-CN"));
+    fn source_language_selection_is_honored() {
+        assert!(build_prompt("你好", "zh-TW", "en")
+            .contains("Traditional Chinese (zh-TW) to English (en)"));
     }
 
-    /// cp75.15 — pass-through lang codes. A code we don't know about
-    /// (e.g. a region we haven't tested) should still flow through
-    /// the delimiter format without any special fallback like
-    /// "the target language".
     #[test]
     fn prompt_passes_through_unknown_lang_codes() {
-        let p = build_prompt("Hi.", "en", "sw"); // Swahili
-        assert!(p.contains("<<<target>>>sw<<<text>>>Hi."));
-        assert!(!p.contains("the target language"), "no human-readable fallback expected");
-    }
-
-    /// Regression: the input text must land in the prompt verbatim,
-    /// without any leading or trailing whitespace inserted between
-    /// `<<<text>>>` and the body. The model relies on the delimiter
-    /// touching the text directly to recognise the boundary.
-    #[test]
-    fn prompt_text_immediately_follows_text_delimiter() {
-        let p = build_prompt("ACME Corp launched OmniGPT.", "en", "zh-TW");
-        assert!(p.contains("<<<text>>>ACME Corp launched OmniGPT."));
+        assert!(build_prompt("Hi.", "en", "sw").contains("<<<target>>>sw<<<text>>>Hi."));
     }
 }

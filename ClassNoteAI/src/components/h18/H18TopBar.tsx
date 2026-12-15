@@ -162,7 +162,7 @@ export default function H18TopBar({
                 >
                     <span className={s.searchIcon}>⌕</span>
                     <span className={s.searchPlaceholder}>
-                        搜尋筆記、課程、語音片段…
+                        搜尋課程、課堂、筆記、動作…
                     </span>
                     <span className={s.searchKbd}>{searchLabel}</span>
                 </button>

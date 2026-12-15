@@ -8,13 +8,14 @@
  *  - 貼文字 → onSubmit(title, keywords, undefined, description)
  *            backend storageService.saveCourseWithSyllabus 會自動跑 AI
  *  - 上傳檔案 → selectPDFFile + readPDFFile → onSubmit(..., pdfData, ...)
- *  - 從網址 → 留白 (UI 顯示 disabled，標明 v0.7.x 後接)
+ *  - 從網址 → CourseUrlAgentPanel 讀取課綱
  *
  * onSubmit signature 跟 legacy 完全一樣，方便 H18DeepApp 直接接。
  */
 
 import { useEffect, useState } from 'react';
 import { selectPDFFile } from '../../services/fileService';
+import { toastService } from '../../services/toastService';
 import type { AgentResult } from '../../services/courseUrlAgent';
 import CourseUrlAgentPanel from './CourseUrlAgentPanel';
 import s from './AddCourseDialog.module.css';
@@ -52,7 +53,7 @@ type SrcMode = 'text' | 'file' | 'url';
 const SRC_OPTS: { k: SrcMode; label: string; hint: string }[] = [
     { k: 'text', label: '貼文字', hint: '貼大綱 / 老師的說明' },
     { k: 'file', label: '上傳檔案', hint: 'PDF · 透過 AI 萃取' },
-    { k: 'url', label: '從網址', hint: 'v0.7.x 後接' },
+    { k: 'url', label: '從網址', hint: '讀取課綱網頁' },
 ];
 
 function shortFileName(path: string): string {
@@ -110,12 +111,14 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
             if (picked) setPdfFile(picked);
         } catch (err) {
             console.warn('[AddCourseDialog] selectPDFFile failed:', err);
+            toastService.error('無法讀取課綱', err instanceof Error ? err.message : String(err));
         }
     };
 
     const canSubmit =
         title.trim().length > 0 &&
         !busy &&
+        (src !== 'file' || !!pdfFile) &&
         // URL mode: must have a successful agent result before building
         (src !== 'url' || !!agentResult);
 
@@ -156,8 +159,8 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
                     </h2>
                     <div className={s.hint}>
                         {prefill?.canvasCourseId
-                            ? '從 Canvas 行事曆找到的課。確認名稱（可改成你慣用的縮寫，如 HCI）並送出，App 會自動把後續的公告 / 作業綁到這門課。'
-                            : '先選個起點 — AI 會從這裡推論課程名稱、大綱與關鍵字'}
+                            ? '確認課程名稱後，Canvas 行事曆中的作業會連到這門課。公告訂閱可在課程編輯頁設定。'
+                            : '輸入課程名稱即可建立。也可以提供課綱，讓 AI 協助整理。'}
                     </div>
                     {prefill?.canvasCourseId && (
                         <div className={s.canvasPairingBadge}>
@@ -173,7 +176,10 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
                             <button
                                 key={o.k}
                                 type="button"
-                                onClick={() => setSrc(o.k)}
+                                onClick={() => {
+                                    if (o.k !== 'url') setAgentResult(null);
+                                    setSrc(o.k);
+                                }}
                                 className={`${s.srcBtn} ${src === o.k ? s.srcBtnActive : ''}`}
                             >
                                 <div className={s.srcBtnLabel}>{o.label}</div>
@@ -203,7 +209,7 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
                                     <div className={s.fileDropTitle}>
                                         {pdfFile ? '已選檔案 — 點擊更換' : '點擊選擇檔案'}
                                     </div>
-                                    <div className={s.fileDropHint}>PDF · 最多 20 MB</div>
+                                    <div className={s.fileDropHint}>PDF · 最多 50 MB</div>
                                 </button>
                                 {pdfFile && (
                                     <div className={s.fileSelectedRow}>
