@@ -69,14 +69,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } catch (err) {
             console.warn(`[AuthContext.${label}] taskTracker cancelAll failed`, err);
         }
-        // cp75.7 — only clear API keys on EXPLICIT LOGOUT, not on every
-        // state reset. Since cp75.3 keystore is per-user-scoped (key path
-        // includes userId segment), the next user can't read this user's
-        // keys anyway — clearing on every login was destroying the user's
-        // own keys when they came back. clearAll() also removes API keys
-        // belonging to OTHER accounts (sweep matches `llm.*` regardless),
-        // which means a single-user install loses all keys on every logout.
-        // Run only on logout, where the destructive intent is explicit.
+        // Login can switch users without logging out. Only an explicit logout
+        // should clear the active user's stored provider credentials.
         if (label === 'logout') {
             try {
                 await clearAllKeys();
@@ -141,15 +135,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const logout = async () => {
-        // Existing: clear auth principal. Wrap in try/catch — partial
-        // cleanup is better than refusing to log out at all (e.g. if
-        // localStorage write throws under quota / private mode).
+        // Finalizing a recording and clearing provider keys both resolve the
+        // owner from authService. Keep it set until cleanup finishes.
         try {
-            authService.logout();
-        } catch (err) {
-            console.warn('[AuthContext.logout] authService.logout failed', err);
+            await resetUserScopedState('logout');
+        } finally {
+            try {
+                authService.logout();
+            } catch (err) {
+                console.warn('[AuthContext.logout] authService.logout failed', err);
+            }
         }
-        await resetUserScopedState('logout');
     };
 
     return (

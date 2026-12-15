@@ -2921,12 +2921,12 @@ export function PAbout() {
     const handleOpenFolder = async () => {
         try {
             const { invoke } = await import('@tauri-apps/api/core');
-            const audioDir = await invoke<string>('get_audio_dir');
-            const { openPath } = await import('@tauri-apps/plugin-opener');
-            const parentDir = audioDir.replace(/[\\/]audio[\\/]?$/, '');
-            await openPath(parentDir || audioDir);
+            const appDir = await invoke<string>('get_app_data_dir');
+            const { revealItemInDir } = await import('@tauri-apps/plugin-opener');
+            await revealItemInDir(appDir);
         } catch (err) {
             console.warn('[PAbout] open folder failed:', err);
+            toastService.error('無法顯示應用程式資料夾', String(err));
         }
     };
 
@@ -2943,9 +2943,9 @@ export function PAbout() {
     const handleOpenDevTools = async () => {
         try {
             const { invoke } = await import('@tauri-apps/api/core');
-            await invoke('open_devtools').catch(() => {});
-        } catch {
-            /* swallow */
+            await invoke('open_devtools');
+        } catch (err) {
+            toastService.error('無法開啟開發者工具', String(err));
         }
     };
 
@@ -3075,40 +3075,11 @@ export function PAbout() {
                     />
                 }
             />
-            <PRow
-                label="自動下載更新"
-                hint="背景下載，準備好後在這裡通知"
-                right={
-                    <PToggle
-                        on={updates?.autoDownload !== false}
-                        onChange={(v) =>
-                            update({
-                                updates: { ...(updates || {}), autoDownload: v },
-                            })
-                        }
-                    />
-                }
-            />
-            <PRow
-                label="自動安裝（重啟時）"
-                hint="關閉 app 時自動安裝下載好的更新"
-                right={
-                    <PToggle
-                        on={updates?.autoInstall === true}
-                        onChange={(v) =>
-                            update({
-                                updates: { ...(updates || {}), autoInstall: v },
-                            })
-                        }
-                    />
-                }
-            />
-
             <PHead>診斷</PHead>
             <PRow
                 label="應用程式資料夾"
                 hint="包含錄音、PDF、搜尋索引與設定檔。"
-                right={<PBtn onClick={handleOpenFolder}>開啟</PBtn>}
+                right={<PBtn onClick={handleOpenFolder}>顯示位置</PBtn>}
             />
             <PRow
                 label="DevTools"

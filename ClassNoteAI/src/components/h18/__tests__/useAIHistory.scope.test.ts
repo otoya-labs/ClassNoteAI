@@ -10,7 +10,10 @@ vi.mock('../../../services/authService', () => ({
     authService: { getUserIdSegment: identity, subscribe: () => () => {} },
 }));
 vi.mock('../../../services/storageService', () => ({
-    storageService: { getLecture: lecture, getCourse: course },
+    storageService: {
+        getLecture: lecture, getCourse: course,
+        listLectures: async () => [{ id: 'a', course_id: 'c' }],
+    },
 }));
 vi.mock('../../../services/recordingSessionService', () => ({
     recordingSessionService: { getState: () => ({ status: 'idle' }) },
@@ -28,7 +31,10 @@ beforeEach(() => {
     identity.mockReturnValue('alice');
     lecture.mockImplementation(async (id) => ({ id, course_id: 'c' }));
     course.mockImplementation(async (id) => ({ id, user_id: 'alice' }));
-    retrieve.mockResolvedValue({ formattedContext: 'Lecture text', chunks: [] });
+    retrieve.mockImplementation(async (_query, id) => ({
+        formattedContext: 'Lecture text',
+        chunks: [{ chunk: { lectureId: id === 'c' ? 'a' : id, chunkText: 'Lecture text', sourceType: 'pdf' } }],
+    }));
     stream.mockImplementation(async function* () { yield 'answer'; });
 });
 
@@ -80,7 +86,10 @@ describe('AI history isolation', () => {
         const gate = new Promise<void>(resolve => { release = resolve; });
         retrieve.mockImplementationOnce(async () => {
             await gate;
-            return { chunks: [], formattedContext: 'lecture' };
+            return {
+                chunks: [{ chunk: { lectureId: 'a', chunkText: 'lecture', sourceType: 'pdf' } }],
+                formattedContext: 'lecture',
+            };
         });
         const dock = renderHook(() => useAIHistory(a));
         const page = renderHook(() => useAIHistory(a));

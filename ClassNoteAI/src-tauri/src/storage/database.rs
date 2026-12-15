@@ -2207,7 +2207,7 @@ impl Database {
 
     // ===== Embeddings (RAG semantic search store) =====
 
-    /// Saves a single embedding record; replaces if the id already exists.
+    /// Update a chunk only within its original lecture. IDs are globally unique.
     /// `embedding` is stored as a packed little-endian f32 BLOB.
     pub fn save_embedding(
         &self,
@@ -2221,10 +2221,15 @@ impl Database {
         created_at: &str,
     ) -> SqlResult<()> {
         let blob = pack_f32_le(embedding);
-        self.conn.execute(
-            "INSERT OR REPLACE INTO embeddings
+        let changed = self.conn.execute(
+            "INSERT INTO embeddings
              (id, lecture_id, chunk_text, embedding, source_type, position, page_number, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               chunk_text = excluded.chunk_text, embedding = excluded.embedding,
+               source_type = excluded.source_type, position = excluded.position,
+               page_number = excluded.page_number, created_at = excluded.created_at
+             WHERE embeddings.lecture_id = excluded.lecture_id",
             rusqlite::params![
                 id,
                 lecture_id,
@@ -2236,32 +2241,59 @@ impl Database {
                 created_at,
             ],
         )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "embedding id belongs to a different lecture".into(),
+            ));
+        }
         Ok(())
     }
 
-    /// Load all embedding rows for a lecture, ordered by position.
+    /// Raw rows for recovery, including trashed lectures. Never use at the IPC boundary.
     pub fn get_embeddings_by_lecture(&self, lecture_id: &str) -> SqlResult<Vec<EmbeddingRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, lecture_id, chunk_text, embedding, source_type, position, page_number, created_at
-             FROM embeddings WHERE lecture_id = ?1 ORDER BY position ASC",
+             FROM embeddings WHERE lecture_id = ?1 ORDER BY position, id",
         )?;
-        let rows: Vec<_> = stmt
-            .query_map([lecture_id], |row| {
-                let blob: Vec<u8> = row.get(3)?;
-                Ok(EmbeddingRow {
-                    id: row.get(0)?,
-                    lecture_id: row.get(1)?,
-                    chunk_text: row.get(2)?,
-                    embedding: unpack_f32_le(&blob),
-                    source_type: row.get(4)?,
-                    position: row.get(5)?,
-                    page_number: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map([lecture_id], read_embedding)?;
+        rows.collect()
+    }
+
+    /// Query permissions and rows in a single snapshot, including for course-wide search.
+    pub fn visible_embeddings(
+        &self,
+        scope: EmbeddingScope<'_>,
+        user_id: &str,
+        include_vectors: bool,
+    ) -> SqlResult<Vec<EmbeddingRow>> {
+        let (column, id) = match scope {
+            EmbeddingScope::Lecture(id) => ("l.id", id),
+            EmbeddingScope::Course(id) => ("c.id", id),
+        };
+        // Keyword search needs only the text and metadata. Avoid fetching large BLOBs.
+        let vector = if include_vectors { "e.embedding" } else { "X''" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT e.id, e.lecture_id, e.chunk_text, {vector}, e.source_type,
+                    e.position, e.page_number, e.created_at
+             FROM embeddings e
+             JOIN lectures l ON l.id = e.lecture_id
+             JOIN courses c ON c.id = l.course_id
+             WHERE {column} = ?1 AND c.user_id = ?2 AND l.is_deleted = 0 AND c.is_deleted = 0
+             ORDER BY l.created_at DESC, l.id, e.position, e.id"
+        ))?;
+        let rows = stmt.query_map([id, user_id], read_embedding)?;
+        rows.collect()
+    }
+
+    pub fn count_visible_embeddings(&self, lecture_id: &str, user_id: &str) -> SqlResult<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM embeddings e
+             JOIN lectures l ON l.id = e.lecture_id
+             JOIN courses c ON c.id = l.course_id
+             WHERE l.id = ?1 AND c.user_id = ?2 AND l.is_deleted = 0 AND c.is_deleted = 0",
+            [lecture_id, user_id],
+            |row| row.get(0),
+        )
     }
 
     pub fn delete_embeddings_by_lecture(&self, lecture_id: &str) -> SqlResult<usize> {
@@ -2282,6 +2314,11 @@ impl Database {
         lecture_id: &str,
         rows: &[EmbeddingRow],
     ) -> SqlResult<()> {
+        if rows.iter().any(|row| row.lecture_id != lecture_id) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "embedding lecture_id does not match replacement target".into(),
+            ));
+        }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM embeddings WHERE lecture_id = ?1", [lecture_id])?;
         for row in rows {
@@ -2314,6 +2351,11 @@ impl Database {
     }
 }
 
+pub enum EmbeddingScope<'a> {
+    Lecture(&'a str),
+    Course(&'a str),
+}
+
 /// Public shape for embedding rows returned across the Tauri boundary.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EmbeddingRow {
@@ -2344,6 +2386,20 @@ fn pack_f32_le(vec: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&f.to_le_bytes());
     }
     out
+}
+
+fn read_embedding(row: &rusqlite::Row<'_>) -> SqlResult<EmbeddingRow> {
+    let blob: Vec<u8> = row.get(3)?;
+    Ok(EmbeddingRow {
+        id: row.get(0)?,
+        lecture_id: row.get(1)?,
+        chunk_text: row.get(2)?,
+        embedding: unpack_f32_le(&blob),
+        source_type: row.get(4)?,
+        position: row.get(5)?,
+        page_number: row.get(6)?,
+        created_at: row.get(7)?,
+    })
 }
 
 fn unpack_f32_le(blob: &[u8]) -> Vec<f32> {

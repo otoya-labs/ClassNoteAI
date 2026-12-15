@@ -164,6 +164,15 @@ export async function clearAll(): Promise<void> {
     // userId segment.
     const userId = authService.getUserIdSegment();
     const userPrefix = `${PREFIX}${userId}.`;
+    // Usernames can contain dots. Only provider.field follows this user's
+    // prefix, so signing out "alex" must not wipe "alex.lee" as well.
+    const belongsToUser = (key: string) => {
+        if (!key.startsWith(userPrefix)) return false;
+        const suffix = key.slice(userPrefix.length);
+        // The local connection and Azure endpoint are preferences, not tokens.
+        return suffix !== 'local-openai.connection' && suffix !== 'azure.endpoint'
+            && /^[^.]+\.[^.]+$/.test(suffix);
+    };
 
     const targets = new Set<string>();
 
@@ -173,7 +182,7 @@ export async function clearAll(): Promise<void> {
         if (typeof len === 'number') {
             for (let i = 0; i < len; i++) {
                 const k = (localStorage as Storage).key(i);
-                if (typeof k === 'string' && k.startsWith(userPrefix)) {
+                if (typeof k === 'string' && belongsToUser(k)) {
                     targets.add(k);
                 }
             }
@@ -184,7 +193,7 @@ export async function clearAll(): Promise<void> {
 
     // Source 2: tracked-key fallback (test mocks).
     for (const k of knownKeys) {
-        if (k.startsWith(userPrefix)) targets.add(k);
+        if (belongsToUser(k)) targets.add(k);
     }
 
     for (const k of targets) {

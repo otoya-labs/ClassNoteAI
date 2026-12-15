@@ -73,6 +73,39 @@ impl NomicConfig {
     }
 }
 
+/// BGE's tokenizer JSON leaves truncation unset. Apply the position limit
+/// to query and batch encoding, preserving space for special tokens.
+fn limit_input_length(tokenizer: &mut Tokenizer, max_positions: usize) -> Result<()> {
+    if max_positions < 3 {
+        return Err(anyhow!("Invalid model position limit: {max_positions}"));
+    }
+    tokenizer
+        .with_truncation(Some(tokenizers::TruncationParams {
+            max_length: max_positions.min(512),
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow!("Failed to configure tokenizer length: {}", e))?;
+    Ok(())
+}
+
+#[test]
+fn rag_limits_single_queries_and_batches_to_the_same_model_window() {
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab([("<unk>".into(), 0), ("word".into(), 1)].into_iter().collect())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+    let text = "word ".repeat(600);
+    assert_eq!(tokenizer.encode(text.as_str(), true).unwrap().len(), 600);
+    limit_input_length(&mut tokenizer, 512).unwrap();
+    let single = tokenizer.encode(text.as_str(), true).unwrap();
+    let batch = tokenizer.encode_batch(vec![text.as_str(), "word"], true).unwrap();
+    assert_eq!(single.len(), 512);
+    assert_eq!(single.get_ids(), batch[0].get_ids());
+    assert_eq!(batch[1].len(), 1);
+}
+
 /// Pick the best-available Candle device for BGE embedding. Tries GPU
 /// backends before CPU; any init failure falls back silently. Matches
 /// the ct2rs pattern in `translation::ctranslate2::load_model`.
@@ -140,7 +173,7 @@ impl EmbeddingService {
         }
 
         // Load Tokenizer
-        let tokenizer = Tokenizer::from_file(tokenizer_path)
+        let mut tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| anyhow!("Failed to load tokenizer: {}", e))?;
 
         // Pick the strongest device the host will actually let us use.
@@ -170,6 +203,7 @@ impl EmbeddingService {
         let bert_config_json = nomic_config.to_bert_config_json();
         let config: Config = serde_json::from_str(&bert_config_json)
             .map_err(|e| anyhow!("Failed to parse converted config: {}", e))?;
+        limit_input_length(&mut tokenizer, config.max_position_embeddings)?;
 
         // Sanity-check the safetensors file. BAAI/bge-small-en-v1.5 is
         // ~33 MB; a truncated download (e.g. user quit mid-download)
@@ -295,11 +329,8 @@ impl EmbeddingService {
     ///
     /// The caller stacks all texts to a uniform seq_len by zero-padding;
     /// the attention mask carries the real length so mean pooling
-    /// doesn't count padding rows. We clamp seq_len to the model's
-    /// max_position_embeddings (512 for bge-small-en-v1.5); any chunk
-    /// that tokenizes longer gets truncated upfront -- same guarantee
-    /// as the single-text path which also silently passes long text to
-    /// the tokenizer's default truncation.
+    /// doesn't count padding rows. The tokenizer caps both queries and
+    /// chunks to the same length before the forward pass.
     #[cfg(feature = "candle-embed")]
     pub fn generate_embeddings_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
@@ -315,17 +346,11 @@ impl EmbeddingService {
             .map_err(|e| anyhow!("Batch tokenization failed: {}", e))?;
 
         let batch_size = encodings.len();
-        let mut max_len = encodings
+        let max_len = encodings
             .iter()
             .map(|e| e.get_ids().len())
             .max()
             .unwrap_or(0);
-        // Clamp to model's max position embeddings. BGE-small-en-v1.5 is
-        // 512. Anything longer gets truncated below per-row.
-        const HARD_CAP: usize = 512;
-        if max_len > HARD_CAP {
-            max_len = HARD_CAP;
-        }
         if max_len == 0 {
             return Ok((0..batch_size).map(|_| Vec::new()).collect());
         }
@@ -340,7 +365,7 @@ impl EmbeddingService {
             let ids = enc.get_ids();
             let mask = enc.get_attention_mask();
             let types = enc.get_type_ids();
-            let true_len = ids.len().min(max_len);
+            let true_len = ids.len();
             row_true_lens.push(true_len as f32);
             for i in 0..max_len {
                 if i < true_len {

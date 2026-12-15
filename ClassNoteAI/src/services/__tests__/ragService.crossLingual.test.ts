@@ -108,6 +108,15 @@ describe('ragService.chat cross-lingual dispatch', () => {
         expect(semanticSearchMock).toHaveBeenCalledTimes(2);
     });
 
+    it('retrieves both compared subjects when a polite translation precedes the verb', async () => {
+        translateMock.mockResolvedValueOnce('Please compare tuition fees with housing costs.');
+        await ragService.retrieveContext('請比較學費和住宿費。', 'lecture-1');
+        expect(semanticSearchMock.mock.calls.map(call => call[1])).toEqual([
+            '請比較學費和住宿費。', 'Please compare tuition fees with housing costs.', 'tuition fees', 'housing costs',
+        ]);
+        expect(translateMock).toHaveBeenCalledTimes(1);
+    });
+
     it('does not translate a pure-English query', async () => {
         await ragService.chat('What is heuristic evaluation?', 'lecture-1');
 

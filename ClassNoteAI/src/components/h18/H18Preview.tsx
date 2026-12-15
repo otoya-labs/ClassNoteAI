@@ -3,7 +3,7 @@
  * 點選收件匣項目時改顯示內文，可標記完成、推遲、開啟課程或返回首頁概覽。
  */
 
-import { calendarDate } from '../../utils/calendarDate';
+import { calendarDate, calendarDaysFrom } from '../../utils/calendarDate';
 import { useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { storageService } from '../../services/storageService';
@@ -515,10 +515,7 @@ function extractTimeRange(timeStr: string): string {
 function formatCalendarDue(ev: CanvasCalendarEvent): string {
     const d = calendarDate(ev.startAt);
     if (isNaN(d.getTime())) return '';
-    const now = new Date();
-    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const dDay0 = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const days = Math.round((dDay0.getTime() - today0.getTime()) / (1000 * 60 * 60 * 24));
+    const days = calendarDaysFrom(d, new Date());
     const mm = String(d.getMonth() + 1).padStart(2, '0');
     const dd = String(d.getDate()).padStart(2, '0');
     const time = ev.isAllDay
@@ -629,18 +626,7 @@ function FocusedInboxItemView({
             const d = Math.floor(h / 24);
             return `${d} 天前`;
         }
-        const days = Math.round(
-            (item.when.getTime() - Date.now()) / (1000 * 60 * 60 * 24),
-        );
-        const mm = String(item.when.getMonth() + 1).padStart(2, '0');
-        const dd = String(item.when.getDate()).padStart(2, '0');
-        const time = item.rawEvent?.isAllDay
-            ? '整天'
-            : `${String(item.when.getHours()).padStart(2, '0')}:${String(item.when.getMinutes()).padStart(2, '0')}`;
-        if (days === 0) return `今天 ${time}`;
-        if (days === 1) return `明天 ${time}`;
-        if (days > 0 && days < 7) return `${days} 天後 · ${mm}/${dd} ${time}`;
-        return `${mm}/${dd} ${time}`;
+        return item.rawEvent ? formatCalendarDue(item.rawEvent) : item.when.toLocaleString();
     })();
 
     return (

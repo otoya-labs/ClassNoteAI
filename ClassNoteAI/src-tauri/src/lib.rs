@@ -38,6 +38,7 @@ mod updater;
 pub mod dev_flags;
 
 use embedding::EmbeddingService;
+use storage::database::EmbeddingScope;
 use log::LevelFilter;
 use tauri::{Emitter, Manager};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
@@ -1953,13 +1954,19 @@ async fn replace_embeddings_for_lecture(
 #[tauri::command]
 async fn get_embeddings_by_lecture(
     lecture_id: String,
+    user_id: Option<String>,
+    include_vectors: Option<bool>,
 ) -> Result<Vec<storage::EmbeddingRow>, String> {
     let manager = storage::get_db_manager()
         .await
         .map_err(|e| format!("db init: {}", e))?;
     let db = manager.get_db().map_err(|e| format!("db conn: {}", e))?;
-    db.get_embeddings_by_lecture(&lecture_id)
-        .map_err(|e| format!("get embeddings: {}", e))
+    db.visible_embeddings(
+        EmbeddingScope::Lecture(&lecture_id),
+        user_id.as_deref().unwrap_or("default_user"),
+        include_vectors.unwrap_or(true),
+    )
+    .map_err(|e| format!("get embeddings: {}", e))
 }
 
 /// cp75.34 — verify the lecture belongs to the caller. Embeddings are
@@ -1983,12 +1990,12 @@ async fn delete_embeddings_by_lecture(
 }
 
 #[tauri::command]
-async fn count_embeddings(lecture_id: String) -> Result<i64, String> {
+async fn count_embeddings(lecture_id: String, user_id: Option<String>) -> Result<i64, String> {
     let manager = storage::get_db_manager()
         .await
         .map_err(|e| format!("db init: {}", e))?;
     let db = manager.get_db().map_err(|e| format!("db conn: {}", e))?;
-    db.count_embeddings(&lecture_id)
+    db.count_visible_embeddings(&lecture_id, user_id.as_deref().unwrap_or("default_user"))
         .map_err(|e| format!("count embeddings: {}", e))
 }
 
@@ -2252,111 +2259,139 @@ struct SearchHit {
     similarity: f32,
 }
 
-/// Apply the same preferred-page boost the old JS path did. Kept as a
-/// tiny helper so the single-lecture and course-wide paths below
-/// don't drift.
-fn boost_for_page(sim: f32, chunk_page: Option<i64>, preferred_page: Option<i64>) -> f32 {
-    match (preferred_page, chunk_page) {
-        (Some(pref), Some(page)) => {
-            let gap = (page - pref).abs();
-            if gap <= 5 {
-                sim + 0.1
-            } else if gap <= 10 {
-                sim + 0.05
-            } else {
-                sim
+/// Prefer nearby PDF pages in the ordering only. The renderer uses the raw
+/// cosine for its relevance threshold and combines rankings across queries.
+fn page_bonus(page: Option<i64>, preferred_page: Option<i64>) -> f32 {
+    match (page, preferred_page) {
+        (Some(page), Some(preferred)) if page > 0 && preferred > 0 => {
+            match page.abs_diff(preferred) {
+                0 => 0.1,
+                1..=5 => 0.05,
+                6..=10 => 0.025,
+                _ => 0.0,
             }
         }
-        _ => sim,
+        _ => 0.0,
     }
 }
 
-/// Rank chunks in one lecture by cosine similarity to `query`, with an
-/// optional boost for chunks near `preferred_page` (PDF-slide-aware
-/// RAG). Single Candle matmul on the service's device replaces the
-/// per-chunk JS cosine loop we used to run in the renderer.
-#[tauri::command]
-async fn semantic_search_lecture(
-    lecture_id: String,
-    query: String,
-    top_k: Option<usize>,
+/// The batched dot product assumes unit vectors. Old imported rows can be
+/// unnormalized, malformed, or text-only. Keep these out of the top-k pool
+/// unless they have a meaningful cosine and usable text.
+fn take_search_vectors(rows: &mut Vec<storage::EmbeddingRow>, dim: usize) -> Vec<Vec<f32>> {
+    let mut vectors = Vec::with_capacity(rows.len());
+    rows.retain_mut(|row| {
+        if row.chunk_text.trim().is_empty() || row.embedding.len() != dim {
+            return false;
+        }
+        let norm = row.embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if !norm.is_finite() || norm == 0.0 {
+            return false;
+        }
+        let mut vector = std::mem::take(&mut row.embedding);
+        if (norm - 1.0).abs() > 1.0e-6 {
+            for x in &mut vector {
+                *x /= norm;
+            }
+        }
+        vectors.push(vector);
+        true
+    });
+    vectors
+}
+
+fn rank_search_hits(
+    rows: Vec<storage::EmbeddingRow>,
+    similarities: Vec<f32>,
+    top_k: usize,
+    preferred_page: Option<i64>,
+) -> Vec<SearchHit> {
+    let mut ranked: Vec<_> = rows
+        .into_iter()
+        .zip(similarities)
+        .filter(|(_, similarity)| similarity.is_finite())
+        .map(|(row, similarity)| {
+            let similarity = similarity.clamp(-1.0, 1.0);
+            let bonus = if row.source_type == "pdf" && similarity > 0.0 {
+                page_bonus(row.page_number, preferred_page)
+            } else {
+                0.0
+            };
+            (row, similarity, similarity + bonus)
+        })
+        .collect();
+    // Stable ties preserve the database's deterministic lecture/position/id order.
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
+    ranked
+        .into_iter()
+        .take(top_k)
+        .map(|(row, similarity, _)| SearchHit {
+            id: row.id,
+            lecture_id: row.lecture_id,
+            chunk_text: row.chunk_text,
+            source_type: row.source_type,
+            position: row.position,
+            page_number: row.page_number,
+            created_at: row.created_at,
+            similarity,
+        })
+        .collect()
+}
+
+async fn semantic_search(
+    scope: EmbeddingScope<'_>,
+    user_id: &str,
+    query: &str,
+    top_k: usize,
     preferred_page: Option<i64>,
 ) -> Result<Vec<SearchHit>, String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("db init: {}", e))?;
-    let db = manager.get_db().map_err(|e| format!("db conn: {}", e))?;
-
-    // cp75.36b — refuse semantic search on soft-deleted lectures.
-    // `get_embeddings_by_lecture` is intentionally permissive (RAG
-    // indexing during recovery / restore depends on it), so the gate
-    // lives at the command boundary. `get_lecture` filters
-    // `is_deleted = 0` since cp75.20, so a None return here means the
-    // parent lecture is in trash. Returning an empty result (vs Err)
-    // keeps the chat UI graceful — the user sees "no matches" rather
-    // than a toast explosion if they trash a lecture mid-session and
-    // their next query hits the lingering chat panel.
-    if db
-        .get_lecture(&lecture_id)
-        .map_err(|e| format!("get lecture: {}", e))?
-        .is_none()
-    {
+    if query.trim().is_empty() || top_k == 0 {
         return Ok(Vec::new());
     }
-
-    let rows = db
-        .get_embeddings_by_lecture(&lecture_id)
-        .map_err(|e| format!("get embeddings: {}", e))?;
-    drop(db);
-
+    let mut rows = {
+        let manager = storage::get_db_manager()
+            .await
+            .map_err(|e| format!("db init: {}", e))?;
+        let db = manager.get_db().map_err(|e| format!("db conn: {}", e))?;
+        db.visible_embeddings(scope, user_id, true)
+            .map_err(|e| format!("get embeddings: {}", e))?
+    };
     if rows.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut service_guard = EMBEDDING_SERVICE.lock().await;
-    let service = service_guard
-        .as_mut()
-        .ok_or("Embedding 模型未加載".to_string())?;
+    let service = service_guard.as_mut().ok_or("Embedding 模型未加載")?;
     let query_emb = service
-        .generate_embedding(&query)
+        .generate_embedding(query)
         .map_err(|e| format!("query embed: {}", e))?;
-    let chunks: Vec<Vec<f32>> = rows.iter().map(|r| r.embedding.clone()).collect();
+    let chunks = take_search_vectors(&mut rows, query_emb.len());
     let sims = service
         .batch_cosine_similarity(&query_emb, &chunks)
         .map_err(|e| format!("similarity: {}", e))?;
     drop(service_guard);
 
-    let top_k = top_k.unwrap_or(5);
-    let mut scored: Vec<(usize, f32)> = sims
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, boost_for_page(s, rows[i].page_number, preferred_page)))
-        .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(top_k);
-
-    Ok(scored
-        .into_iter()
-        .map(|(i, score)| {
-            let r = &rows[i];
-            SearchHit {
-                id: r.id.clone(),
-                lecture_id: r.lecture_id.clone(),
-                chunk_text: r.chunk_text.clone(),
-                source_type: r.source_type.clone(),
-                position: r.position,
-                page_number: r.page_number,
-                created_at: r.created_at.clone(),
-                similarity: score,
-            }
-        })
-        .collect())
+    Ok(rank_search_hits(rows, sims, top_k, preferred_page))
 }
 
-/// Cross-lecture search: union every lecture in a course and rank the
-/// combined chunk pool. One matmul over the union, not per-lecture —
-/// for a typical 10-lecture × 200-chunk course that's 2000 rows, and
-/// the GPU finishes the whole search in a handful of ms.
+#[tauri::command]
+async fn semantic_search_lecture(
+    lecture_id: String,
+    user_id: Option<String>,
+    query: String,
+    top_k: Option<usize>,
+    preferred_page: Option<i64>,
+) -> Result<Vec<SearchHit>, String> {
+    semantic_search(
+        EmbeddingScope::Lecture(&lecture_id),
+        user_id.as_deref().unwrap_or("default_user"),
+        &query,
+        top_k.unwrap_or(5),
+        preferred_page,
+    )
+    .await
+}
+
 #[tauri::command]
 async fn semantic_search_course(
     course_id: String,
@@ -2364,61 +2399,14 @@ async fn semantic_search_course(
     query: String,
     top_k: Option<usize>,
 ) -> Result<Vec<SearchHit>, String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("db init: {}", e))?;
-    let db = manager.get_db().map_err(|e| format!("db conn: {}", e))?;
-    let lectures = db
-        .list_lectures_by_course(&course_id, &user_id)
-        .map_err(|e| format!("list lectures: {}", e))?;
-
-    let mut all_rows: Vec<storage::EmbeddingRow> = Vec::new();
-    for lec in &lectures {
-        let rows = db
-            .get_embeddings_by_lecture(&lec.id)
-            .map_err(|e| format!("get embeddings for {}: {}", lec.id, e))?;
-        all_rows.extend(rows);
-    }
-    drop(db);
-
-    if all_rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut service_guard = EMBEDDING_SERVICE.lock().await;
-    let service = service_guard
-        .as_mut()
-        .ok_or("Embedding 模型未加載".to_string())?;
-    let query_emb = service
-        .generate_embedding(&query)
-        .map_err(|e| format!("query embed: {}", e))?;
-    let chunks: Vec<Vec<f32>> = all_rows.iter().map(|r| r.embedding.clone()).collect();
-    let sims = service
-        .batch_cosine_similarity(&query_emb, &chunks)
-        .map_err(|e| format!("similarity: {}", e))?;
-    drop(service_guard);
-
-    let top_k = top_k.unwrap_or(5);
-    let mut scored: Vec<(usize, f32)> = sims.iter().enumerate().map(|(i, &s)| (i, s)).collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(top_k);
-
-    Ok(scored
-        .into_iter()
-        .map(|(i, score)| {
-            let r = &all_rows[i];
-            SearchHit {
-                id: r.id.clone(),
-                lecture_id: r.lecture_id.clone(),
-                chunk_text: r.chunk_text.clone(),
-                source_type: r.source_type.clone(),
-                position: r.position,
-                page_number: r.page_number,
-                created_at: r.created_at.clone(),
-                similarity: score,
-            }
-        })
-        .collect())
+    semantic_search(
+        EmbeddingScope::Course(&course_id),
+        &user_id,
+        &query,
+        top_k.unwrap_or(5),
+        None,
+    )
+    .await
 }
 
 #[cfg(feature = "candle-embed")]
@@ -4395,6 +4383,31 @@ mod tests {
     }
 
     #[test]
+    fn rag_cannot_move_an_existing_chunk_between_lectures() {
+        let db = seed_cp75_34_fixture();
+        let save = |lecture, text| {
+            db.save_embedding("same", lecture, text, &[0.5], "pdf", 0, Some(2), "now")
+        };
+        save("lec_a", "old").unwrap();
+        save("lec_a", "updated").unwrap();
+        assert!(save("lec_b", "conflict").is_err());
+        assert_eq!(db.get_embeddings_by_lecture("lec_a").unwrap()[0].chunk_text, "updated");
+        assert_eq!(db.count_embeddings("lec_b").unwrap(), 0);
+    }
+
+    #[test]
+    fn rag_mixed_lecture_reindex_keeps_both_lectures_intact() {
+        let db = seed_cp75_34_fixture();
+        db.save_embedding("existing", "lec_a", "old", &[0.5], "pdf", 0, None, "now")
+            .unwrap();
+        let mut rows = db.get_embeddings_by_lecture("lec_a").unwrap();
+        rows[0].lecture_id = "lec_b".into();
+        assert!(db.replace_embeddings_for_lecture("lec_a", &rows).is_err());
+        assert_eq!(db.count_embeddings("lec_a").unwrap(), 1);
+        assert_eq!(db.count_embeddings("lec_b").unwrap(), 0);
+    }
+
+    #[test]
     fn chat_isolation_rejects_transfers_and_invalid_lecture_links() {
         let db = seed_cp75_34_fixture();
         let save = |id: &str, lecture: Option<&str>, user: &str, deleted| {
@@ -4598,119 +4611,127 @@ mod tests {
         assert!(verify_course_ownership(&db, "course_a", "userA").is_ok());
     }
 
-    // ── cp75.36b — semantic_search_lecture parent-lecture is_deleted gate ──
-    //
-    // Last finding from the cp75.20 cleanup plan that didn't ship in
-    // cp75.20 itself. The `semantic_search_lecture` Tauri command goes
-    // straight to `get_embeddings_by_lecture`, which is intentionally
-    // permissive (RAG indexing during recovery depends on it). Without
-    // an explicit guard, a soft-deleted lecture's chunks remain
-    // searchable — content the user expected to be hidden leaks.
-    //
-    // The fix is a one-liner at the command boundary:
-    //
-    //     if db.get_lecture(&lecture_id)?.is_none() { return Ok(vec![]); }
-    //
-    // because `get_lecture` filters `is_deleted = 0` since cp75.20.
-    // Returning `Ok(vec![])` (vs `Err`) keeps the chat UI graceful
-    // when the user trashes a lecture mid-session.
-    //
-    // We can't drive the Tauri command directly from a unit test (it
-    // depends on the global db manager + EMBEDDING_SERVICE mutex), so
-    // we mirror cp75.34's pattern: pin the predicate the inline guard
-    // uses. A refactor that flips the predicate or removes the guard
-    // gets caught here without needing the embedding model on disk.
-    //
-    // The DB-level half (`get_embeddings_by_lecture` stays permissive,
-    // `get_lecture` blocks trashed) is locked in
-    // `database_test.rs::cp75_36b_*`. Together they prove the guard
-    // is both necessary (leak surface exists) and sufficient
-    // (predicate fires).
+    use super::{rank_search_hits, take_search_vectors, EmbeddingScope};
+    use crate::storage::EmbeddingRow;
 
-    /// Fixture: one alive lecture + one soft-deleted lecture under the
-    /// same alive course. Mirrors cp75.20's `fixture_softdelete` shape
-    /// but trimmed to the columns this test inspects (no notes / chat
-    /// sessions — the cp75.36b guard only consults `get_lecture`).
-    fn seed_cp75_36b_lib_fixture() -> Database {
-        let db = Database::open_in_memory().expect("in-memory DB");
-        let now = Utc::now().to_rfc3339();
-        let now_ms: i64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        let conn = db.conn();
-        conn.execute(
-            "INSERT INTO courses \
-                (id, title, description, keywords, user_id, is_deleted, created_at, updated_at) \
-             VALUES \
-                ('course-x', 'X Course', NULL, NULL, 'default_user', 0, ?1, ?1)",
-            rusqlite::params![now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO lectures \
-                (id, course_id, title, date, duration, status, is_deleted, deleted_at, created_at, updated_at) \
-             VALUES \
-                ('lec-x-alive',   'course-x', 'Alive',   ?1, 0, 'completed', 0, NULL, ?1, ?1), \
-                ('lec-x-trashed', 'course-x', 'Trashed', ?1, 0, 'completed', 1, ?2,   ?1, ?1)",
-            rusqlite::params![now, now_ms],
-        )
-        .unwrap();
+    fn seed_rag_fixture() -> Database {
+        let db = seed_cp75_34_fixture();
+        for (id, lecture, pos) in [("b", "lec_a", 1), ("a", "lec_a", 1), ("c", "lec_b", 0)] {
+            db.save_embedding(id, lecture, id, &[0.6, 0.8], "pdf", pos, Some(5), "now")
+                .unwrap();
+        }
         db
     }
 
-    /// cp75.36b — the predicate the inline guard inverts. A trashed
-    /// lecture's `get_lecture` call returns None, so the guard's
-    /// short-circuit fires and `semantic_search_lecture` returns an
-    /// empty result without ever touching the embeddings table.
     #[test]
-    fn cp75_36b_semantic_search_guard_predicate_fires_for_trashed() {
-        let db = seed_cp75_36b_lib_fixture();
-        // The exact expression the lib.rs guard evaluates:
-        //   `db.get_lecture(&lecture_id).map_err(...)?.is_none()`
-        let trashed_is_none = db.get_lecture("lec-x-trashed").unwrap().is_none();
-        assert!(
-            trashed_is_none,
-            "trashed lecture must short-circuit the semantic_search_lecture \
-             guard — without this the user's RAG search would still hit \
-             the (intentionally permissive) get_embeddings_by_lecture and \
-             leak chunks the user thought were hidden"
-        );
+    fn rag_scopes_counts_and_vector_free_keyword_rows_to_the_lecture_owner() {
+        let db = seed_rag_fixture();
+        let lecture = || EmbeddingScope::Lecture("lec_a");
+        let course = || EmbeddingScope::Course("course_a");
+        let full = db.visible_embeddings(lecture(), "userA", true).unwrap();
+        let text = db.visible_embeddings(lecture(), "userA", false).unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(db.count_visible_embeddings("lec_a", "userA").unwrap(), 2);
+        assert_eq!(full[0].embedding, [0.6, 0.8]);
+        assert_eq!(text.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(text.iter().all(|r| r.embedding.is_empty()));
+        assert_eq!(text[0].chunk_text, full[0].chunk_text);
+        assert_eq!(text[0].page_number, Some(5));
+        assert_eq!(db.visible_embeddings(course(), "userA", true).unwrap().len(), 2);
+        for user in ["userB", "default_user"] {
+            assert_eq!(db.count_visible_embeddings("lec_a", user).unwrap(), 0);
+            assert!(db.visible_embeddings(lecture(), user, true).unwrap().is_empty());
+            assert!(db.visible_embeddings(lecture(), user, false).unwrap().is_empty());
+            assert!(db.visible_embeddings(course(), user, true).unwrap().is_empty());
+        }
     }
 
-    /// cp75.36b — and the alive case must NOT short-circuit, otherwise
-    /// the guard would over-filter and break the happy path.
     #[test]
-    fn cp75_36b_semantic_search_guard_passes_through_for_alive() {
-        let db = seed_cp75_36b_lib_fixture();
-        let alive_resolves = db.get_lecture("lec-x-alive").unwrap().is_some();
-        assert!(
-            alive_resolves,
-            "alive lecture must pass the guard — over-filtering here \
-             would break every legitimate semantic search"
-        );
+    fn rag_excludes_trashed_lectures_from_course_and_lecture_search() {
+        let db = seed_rag_fixture();
+        db.conn().execute_batch(
+            "UPDATE lectures SET course_id = 'course_a' WHERE id = 'lec_b';
+             UPDATE lectures SET is_deleted = 1 WHERE id = 'lec_a';",
+        ).unwrap();
+        assert_eq!(db.count_visible_embeddings("lec_a", "userA").unwrap(), 0);
+        let rows = db.visible_embeddings(EmbeddingScope::Lecture("lec_a"), "userA", true).unwrap();
+        assert!(rows.is_empty());
+        let rows = db.visible_embeddings(EmbeddingScope::Course("course_a"), "userA", true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "c");
+        assert_eq!(db.get_embeddings_by_lecture("lec_a").unwrap().len(), 2);
     }
 
-    /// cp75.36b — friendly-result contract: the guard returns
-    /// `Ok(Vec::new())`, NOT `Err`. The renderer's chat panel surfaces
-    /// errors as a toast; for a lecture the user just trashed, that
-    /// would be noise. Empty results render as "no matches" silently,
-    /// which is the desired UX. We mirror the inline expression so a
-    /// future refactor that flips the polarity to `Err(...)` (which
-    /// would break chat UX) gets caught.
     #[test]
-    fn cp75_36b_semantic_search_guard_returns_empty_vec_not_err() {
-        // The guard's return expression is `Ok(Vec::new())` for the
-        // SearchHit Vec. Mirroring the shape with a placeholder Vec
-        // is enough to lock the polarity.
-        let result: Result<Vec<()>, String> = Ok(Vec::new());
-        assert!(
-            result.is_ok(),
-            "guard must return Ok(empty), not Err — chat UI surfaces \
-             Err as a toast which would be noise for a deliberate \
-             trash action"
-        );
-        assert!(result.unwrap().is_empty());
+    fn rag_excludes_live_lectures_under_a_trashed_course() {
+        let db = seed_rag_fixture();
+        db.conn().execute("UPDATE courses SET is_deleted = 1 WHERE id = 'course_a'", []).unwrap();
+        assert_eq!(db.count_visible_embeddings("lec_a", "userA").unwrap(), 0);
+        for scope in [EmbeddingScope::Lecture("lec_a"), EmbeddingScope::Course("course_a")] {
+            assert!(db.visible_embeddings(scope, "userA", true).unwrap().is_empty());
+        }
+    }
+
+    fn search_row(id: &str, page_number: Option<i64>, embedding: Vec<f32>) -> EmbeddingRow {
+        EmbeddingRow {
+            id: id.into(),
+            lecture_id: "lec_a".into(),
+            chunk_text: id.into(),
+            source_type: "pdf".into(),
+            position: 0,
+            page_number,
+            embedding,
+            created_at: "now".into(),
+        }
+    }
+
+    #[test]
+    fn rag_filters_malformed_rows_and_normalizes_legacy_vectors_without_losing_alignment() {
+        let mut rows = vec![
+            search_row("wrong", None, vec![1.0]),
+            search_row("legacy", None, vec![3.0, 4.0]),
+            search_row("bad", None, vec![f32::NAN, 0.0]),
+            search_row("zero", None, vec![0.0, 0.0]),
+            search_row("   ", None, vec![1.0, 0.0]),
+            search_row("valid", None, vec![0.0, 1.0]),
+        ];
+        let vectors = take_search_vectors(&mut rows, 2);
+        assert_eq!(vectors, [vec![0.6, 0.8], vec![0.0, 1.0]]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "legacy");
+        assert_eq!(rows[1].id, "valid");
+    }
+
+    #[test]
+    fn rag_page_preference_changes_order_without_inflating_relevance() {
+        let rows = vec![
+            search_row("nearby", Some(2), vec![]),
+            search_row("current", Some(3), vec![]),
+            search_row("far", Some(30), vec![]),
+        ];
+        let sims = vec![0.5, 0.48, 0.56];
+        let hits = rank_search_hits(rows.clone(), sims.clone(), 2, Some(3));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "current");
+        assert_eq!(hits[0].similarity, 0.48);
+        assert_eq!(hits[1].id, "far");
+        let hits = rank_search_hits(rows, sims, 1, None);
+        assert_eq!(hits[0].id, "far");
+    }
+
+    #[test]
+    fn rag_handles_invalid_scores_extreme_page_numbers_and_stable_ties() {
+        let rows = vec![
+            search_row("bad", Some(1), vec![]),
+            search_row("first", Some(i64::MIN), vec![]),
+            search_row("second", None, vec![]),
+            search_row("best", Some(1), vec![]),
+        ];
+        let hits = rank_search_hits(rows, vec![f32::NAN, 0.7, 0.7, 1.000001], 4, Some(1));
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].similarity, 1.0);
+        assert_eq!(hits[1].id, "first");
+        assert_eq!(hits[2].id, "second");
     }
 
     // ── cp75.24 — Parakeet variant-switch guard ────────────────────────
