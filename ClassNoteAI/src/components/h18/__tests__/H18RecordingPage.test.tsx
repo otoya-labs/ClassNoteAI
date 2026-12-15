@@ -17,7 +17,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { open } from '@tauri-apps/plugin-dialog';
+import { readFile } from '@tauri-apps/plugin-fs';
 
 // ─── Module mocks (must be declared before importing component) ──
 const mockRecorderInstance = {
@@ -84,6 +86,7 @@ vi.mock('../../../services/storageService', () => ({
         })),
         saveAppSettings: vi.fn(async () => undefined),
         saveLecture: vi.fn(async () => undefined),
+        updateLectureStatus: vi.fn(async () => undefined),
         saveSubtitles: vi.fn(async () => undefined),
     },
 }));
@@ -98,14 +101,12 @@ vi.mock('../../../services/toastService', () => ({
     },
 }));
 
-// fileService — Import 按鈕用，不在這個測試範圍內觸發。
-vi.mock('../../../services/fileService', () => ({
-    selectPDFFile: vi.fn(async () => null),
+vi.mock('../../PDFViewer', () => ({
+    default: ({ pdfData }: { pdfData: ArrayBuffer }) => <div>PDF bytes {pdfData.byteLength}</div>,
 }));
 
-// FloatingNotesPanel — heavy markdown editor，無關。
 vi.mock('../FloatingNotesPanel', () => ({
-    default: () => null,
+    default: ({ lectureId }: { lectureId: string }) => <div>Notes for {lectureId}</div>,
 }));
 
 // examMarksStore — 標記考點不在測試範圍。
@@ -119,6 +120,7 @@ import H18RecordingPage from '../H18RecordingPage';
 import { recordingSessionService } from '../../../services/recordingSessionService';
 import { subtitleService } from '../../../services/subtitleService';
 import { confirmService } from '../../../services/confirmService';
+import { storageService } from '../../../services/storageService';
 
 beforeEach(() => {
     recordingSessionService.reset();
@@ -127,6 +129,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.restoreAllMocks();
     recordingSessionService.reset();
     // Drain any pending confirm so it doesn't bleed into the next test.
     if (confirmService.current()) confirmService.dismiss();
@@ -142,7 +145,81 @@ async function flushAsync() {
     await new Promise((r) => setTimeout(r, 0));
 }
 
+describe('H18RecordingPage — draft lifecycle', () => {
+    async function renderDraft() {
+        const original = await storageService.getLecture('L1');
+        vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...original!, status: 'draft' });
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        return screen.getByRole('button', { name: /開始錄音/ });
+    }
+
+    it('promotes only on explicit start and before the recorder starts', async () => {
+        const start = vi.spyOn(recordingSessionService, 'start').mockResolvedValue();
+        const button = await renderDraft();
+        expect(storageService.updateLectureStatus).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        fireEvent.click(button);
+        expect(button).toBeDisabled();
+        await act(flushAsync);
+        expect(storageService.updateLectureStatus).toHaveBeenCalledExactlyOnceWith('L1', 'recording');
+        expect(start).toHaveBeenCalledExactlyOnceWith('C1', 'L1', undefined);
+        expect(storageService.updateLectureStatus).toHaveBeenCalledBefore(start);
+    });
+
+    it('restores the draft and allows retry when microphone startup fails', async () => {
+        vi.spyOn(recordingSessionService, 'start').mockRejectedValueOnce(new Error('no microphone'));
+        const button = await renderDraft();
+        fireEvent.click(button);
+        await act(flushAsync);
+        expect(vi.mocked(storageService.updateLectureStatus).mock.calls).toEqual([
+            ['L1', 'recording'], ['L1', 'draft'],
+        ]);
+        expect(button).toBeEnabled();
+    });
+
+    it('does not record if the draft status change cannot be persisted', async () => {
+        const start = vi.spyOn(recordingSessionService, 'start').mockResolvedValue();
+        vi.mocked(storageService.updateLectureStatus).mockRejectedValueOnce(new Error('save failed'));
+        const button = await renderDraft();
+        fireEvent.click(button);
+        await act(flushAsync);
+        expect(storageService.updateLectureStatus).toHaveBeenCalledTimes(1);
+        expect(start).not.toHaveBeenCalled();
+        expect(button).toBeEnabled();
+    });
+});
+
 describe('H18RecordingPage — singleton state on mount', () => {
+    it('starts a new lecture at zero after the previous session ended', async () => {
+        recordingSessionService._setStateForTest({
+            status: 'stopped', stopPhase: 'done', lectureId: 'previous', courseId: 'C1',
+            elapsed: 174, currentText: 'Previous lecture',
+        });
+        const start = vi.spyOn(recordingSessionService, 'start').mockResolvedValue();
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        expect(screen.queryByText('已結束')).toBeNull();
+        expect(screen.queryByText('Previous lecture')).toBeNull();
+        expect(screen.getByText('00:00')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /開始錄音/ }));
+        expect(start).toHaveBeenCalledWith('C1', 'L1', undefined);
+    });
+
+    it.each(['paused', 'recording', 'stopping'] as const)(
+        'prevents controlling another lecture while it is %s',
+        async status => {
+            recordingSessionService._setStateForTest({
+                status, lectureId: 'previous', courseId: 'C1', elapsed: 174,
+            });
+            render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+            await flushAsync();
+            expect(screen.getByRole('button', { name: '另一堂課尚未結束' })).toBeDisabled();
+            expect(screen.getByRole('button', { name: /結束.*儲存/ })).toBeDisabled();
+            expect(screen.queryByText('02:54')).toBeNull();
+        },
+    );
+
     it('mount when singleton status=idle → renders idle UI (start button + empty subtitle hint)', async () => {
         render(
             <H18RecordingPage courseId="C1" lectureId="L1" onBack={() => {}} />,
@@ -155,7 +232,7 @@ describe('H18RecordingPage — singleton state on mount', () => {
         ).toBeInTheDocument();
         // 字幕區的提示
         expect(
-            screen.getByText(/開始錄音後 Parakeet 會即時轉錄/),
+            screen.getByText(/開始錄音後，英文字幕會顯示在這裡/),
         ).toBeInTheDocument();
     });
 
@@ -200,6 +277,108 @@ describe('H18RecordingPage — singleton state on mount', () => {
         expect(
             screen.getByRole('button', { name: '繼續錄' }),
         ).toBeInTheDocument();
+    });
+});
+
+describe('H18RecordingPage — layout, materials and live captions', () => {
+    it('uses subtitle focus on a blank first run and keeps notes and PDF import accessible', async () => {
+        vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(null);
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        expect(screen.getByRole('button', { name: '字幕專注' })).toHaveAttribute('aria-pressed', 'true');
+        expect(screen.queryByText(/留白|P6\.x|Parakeet|影片預覽/)).toBeNull();
+        expect(screen.queryByRole('button', { name: '影片' })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: /筆記/ }));
+        expect(screen.getByText('Notes for L1')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /匯入教材/ }));
+        await flushAsync();
+        expect(open).toHaveBeenCalledTimes(1);
+        expect(storageService.saveLecture).not.toHaveBeenCalled();
+        expect(storageService.saveAppSettings).not.toHaveBeenCalled();
+    });
+
+    it('opens a newly selected PDF even in subtitle focus without changing the saved preference', async () => {
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        fireEvent.click(screen.getByRole('button', { name: '字幕專注' }));
+        await flushAsync();
+        vi.mocked(storageService.saveAppSettings).mockClear();
+        vi.mocked(open).mockResolvedValueOnce('D:/Documents/lesson.pdf');
+        vi.mocked(readFile).mockResolvedValueOnce(new Uint8Array([1, 2, 3]));
+        fireEvent.click(screen.getByRole('button', { name: /匯入教材/ }));
+        expect(await screen.findByText('PDF bytes 3')).toBeInTheDocument();
+        expect(storageService.saveAppSettings).not.toHaveBeenCalled();
+    });
+
+    it('honors explicit dual-pane preference, reads a user-selected PDF and keeps newer audio metadata', async () => {
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        expect(screen.getByRole('button', { name: '雙欄' })).toHaveAttribute('aria-pressed', 'true');
+        const latest = await storageService.getLecture('L1');
+        vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...latest!, duration: 72, audio_path: 'saved.wav' });
+        vi.mocked(open).mockResolvedValueOnce('D:/Documents/lesson.pdf');
+        vi.mocked(readFile).mockResolvedValueOnce(new Uint8Array([1, 2, 3]));
+        fireEvent.click(screen.getByRole('button', { name: '選擇 PDF' }));
+        expect(await screen.findByText('PDF bytes 3')).toBeInTheDocument();
+        expect(readFile).toHaveBeenCalledWith('D:/Documents/lesson.pdf');
+        expect(storageService.saveLecture).toHaveBeenCalledWith(expect.objectContaining({
+            id: 'L1', pdf_path: 'D:/Documents/lesson.pdf', duration: 72, audio_path: 'saved.wav',
+        }));
+        fireEvent.click(screen.getByRole('button', { name: '字幕專注' }));
+        await flushAsync();
+        expect(screen.queryByText('PDF bytes 3')).toBeNull();
+        expect(screen.getByRole('button', { name: 'lesson.pdf' })).toBeEnabled();
+        expect(storageService.saveAppSettings).toHaveBeenCalledWith(expect.objectContaining({
+            appearance: expect.objectContaining({ recordingLayout: 'B' }),
+        }));
+    });
+
+    it('does not save a lecture snapshot if a stop begins with the picker open', async () => {
+        recordingSessionService._setStateForTest({ status: 'recording', lectureId: 'L1', courseId: 'C1' });
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        vi.mocked(open).mockResolvedValueOnce('D:/Documents/lesson.pdf');
+        fireEvent.click(screen.getByRole('button', { name: /匯入教材/ }));
+        expect(screen.getByRole('button', { name: /結束.*儲存/ })).toBeDisabled();
+        act(() => recordingSessionService._setStateForTest({ status: 'stopping' }));
+        await flushAsync();
+        expect(storageService.saveLecture).not.toHaveBeenCalled();
+    });
+
+    it('offers to reselect a linked PDF after a file grant expires', async () => {
+        const lecture = await storageService.getLecture('L1');
+        vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...lecture!, pdf_path: 'D:/notes.pdf' });
+        vi.mocked(readFile).mockRejectedValueOnce(new Error('permission expired'));
+        vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(null);
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        expect(await screen.findByText(/無法讀取原始檔案/)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '更換教材' })).toBeEnabled();
+        expect(storageService.saveLecture).not.toHaveBeenCalled();
+    });
+
+    it('follows caption and translation changes until paused and jumps back when re-enabled', async () => {
+        recordingSessionService._setStateForTest({ status: 'recording', lectureId: 'L1', courseId: 'C1' });
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        const stream = screen.getByRole('log');
+        const follow = screen.getByRole('button', { name: /跟隨模式/ });
+        const add = (id: string) => subtitleService.addSegment({
+            id, roughText: id, displayText: id, source: 'rough', startTime: 0, endTime: 100,
+        });
+        let height = 1600;
+        Object.defineProperty(stream, 'scrollHeight', { get: () => height });
+        fireEvent.scroll(stream);
+        act(() => { add('first'); add('second'); });
+        expect(stream.scrollTop).toBe(1600);
+        height = 1800;
+        act(() => subtitleService.updateSegment('first', { displayTranslation: '第一句' }));
+        expect(stream.scrollTop).toBe(1800);
+        fireEvent.click(follow);
+        stream.scrollTop = 100;
+        act(() => add('third'));
+        expect(stream.scrollTop).toBe(100);
+        fireEvent.click(follow);
+        expect(stream.scrollTop).toBe(1800);
     });
 });
 
@@ -267,7 +446,7 @@ describe('H18RecordingPage — stopPhase progress hints', () => {
         expect(screen.getByText(/正在儲存錄音/)).toBeInTheDocument();
     });
 
-    it('stopPhase=index → 顯示「建立字幕索引…」', async () => {
+    it('stopPhase=index → 顯示「正在儲存字幕…」', async () => {
         recordingSessionService._setStateForTest({
             status: 'stopping',
             stopPhase: 'index',
@@ -282,10 +461,10 @@ describe('H18RecordingPage — stopPhase progress hints', () => {
         );
         await flushAsync();
 
-        expect(screen.getByText(/建立字幕索引/)).toBeInTheDocument();
+        expect(screen.getByText(/正在儲存字幕/)).toBeInTheDocument();
     });
 
-    it('stopPhase=summary → 顯示「生成摘要中（可離開）…」', async () => {
+    it('stopPhase=summary → 顯示「正在更新課堂紀錄…」', async () => {
         recordingSessionService._setStateForTest({
             status: 'stopping',
             stopPhase: 'summary',
@@ -300,7 +479,8 @@ describe('H18RecordingPage — stopPhase progress hints', () => {
         );
         await flushAsync();
 
-        expect(screen.getByText(/生成摘要中/)).toBeInTheDocument();
+        expect(screen.getByText(/正在更新課堂紀錄/)).toBeInTheDocument();
+        expect(screen.queryByText(/生成摘要/)).toBeNull();
     });
 
     it('stopPhase=failed → 顯示「儲存失敗 · 已嘗試保留現有字幕」', async () => {
@@ -340,13 +520,43 @@ describe('H18RecordingPage — stopPhase progress hints', () => {
         // 'done' 不該出現任何進度文案 (transcribe / segment / index / summary / failed)
         expect(screen.queryByText(/正在收尾字幕/)).toBeNull();
         expect(screen.queryByText(/正在儲存錄音/)).toBeNull();
-        expect(screen.queryByText(/建立字幕索引/)).toBeNull();
-        expect(screen.queryByText(/生成摘要中/)).toBeNull();
+        expect(screen.queryByText(/正在儲存字幕/)).toBeNull();
+        expect(screen.queryByText(/正在更新課堂紀錄/)).toBeNull();
         expect(screen.queryByText(/儲存失敗/)).toBeNull();
     });
 });
 
 describe('H18RecordingPage · S3h — 結束按鈕 confirm gate', () => {
+    it('shows the final count and saved duration after the live subtitle buffer is cleared', async () => {
+        recordingSessionService._setStateForTest({
+            status: 'recording', lectureId: 'L1', courseId: 'C1', elapsed: 174,
+        });
+        subtitleService.addSegment({
+            roughText: 'Hello', displayText: 'Hello', source: 'rough', startTime: 0, endTime: 100,
+        });
+        vi.spyOn(recordingSessionService, 'stop').mockImplementationOnce(async () => {
+            // The final sentence is committed after confirmation.
+            recordingSessionService._setStateForTest({
+                status: 'stopping', stopPhase: 'index',
+                segments: Array.from({ length: 52 }, (_, i) => ({
+                    id: String(i), lectureId: 'L1', startMs: i * 1000, endMs: (i + 1) * 1000,
+                })),
+            });
+            subtitleService.clear();
+        });
+        render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        fireEvent.click(screen.getByRole('button', { name: /結束.*儲存/ }));
+        await act(async () => { confirmService.accept(); });
+        expect(screen.getByText('02:54 · 52 句字幕')).toBeInTheDocument();
+        const saved = await storageService.getLecture('L1');
+        vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...saved!, duration: 173 });
+        act(() => recordingSessionService._setStateForTest({ status: 'stopped', stopPhase: 'done' }));
+        expect(await screen.findByText('02:53 · 52 句字幕')).toBeInTheDocument();
+        expect(screen.getByText('課堂已儲存')).toBeInTheDocument();
+        expect(screen.queryByText(/flush|lecture 狀態|RAG|生成摘要/)).toBeNull();
+    });
+
     it('結束按鈕 → 顯示 confirm dialog (走 confirmService.ask)', async () => {
         recordingSessionService._setStateForTest({
             status: 'recording',
@@ -370,6 +580,7 @@ describe('H18RecordingPage · S3h — 結束按鈕 confirm gate', () => {
         expect(askSpy).toHaveBeenCalledTimes(1);
         const req = askSpy.mock.calls[0][0];
         expect(req.title).toBe('結束錄音？');
+        expect(req.message).not.toContain('摘要');
         expect(req.confirmLabel).toBe('結束');
         expect(req.cancelLabel).toBe('繼續錄音');
     });

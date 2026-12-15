@@ -1,28 +1,6 @@
-/**
- * H18RecordingPage · v0.7.0 Phase 6.5+ (real RV2 Layout A)
- *
- * 對應 docs/design/h18-deep/h18-recording-v2.jsx (RecordingPage +
- * RV2LayoutA + RV2Transport + RV2FinishingOverlay).
- *
- * Layout A：86px slide strip | 1fr main slide | 460px subtitle stream
- * 底 60px transport bar (start/pause/stop + elapsed)。
- *
- * 接 backend 的部分：
- *  - useRecordingSession hook：AudioRecorder + transcriptionService +
- *    subtitleService + storageService.saveLecture
- *  - subtitle stream live：subtitleService.subscribe → re-render
- *
- * 留白（per CP-6.5+ 範圍）：
- *  - Slide strip / 投影片：display only，PDF 匯入 / OCR / 對齊**沒接**
- *  - RV2FloatingNotes 浮動筆記窗 — 已做 (FloatingNotesPanel)，autosave 進 userNotesStore
- *  - 5-step finishing animation：UI 在，但跑的是 fixed timer (3.6s 模擬)
- *    ，沒對應後端的 transcribe → segment → summary → index 階段事件
- *  - BatteryMonitor / recordingDeviceMonitor：沒接（用戶低電量時不會 auto-stop）
- *  - 鍵盤快捷鍵 ⌘⇧N (floating notes) — 已接 (本次)；Esc 關閉浮動筆記
- *  - drag-drop 教材匯入：沒接
- */
-
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
+import { readFile } from '@tauri-apps/plugin-fs';
 import { FileText, BookOpen } from 'lucide-react';
 import type { Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
@@ -37,6 +15,7 @@ import FloatingNotesPanel from './FloatingNotesPanel';
 import { useAppSettings } from './useAppSettings';
 import { addExamMark, getExamMarks } from '../../services/examMarksStore';
 import { selectPDFFile } from '../../services/fileService';
+import { recordingSessionService } from '../../services/recordingSessionService';
 import { keymapService } from '../../services/keymapService';
 import { SHORTCUTS_CHANGE_EVENT } from '../../services/__contracts__/keymapService.contract';
 import s from './H18RecordingPage.module.css';
@@ -48,13 +27,14 @@ export interface H18RecordingPageProps {
 }
 
 type RecLayout = 'A' | 'B' | 'C';
+const PDFViewer = lazy(() => import('../PDFViewer'));
 
 const FINISH_STEPS = [
-    { key: 'transcribe', label: '轉錄收尾', hint: '停止 ASR，flush 字幕尾段' },
-    { key: 'segment', label: '寫入錄音檔', hint: '把 .pcm 整理成 .wav 落到磁碟' },
-    { key: 'summary', label: '保存課堂', hint: '更新 lecture 狀態為 completed' },
-    { key: 'index', label: '建立索引', hint: 'RAG embedding 由背景服務處理' },
-    { key: 'done', label: '完成', hint: '可以回到 Review' },
+    { key: 'transcribe', label: '整理字幕', hint: '轉錄錄音結束前的最後幾句話' },
+    { key: 'segment', label: '儲存錄音', hint: '將錄音檔寫入電腦' },
+    { key: 'index', label: '儲存字幕', hint: '保留每句字幕的時間位置' },
+    { key: 'summary', label: '更新課堂紀錄', hint: '記下錄音時長與檔案位置' },
+    { key: 'done', label: '完成', hint: '回到課程後即可複習' },
 ] as const;
 
 type FinishStepKey = (typeof FINISH_STEPS)[number]['key'];
@@ -68,16 +48,16 @@ export default function H18RecordingPage({
     const [course, setCourse] = useState<Course | null>(null);
     const { settings, update: updateSettings } = useAppSettings();
     const persistedLayout = settings?.appearance?.recordingLayout;
-    const [layout, setLayoutState] = useState<RecLayout>('A');
-    // Sync local state with persisted value once it loads. We mirror to
-    // local state so the switcher feels instant; persistence catches up
-    // on next render.
-    useEffect(() => {
-        if (persistedLayout && persistedLayout !== layout) {
-            setLayoutState(persistedLayout);
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [persistedLayout]);
+    const [chosenLayout, setLayoutState] = useState<RecLayout>();
+    const pdfPath = lecture?.id === lectureId ? lecture.pdf_path : undefined;
+    const videoPath = lecture?.id === lectureId ? lecture.video_path : undefined;
+    const preferred = chosenLayout ?? persistedLayout;
+    const layout = preferred && (preferred !== 'C' || videoPath)
+        ? preferred
+        : pdfPath ? 'A' : 'B';
+    const [importing, setImporting] = useState(false);
+    const [starting, setStarting] = useState(false);
+    const [pickedFile, setPickedFile] = useState<{ path: string; data: ArrayBuffer }>();
     const setLayout = (next: RecLayout) => {
         setLayoutState(next);
         void updateSettings({
@@ -90,9 +70,27 @@ export default function H18RecordingPage({
     const [followMode, setFollowMode] = useState(true);
     const [notesOpen, setNotesOpen] = useState(false);
 
-    const session = useRecordingSession({ courseId, lectureId });
-
-    const [finishOpen, setFinishOpen] = useState(false);
+    const shared = useRecordingSession({ courseId, lectureId });
+    // The singleton keeps a stopped session for other subscribers. A new
+    // lecture must not inherit its clock, captions or transport controls.
+    const differentLecture = !!shared.state.lectureId && shared.state.lectureId !== lectureId;
+    const otherBusy = differentLecture && (shared.isRecording || shared.isPaused || shared.isStopping);
+    const session = differentLecture ? {
+        ...shared,
+        status: 'idle' as const,
+        stopPhase: 'idle' as const,
+        elapsed: 0,
+        segments: [],
+        currentText: '',
+        error: null,
+    } : shared;
+    const [finishSnapshot, setFinishSnapshot] = useState<{
+        lectureId: string;
+        count: number;
+        elapsed: number;
+        savedDuration?: number;
+    } | null>(null);
+    const finishOpen = finishSnapshot?.lectureId === lectureId;
 
     // Map session.stopPhase → step index. While the user is on the
     // overlay we read the real phase from useRecordingSession instead
@@ -106,6 +104,18 @@ export default function H18RecordingPage({
     }, [session.stopPhase]);
     const finishedDone = session.stopPhase === 'done';
     const finishFailed = session.stopPhase === 'failed';
+
+    // The timer is a wall-clock estimate. Use the persisted audio sample
+    // duration when available, without delaying the completion button.
+    useEffect(() => {
+        if (!finishOpen || !finishedDone) return;
+        let cancelled = false;
+        void storageService.getLecture(lectureId).then((saved) => {
+            if (cancelled || !saved || saved.duration <= 0) return;
+            setFinishSnapshot(prev => prev && { ...prev, savedDuration: saved.duration });
+        }).catch(() => { /* Keep the elapsed time if the read fails. */ });
+        return () => { cancelled = true; };
+    }, [finishOpen, finishedDone, lectureId]);
 
     // Load lecture + course meta
     useEffect(() => {
@@ -151,25 +161,51 @@ export default function H18RecordingPage({
     }, []);
     const floatingNotesLabel = keymapService.getDisplayLabel('floatingNotes');
 
+    const handleStart = async () => {
+        if (starting || importing || lecture?.id !== lectureId) return;
+        setStarting(true);
+        let promoted = false;
+        try {
+            // Crash recovery only scans 'recording' rows. Promote drafts
+            // before audio can reach disk and roll back failed attempts.
+            if (lecture.status === 'draft') {
+                await storageService.updateLectureStatus(lectureId, 'recording');
+                promoted = true;
+            }
+            await session.start();
+        } catch (err) {
+            if (promoted) {
+                try {
+                    await storageService.updateLectureStatus(lectureId, 'draft');
+                } catch (restoreError) {
+                    console.warn('[H18RecordingPage] Could not restore draft', restoreError);
+                    toastService.error('無法還原待錄音狀態', '請重新開啟課堂確認。');
+                }
+            }
+            toastService.error('無法開始錄音', (err as Error)?.message || String(err));
+        } finally {
+            setStarting(false);
+        }
+    };
+
     const handleStop = async () => {
         // S3h: 結束 = 不可逆 (停止 mic + finalize pipeline)，先過 themed
         // confirm gate。Cancel → 留在錄音中，session 不動。
         const ok = await confirmService.ask({
             title: '結束錄音？',
-            message:
-                '字幕跟摘要會自動生成。可在背景繼續，可隨時去其他頁面。',
+            message: '將停止錄音，並把錄音檔與字幕儲存到這台電腦。',
             confirmLabel: '結束',
             cancelLabel: '繼續錄音',
             variant: 'default',
         });
         if (!ok) return;
 
-        setFinishOpen(true);
+        setFinishSnapshot({ lectureId, count: session.segments.length, elapsed: session.elapsed });
         await session.stop();
     };
 
     const handleFinishDone = () => {
-        setFinishOpen(false);
+        setFinishSnapshot(null);
         onBack();
     };
 
@@ -197,30 +233,39 @@ export default function H18RecordingPage({
         const total = getExamMarks(lectureId).length;
         toastService.info(
             '已標記考點',
-            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記（review 頁面會看到）`,
+            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記`,
         );
     };
 
+    const canImport = lecture?.id === lectureId && !importing && !starting && !finishOpen
+        && session.status !== 'stopping' && session.status !== 'stopped';
     const handleImport = async () => {
-        if (!lecture) return;
+        if (!canImport) return;
+        setImporting(true);
         try {
             const picked = await selectPDFFile();
             if (!picked) return;
-            // Persist binary: use Tauri raw command (storageService doesn't
-            // own slide files). For now, just attach pdf_path on the lecture
-            // — the actual byte payload is already on disk at picked.path.
-            await storageService.saveLecture({
-                ...lecture,
-                pdf_path: picked.path,
-                updated_at: new Date().toISOString(),
-            });
-            toastService.success(
-                '教材已綁定',
-                `${picked.path.split(/[\\/]/).pop()} · 之後 review 頁可開啟`,
-            );
+            // The picker can stay open across a session change. Merge only
+            // into the latest row, never the snapshot from page load.
+            const latest = await storageService.getLecture(lectureId);
+            const active = recordingSessionService.getState();
+            if (!latest || latest.is_deleted || (active.lectureId === lectureId
+                && (active.status === 'stopping' || active.status === 'stopped'))) {
+                toastService.info('課堂已結束，未變更教材');
+                return;
+            }
+            const updated = { ...latest, pdf_path: picked.path, updated_at: new Date().toISOString() };
+            await storageService.saveLecture(updated);
+            setLecture(updated);
+            setPickedFile(picked);
+            // Show what was just imported without replacing the default for future lectures.
+            setLayoutState('A');
+            toastService.success('已連結 PDF', '可在雙欄模式閱讀原始檔案，請保留檔案位置。');
         } catch (err) {
             console.warn('[H18RecordingPage] import failed:', err);
-            toastService.error('匯入失敗', (err as Error)?.message || '未知錯誤');
+            toastService.error('匯入失敗', (err as Error)?.message || '無法讀取教材');
+        } finally {
+            setImporting(false);
         }
     };
 
@@ -243,7 +288,7 @@ export default function H18RecordingPage({
                     </button>
                     {course && <span className={s.crumbDivider}>/</span>}
                     <span className={s.crumbLecture}>
-                        {lecture?.title || '錄音中…'}
+                        {lecture?.title || '載入課堂…'}
                     </span>
                     {isPaused && (
                         <span className={s.pauseTag} aria-label="已暫停">
@@ -252,27 +297,19 @@ export default function H18RecordingPage({
                     )}
                 </div>
 
-                {/* Layout switcher — only A wired (B/C 留白) */}
                 <div className={s.layoutSwitcher}>
-                    {(
-                        [
-                            { k: 'A' as RecLayout, label: '雙欄' },
-                            { k: 'B' as RecLayout, label: '字幕專注' },
-                            { k: 'C' as RecLayout, label: '影片' },
-                        ] as const
-                    ).map((o) => (
+                    {([
+                        { k: 'A', label: '雙欄', title: '並排閱讀 PDF 和字幕' },
+                        { k: 'B', label: '字幕專注', title: '放大顯示字幕' },
+                        { k: 'C', label: '影片', title: '並排播放影片和閱讀字幕' },
+                    ] as const).map((o) => (o.k !== 'C' || videoPath) && (
                         <button
                             key={o.k}
                             type="button"
                             onClick={() => setLayout(o.k)}
+                            aria-pressed={layout === o.k}
                             className={`${s.layoutBtn} ${layout === o.k ? s.layoutBtnActive : ''}`}
-                            title={
-                                o.k === 'A'
-                                    ? '雙欄：投影片 + 字幕並列'
-                                    : o.k === 'B'
-                                      ? '字幕專注：字幕滿版 + 右側投影片 thumb'
-                                      : '影片：影片預覽 + 字幕邊欄 + 時間軸'
-                            }
+                            title={o.title}
                         >
                             {o.label}
                         </button>
@@ -290,110 +327,49 @@ export default function H18RecordingPage({
                     <span className={s.heroBtnKbd}>{floatingNotesLabel}</span>
                 </button>
 
-                {/* 匯入教材 button */}
+                {pdfPath && (
+                    <button
+                        type="button"
+                        className={`${s.heroBtn} ${s.materialName}`}
+                        onClick={() => setLayout('A')}
+                        title={`在雙欄開啟 ${pdfPath}`}
+                    >
+                        {pdfPath.split(/[\\/]/).pop()}
+                    </button>
+                )}
                 <button
                     type="button"
                     onClick={handleImport}
+                    disabled={!canImport}
                     className={s.heroBtnDashed}
-                    title="匯入教材"
+                    title="選擇 PDF 教材"
                 >
-                    ⤓ 匯入教材
+                    {importing ? '匯入中…' : pdfPath ? '更換教材' : '⤓ 匯入教材'}
                 </button>
             </div>
 
-            {/* Body — render variant per layout */}
-            {layout === 'A' && (
-                <div className={s.body}>
-                    {/* Slide strip (留白) */}
-                    <div className={s.slideStrip}>
-                        <div className={s.slideStripEmpty}>
-                            投影片<br />匯入<br />留白
-                        </div>
-                    </div>
-                    {/* Main slide */}
+            <div className={layout === 'B' ? s.bodyB : s.body}>
+                {layout === 'A' && (
                     <div className={s.slideMain}>
-                        <SlideEmpty />
-                    </div>
-                    {/* Subtitle stream */}
-                    <SubPane session={session} />
-                </div>
-            )}
-
-            {layout === 'B' && (
-                <div className={s.bodyB}>
-                    {/* Subtitle full width with focus styling */}
-                    <SubPane session={session} focus />
-                    {/* Slide strip thumbs vertical right */}
-                    <div className={s.slideStripWide}>
-                        <div className={s.subHead}>
-                            <BookOpen size={12} />
-                            <span className={s.subHeadEyebrow}>教材</span>
-                            <span className={s.subHeadCount}>0</span>
-                        </div>
-                        <div className={s.slideStripWideEmpty}>
-                            尚未匯入投影片<br />⤓ 匯入教材
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {layout === 'C' && (
-                <div className={s.bodyC}>
-                    <div className={s.bodyCTop}>
-                        {/* Black video panel with REC tag */}
-                        <div className={s.videoPanel}>
-                            <div className={s.videoRecTag}>
-                                <span className={s.videoRecDot} />
-                                {session.status === 'recording' ? '● REC · LIVE' : 'PAUSED'}
-                                <span className={s.videoElapsed}>
-                                    · {fmtElapsed(session.elapsed)}
-                                </span>
+                        {pdfPath ? (
+                            <LecturePdf key={pdfPath} path={pdfPath} data={pickedFile?.path === pdfPath ? pickedFile.data : undefined} />
+                        ) : (
+                            <div className={s.slideEmpty}>
+                                <BookOpen size={36} />
+                                <div>尚未匯入教材</div>
+                                <div className={s.slideEmptyHint}>可以直接開始錄音，也可以選擇 PDF 對照字幕。</div>
+                                <button type="button" className={s.slideImportBtn} disabled={!canImport} onClick={handleImport}>
+                                    選擇 PDF
+                                </button>
                             </div>
-                            <div className={s.videoEmpty}>
-                                <div className={s.videoEmptyIcon}>▶</div>
-                                <div className={s.videoEmptyMeta}>
-                                    1920 × 1080 · 30fps
-                                    <br />
-                                    <span style={{ opacity: 0.6 }}>影片預覽待匯入</span>
-                                </div>
-                            </div>
-                            {session.currentText && (
-                                <div className={s.videoSubOverlay}>
-                                    {session.currentText}
-                                </div>
-                            )}
-                        </div>
-                        {/* Subs sidebar */}
-                        <SubPane session={session} mini />
+                        )}
                     </div>
-                    {/* Timeline scrubber */}
-                    <div className={s.timeline}>
-                        <div className={s.timelineHead}>
-                            時間軸 · {fmtElapsed(session.elapsed)} /{' '}
-                            {fmtElapsed(Math.max(session.elapsed + 60, 600))}
-                        </div>
-                        <div className={s.timelineTrack}>
-                            <div
-                                className={s.timelineFill}
-                                style={{ width: `${Math.min(100, (session.elapsed / 600) * 100)}%` }}
-                            />
-                            {session.segments.slice(0, 30).map((seg, i) => (
-                                <div
-                                    key={seg.id}
-                                    className={s.timelineMarker}
-                                    style={{
-                                        left: `${Math.min(100, (i / 30) * 100)}%`,
-                                    }}
-                                />
-                            ))}
-                            <div
-                                className={s.timelinePlayhead}
-                                style={{ left: `${Math.min(100, (session.elapsed / 600) * 100)}%` }}
-                            />
-                        </div>
-                    </div>
-                </div>
-            )}
+                )}
+                {layout === 'C' && videoPath && (
+                    <video className={s.videoPanel} controls src={convertFileSrc(videoPath)} />
+                )}
+                <SubPane session={session} focus={layout === 'B'} follow={followMode} />
+            </div>
 
             {/* Transport bar — per prototype RV2Transport */}
             <div className={s.transport}>
@@ -408,15 +384,12 @@ export default function H18RecordingPage({
                 {/* idle 狀態 = 明確紅色 ● 開始錄音；其他狀態走 pause/resume/finished */}
                 <button
                     type="button"
-                    onClick={
-                        isRunning
-                            ? handlePauseResume
-                            : () => void session.start()
-                    }
-                    disabled={session.status === 'stopping'}
+                    onClick={isRunning ? handlePauseResume : handleStart}
+                    disabled={otherBusy || starting || (session.status === 'idle' && (importing || lecture?.id !== lectureId))
+                        || session.status === 'stopping' || session.status === 'stopped'}
                     className={`${s.transportBtn} ${session.status === 'idle' ? s.transportBtnRedFill : ''} ${isPaused ? s.transportBtnRedFill : ''} ${session.status === 'recording' ? s.transportBtnInvert : ''}`}
                 >
-                    {session.status === 'idle' && '● 開始錄音'}
+                    {session.status === 'idle' && (otherBusy ? '另一堂課尚未結束' : starting ? '準備錄音中…' : '● 開始錄音')}
                     {session.status === 'recording' && '暫停'}
                     {isPaused && '繼續錄'}
                     {session.status === 'stopping' && '處理中'}
@@ -428,7 +401,8 @@ export default function H18RecordingPage({
                     type="button"
                     onClick={() => setFollowMode((v) => !v)}
                     className={`${s.transportBtn} ${followMode ? s.transportBtnFollow : ''}`}
-                    title="自動同步投影片 / 字幕"
+                    title="自動捲動到最新字幕"
+                    aria-pressed={followMode}
                     style={
                         followMode
                             ? ({ '--accent': accent } as React.CSSProperties)
@@ -469,11 +443,11 @@ export default function H18RecordingPage({
                     <span className={s.transportStatus}>正在儲存錄音…</span>
                 )}
                 {session.stopPhase === 'index' && (
-                    <span className={s.transportStatus}>建立字幕索引…</span>
+                    <span className={s.transportStatus}>正在儲存字幕…</span>
                 )}
                 {session.stopPhase === 'summary' && (
                     <span className={s.transportStatus}>
-                        生成摘要中（可離開）…
+                        正在更新課堂紀錄…
                     </span>
                 )}
                 {session.stopPhase === 'failed' && (
@@ -495,7 +469,7 @@ export default function H18RecordingPage({
                 <button
                     type="button"
                     onClick={handleStop}
-                    disabled={!isRunning && session.status !== 'stopping'}
+                    disabled={!isRunning || importing}
                     className={s.transportBtnFinish}
                     title="停止錄音並儲存"
                 >
@@ -517,10 +491,15 @@ export default function H18RecordingPage({
                 <div className={s.finishScrim}>
                     <div className={s.finishCard}>
                         <div className={s.finishHead}>
-                            <div className={s.finishEyebrow}>FINISHING</div>
-                            <h2 className={s.finishTitle}>整理這堂課</h2>
+                            <div className={s.finishEyebrow}>課堂錄音</div>
+                            <h2 className={s.finishTitle}>
+                                {finishFailed ? '儲存失敗' : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
+                            </h2>
                             <div className={s.finishSub}>
-                                {fmtElapsed(session.elapsed)} · {session.segments.length} 句字幕
+                                {/* stop() clears the live buffer after detaching the
+                                    session subscriber. Its snapshot retains final captions. */}
+                                {fmtElapsed(finishSnapshot.savedDuration ?? Math.max(session.elapsed, finishSnapshot.elapsed))}
+                                {' · '}{session.state.segments.length || finishSnapshot.count} 句字幕
                             </div>
                         </div>
                         {!finishFailed && <div className={s.finishSteps}>
@@ -580,79 +559,63 @@ export default function H18RecordingPage({
 
 /* ────────── Helper components for layout variants ────────── */
 
-function SlideEmpty() {
-    return (
-        <div className={s.slideEmpty}>
-            <span className={s.slideEmptyIcon}>
-                <BookOpen size={36} />
-            </span>
-            <div>還沒匯入投影片</div>
-            <div className={s.slideEmptyHint}>
-                錄音已就緒 · 投影片 / PDF 對齊 P6.x 後接
-            </div>
-            <button type="button" className={s.slideImportBtn} disabled>
-                ⤓ 匯入教材（留白）
-            </button>
-        </div>
-    );
+function LecturePdf({ path, data }: { path: string; data?: ArrayBuffer }) {
+    const [restored, setRestored] = useState<ArrayBuffer | null>();
+    useEffect(() => {
+        if (data) return;
+        let cancelled = false;
+        // A file picker grant can expire after restart. Do not try to
+        // open arbitrary URLs from stored lecture metadata.
+        void readFile(path).then(bytes => {
+            if (!cancelled) setRestored(bytes.buffer);
+        }).catch(() => {
+            if (!cancelled) setRestored(null);
+        });
+        return () => { cancelled = true; };
+    }, [path, data]);
+    const bytes = data ?? restored;
+    if (bytes === null) return <div className={s.slideEmpty}>無法讀取原始檔案，請點「更換教材」重新選擇 PDF。</div>;
+    const loading = <div className={s.slideEmpty}>正在開啟 PDF…</div>;
+    return bytes ? <Suspense fallback={loading}><PDFViewer pdfData={bytes} /></Suspense> : loading;
 }
 
 interface SubPaneProps {
     session: ReturnType<typeof useRecordingSession>;
-    focus?: boolean;
-    mini?: boolean;
+    focus: boolean;
+    follow: boolean;
 }
 
-function SubPane({ session, focus, mini }: SubPaneProps) {
-    // Auto-scroll behaviour:
-    //  - 預設貼底，新字幕進來自動跟著捲。
-    //  - 使用者主動往上滾離底部 → 暫停 auto-scroll（可慢慢翻舊字幕）。
-    //  - 滾回底部（< 24px 視為「貼底」）→ 恢復 auto-scroll。
-    // 監聽的依賴：segments.length（新句 commit）、currentText（streaming
-    // 過程的尚未 commit 字也算）。
+function SubPane({ session, focus, follow }: SubPaneProps) {
     const streamRef = useRef<HTMLDivElement | null>(null);
-    const stickToBottomRef = useRef(true);
-    const STICK_THRESHOLD_PX = 24;
-
-    const handleScroll = (): void => {
-        const el = streamRef.current;
-        if (!el) return;
-        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        stickToBottomRef.current = distFromBottom <= STICK_THRESHOLD_PX;
-    };
-
-    useEffect(() => {
-        const el = streamRef.current;
-        if (!el) return;
-        if (!stickToBottomRef.current) return;
-        // 用 requestAnimationFrame 等 layout flush 完才量 scrollHeight。
-        const id = requestAnimationFrame(() => {
-            const node = streamRef.current;
-            if (!node) return;
-            node.scrollTop = node.scrollHeight;
-        });
-        return () => cancelAnimationFrame(id);
-    }, [session.segments.length, session.currentText]);
+    // Every subtitle update publishes a new array, including translations
+    // that can grow existing rows. Only the follow switch pauses scrolling.
+    useLayoutEffect(() => {
+        const stream = streamRef.current;
+        if (stream && follow) stream.scrollTop = stream.scrollHeight;
+    }, [follow, focus, session.segments, session.currentText]);
 
     return (
-        <div className={`${s.subPane} ${focus ? s.subPaneFocus : ''} ${mini ? s.subPaneMini : ''}`}>
+        <div className={`${s.subPane} ${focus ? s.subPaneFocus : ''}`}>
             <div className={s.subHead}>
                 <FileText size={12} />
                 <span className={s.subHeadEyebrow}>
-                    {focus ? '字幕專注' : mini ? '字幕' : '雙語字幕'}
+                    即時字幕
                 </span>
                 <span className={s.subHeadCount}>{session.segments.length} 句</span>
             </div>
             <div
                 ref={streamRef}
                 className={s.subStream}
-                onScroll={handleScroll}
+                role="log"
+                aria-label="即時字幕"
             >
                 {session.segments.length === 0 && !session.currentText && (
                     <div className={s.subEmpty}>
-                        字幕將顯示在這裡。
-                        <br />
-                        開始錄音後 Parakeet 會即時轉錄。
+                        {session.status === 'recording'
+                            ? '正在聆聽，辨識到英文語音後會顯示字幕。'
+                            : session.status === 'paused'
+                              ? '錄音已暫停。'
+                              : '開始錄音後，英文字幕會顯示在這裡。'}
                     </div>
                 )}
                 {session.segments.map((seg) => {
@@ -669,7 +632,7 @@ function SubPane({ session, focus, mini }: SubPaneProps) {
                                 {fmtElapsed(elapsedSec) || '—'}
                             </div>
                             <div className={s.subEn}>{seg.displayText || seg.text}</div>
-                            {seg.displayTranslation && !mini && (
+                            {seg.displayTranslation && (
                                 <div className={s.subZh}>{seg.displayTranslation}</div>
                             )}
                         </div>

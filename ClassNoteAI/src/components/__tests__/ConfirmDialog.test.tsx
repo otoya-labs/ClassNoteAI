@@ -74,6 +74,30 @@ describe('ConfirmDialog · basic render', () => {
   });
 });
 
+describe('ConfirmDialog · explicit alternative', () => {
+  it.each([
+    ['取消', 'cancel'],
+    ['Escape', 'cancel'],
+    ['backdrop', 'cancel'],
+    ['新增空白', 'alternative'],
+    ['開啟現有的', 'confirm'],
+  ])('%s resolves to %s', async (action, expected) => {
+    const user = userEvent.setup();
+    render(<ConfirmDialog />);
+    let decision!: ReturnType<typeof confirmService.choose>;
+    act(() => {
+      decision = confirmService.choose({
+        title: '已有一堂課', message: '選擇課堂',
+        confirmLabel: '開啟現有的', alternativeLabel: '新增空白',
+      });
+    });
+    if (action === 'Escape') await user.keyboard('{Escape}');
+    else if (action === 'backdrop') await user.click(screen.getByTestId('confirm-backdrop'));
+    else await user.click(screen.getByRole('button', { name: action }));
+    await expect(decision).resolves.toBe(expected);
+  });
+});
+
 describe('ConfirmDialog · resolve flow', () => {
   it('confirm button resolves promise to true', async () => {
     const user = userEvent.setup();

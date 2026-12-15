@@ -645,7 +645,7 @@ class StorageService {
   /**
    * 更新課程狀態（cp75.34: 傳 userId 給 Rust 端做 ownership check）
    */
-  async updateLectureStatus(id: string, status: 'recording' | 'completed'): Promise<void> {
+  async updateLectureStatus(id: string, status: 'draft' | 'recording' | 'completed'): Promise<void> {
     const userId = authService.getUser()?.username || 'default_user';
     await invoke('update_lecture_status', { id, status, userId });
   }
