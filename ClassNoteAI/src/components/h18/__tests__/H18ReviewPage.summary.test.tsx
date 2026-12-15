@@ -21,10 +21,24 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import type { Lecture, Note, Subtitle, Course } from '../../../types';
+import { open } from '@tauri-apps/plugin-dialog';
+import { readFile } from '@tauri-apps/plugin-fs';
+vi.mock('@tauri-apps/api/path', () => ({
+    appDataDir: async () => 'D:/test-profile',
+    join: async (...parts: string[]) => parts.join('/'),
+}));
+import { ragService } from '../../../services/ragService';
 
 // ─── Mocks (must be before component import) ─────────────────────────
+
+vi.mock('../../../services/ragService', () => ({
+    ragService: { indexAttachedPdf: vi.fn(async () => ({ success: true, chunksCount: 1 })) },
+}));
+vi.mock('../../PDFViewer', () => ({
+    default: ({ pdfData }: { pdfData: ArrayBuffer }) => <div>PDF bytes {pdfData.byteLength}</div>,
+}));
 
 const mockLecture = (status: Lecture['status']): Lecture => ({
     id: 'L1',
@@ -188,6 +202,41 @@ function switchToSummaryTab() {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────
+
+it('links a real picker selection to a completed lecture without captions instead of opening edit', async () => {
+    vi.mocked(storageService.getSubtitles).mockResolvedValueOnce([]);
+    render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+    const attach = await screen.findByRole('button', { name: '匯入 PDF 教材' });
+    expect(screen.queryByText(/投影片 \/ 影片/)).toBeNull();
+    vi.mocked(open).mockResolvedValueOnce(null);
+    fireEvent.click(attach);
+    await flushAsync();
+    expect(storageService.saveLecture).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('標題')).toBeNull();
+    vi.mocked(open).mockResolvedValueOnce('D:/lesson.pdf');
+    vi.mocked(readFile).mockResolvedValueOnce(new Uint8Array([4, 5]));
+    vi.mocked(storageService.getLecture).mockResolvedValueOnce({
+        ...mockLecture('completed'), audio_path: 'saved.wav', duration: 240,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '匯入 PDF 教材' }));
+    expect(await screen.findByText('PDF bytes 2')).toBeInTheDocument();
+    expect(storageService.saveLecture).toHaveBeenCalledWith(expect.objectContaining({
+        pdf_path: expect.stringContaining('test-profile/lecture-pdfs/'), audio_path: 'saved.wav', duration: 240, status: 'completed',
+    }));
+    expect(ragService.indexAttachedPdf).toHaveBeenCalledWith('L1', expect.stringContaining('/lesson.pdf'), new Uint8Array([4, 5]).buffer);
+    expect(screen.getByRole('button', { name: '更換教材' })).toBeEnabled();
+});
+
+it('switches between a completed transcript and an existing PDF without rewriting the lecture', async () => {
+    vi.mocked(storageService.getLecture).mockResolvedValueOnce({ ...mockLecture('completed'), pdf_path: 'D:/lesson.pdf' });
+    vi.mocked(readFile).mockResolvedValueOnce(new Uint8Array([4, 5, 6]));
+    render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '閱讀 PDF' }));
+    expect(await screen.findByText('PDF bytes 3')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '返回逐字稿' }));
+    expect(screen.getByText(/完整逐字稿/)).toBeInTheDocument();
+    expect(storageService.saveLecture).not.toHaveBeenCalled();
+});
 
 it('preserves the local day and recording timestamp on title edits, then displays a selected date as local', async () => {
     const original = {
@@ -466,6 +515,27 @@ describe('H18ReviewPage · lecture.status banner (S2.10)', () => {
         expect(
             screen.getByText(/此堂課儲存時發生錯誤/),
         ).toBeInTheDocument();
+    });
+
+    it('never stops another active recording when regenerating a failed lecture summary', async () => {
+        currentLectureStatus = 'failed';
+        recordingSessionService._setStateForTest({
+            status: 'recording', lectureId: 'L2', courseId: 'C1', elapsed: 60,
+        });
+        const finalize = vi.spyOn(recordingSessionService, 'mustFinalizeSync').mockResolvedValue(true);
+        const start = vi.spyOn(taskTrackerService, 'start');
+        try {
+            render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+            await flushAsync();
+            fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: '重新生成摘要' }));
+            await flushAsync();
+            expect(finalize).not.toHaveBeenCalled();
+            expect(start).toHaveBeenCalledWith(expect.objectContaining({ kind: 'summarize', lectureId: 'L1' }));
+            expect(recordingSessionService.getState()).toMatchObject({ status: 'recording', lectureId: 'L2' });
+        } finally {
+            finalize.mockRestore();
+            start.mockRestore();
+        }
     });
 
     it('does NOT show failed banner when lecture.status="completed"', async () => {

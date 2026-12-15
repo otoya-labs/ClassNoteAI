@@ -4,10 +4,12 @@ import { PAbout, PAppearance } from '../ProfilePanes';
 import { confirmService } from '../../../services/confirmService';
 import { setupService } from '../../../services/setupService';
 import { toastService } from '../../../services/toastService';
+import { setMockInvokeResult } from '../../../test/setup';
 
-const { checkForUpdates, openUrl, update } = vi.hoisted(() => ({
+const { checkForUpdates, openUrl, revealItemInDir, update } = vi.hoisted(() => ({
     checkForUpdates: vi.fn(),
     openUrl: vi.fn(),
+    revealItemInDir: vi.fn(),
     update: vi.fn(),
 }));
 
@@ -15,7 +17,7 @@ vi.mock('../useAppSettings', () => ({
     useAppSettings: () => ({ settings: { appearance: { density: 'compact', fontSize: 'large' } }, update }),
 }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '0.7.1' }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl, revealItemInDir }));
 vi.mock('../../../services/updateService', () => ({ updateService: { checkForUpdates } }));
 
 afterEach(() => {
@@ -33,6 +35,33 @@ it('hides unsupported appearance controls while retaining stored preferences', (
 });
 
 describe('About page updates', () => {
+    it('keeps manual update checks and hides unsupported automatic actions', () => {
+        render(<PAbout />);
+        expect(screen.getByText('更新通道')).toBeInTheDocument();
+        expect(screen.queryByText(/自動下載更新|自動安裝/)).toBeNull();
+        expect(update).not.toHaveBeenCalled();
+    });
+
+    it('reveals the app directory with the granted opener permission and reports failures', async () => {
+        const toast = vi.spyOn(toastService, 'error').mockReturnValue(1);
+        setMockInvokeResult('get_app_data_dir', 'C:/test/classnoteai');
+        render(<PAbout />);
+        const button = screen.getByRole('button', { name: '顯示位置' });
+        fireEvent.click(button);
+        await waitFor(() => expect(revealItemInDir).toHaveBeenCalledWith('C:/test/classnoteai'));
+        revealItemInDir.mockRejectedValueOnce('拒絕存取');
+        fireEvent.click(button);
+        await waitFor(() => expect(toast).toHaveBeenCalledWith('無法顯示應用程式資料夾', '拒絕存取'));
+    });
+
+    it('reports a devtools command failure', async () => {
+        const toast = vi.spyOn(toastService, 'error').mockReturnValue(1);
+        setMockInvokeResult('open_devtools', new Error('denied'));
+        render(<PAbout />);
+        fireEvent.click(screen.getByRole('button', { name: '開啟' }));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith('無法開啟開發者工具', 'Error: denied'));
+    });
+
     it('explains that resetting setup applies on the next launch', async () => {
         const ask = vi.spyOn(confirmService, 'ask').mockResolvedValue(true);
         const reset = vi.spyOn(setupService, 'resetStatus').mockResolvedValue(undefined);

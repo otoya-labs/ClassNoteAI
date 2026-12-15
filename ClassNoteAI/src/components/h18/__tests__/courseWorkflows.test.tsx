@@ -168,6 +168,37 @@ it('refreshes the open course when background syllabus generation finishes, with
     expect(screen.queryByText(/已過未錄/)).toBeNull();
 });
 
+it('routes the course calendar and RSS settings to their respective editors', async () => {
+    setMockInvokeResult('list_lectures_by_course', [lecture]);
+    const edit = vi.fn();
+    const navigate = vi.fn();
+    window.addEventListener('classnote-h18-nav-request', navigate, { once: true });
+    render(<CourseDetailPage courseId={course.id} onBack={vi.fn()} onCreateLecture={vi.fn()}
+        onSelectLecture={vi.fn()} onEditCourse={edit} />);
+    fireEvent.click(await screen.findByRole('button', { name: /行事曆 \(全域\)/ }));
+    expect(navigate).toHaveBeenCalledWith(expect.objectContaining({
+        detail: { target: { kind: 'profile', tab: 'integrations' } },
+    }));
+    fireEvent.click(screen.getByRole('button', { name: /課程公告 RSS/ }));
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/lectures|per-course/)).toBeNull();
+});
+
+it('opens failed and unfinished saves from the course list without reporting them as completed', async () => {
+    setMockInvokeResult('list_lectures_by_course', [
+        { ...lecture, status: 'failed' },
+        { ...lecture, id: 'another', title: '位址分配', status: 'stopping' },
+    ]);
+    const select = vi.fn();
+    render(<CourseDetailPage courseId={course.id} onBack={vi.fn()} onCreateLecture={vi.fn()}
+        onSelectLecture={select} onEditCourse={vi.fn()} />);
+    expect(await screen.findByText('待確認儲存 · 2')).toBeInTheDocument();
+    expect(screen.getByText(/0 已完成/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /路由協定.*儲存失敗/ }));
+    fireEvent.click(screen.getByRole('button', { name: /位址分配.*尚未完成/ }));
+    expect(select.mock.calls).toEqual([['lesson'], ['another']]);
+});
+
 it('shows only the meetings that fall inside a partial semester week', () => {
     const events = deriveWeekEvents([{
         ...course, syllabus_info: {

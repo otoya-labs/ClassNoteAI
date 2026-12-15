@@ -18,30 +18,18 @@ export default function LoginScreen({ onComplete }: LoginScreenProps) {
         setIsLoading(true);
         setError(null);
         try {
-            // First try to login (check if exists)
             const exists = await login(username);
-            if (exists) {
-                onComplete();
-            } else {
-                // If not, ask to register or auto-register?
-                // User requirement: "Register or Login".
-                // I'll assume auto-register for local-first seamlessness, 
-                // or prompt. For now, let's just register if login fails?
-                // Actually `authService.login` checks `check_local_user`.
-                // If it returns false, we should tell user "User not found, creating new account?".
-                // Or just `register` which is an UPSERT basically?
-                // `register` calls `register_local_user` (INSERT).
-
-                // Let's try register if login false.
+            if (!exists) {
                 try {
                     await register(username);
-                    onComplete();
-                } catch (regError) {
-                    setError('無法建立帳號');
+                } catch {
+                    setError('無法建立帳號，請稍後再試。');
+                    return;
                 }
             }
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Login failed');
+            onComplete();
+        } catch {
+            setError('無法讀取本機帳號，請稍後再試。');
         } finally {
             setIsLoading(false);
         }

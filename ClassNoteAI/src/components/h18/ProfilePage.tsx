@@ -104,7 +104,7 @@ export default function ProfilePage({
         const ok = await confirmService.ask({
             title: '確定要登出？',
             message:
-                '登出後需重新輸入用戶名才能繼續使用。本機資料不會被刪除，下次登入相同名稱即可繼續。',
+                '課程、錄音和筆記會保留。登出會清除這個帳號的 AI 金鑰和登入憑證，下次使用雲端 AI 時需重新設定。',
             confirmLabel: '登出',
             variant: 'danger',
         });

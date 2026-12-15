@@ -1,6 +1,5 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { readFile } from '@tauri-apps/plugin-fs';
 import { FileText, BookOpen } from 'lucide-react';
 import type { AppSettings, Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
@@ -14,8 +13,7 @@ import { courseColor } from './courseColor';
 import FloatingNotesPanel from './FloatingNotesPanel';
 import { useAppSettings } from './useAppSettings';
 import { addExamMark, getExamMarks } from '../../services/examMarksStore';
-import { selectPDFFile } from '../../services/fileService';
-import { recordingSessionService } from '../../services/recordingSessionService';
+import { LecturePdf, useLecturePdf } from './LecturePdf';
 import { keymapService } from '../../services/keymapService';
 import { SHORTCUTS_CHANGE_EVENT } from '../../services/__contracts__/keymapService.contract';
 import s from './H18RecordingPage.module.css';
@@ -27,7 +25,6 @@ export interface H18RecordingPageProps {
 }
 
 type RecLayout = 'A' | 'B' | 'C';
-const PDFViewer = lazy(() => import('../PDFViewer'));
 
 const FINISH_STEPS = [
     { key: 'transcribe', label: '整理字幕', hint: '轉錄錄音結束前的最後幾句話' },
@@ -55,9 +52,11 @@ export default function H18RecordingPage({
     const layout = preferred && (preferred !== 'C' || videoPath)
         ? preferred
         : pdfPath ? 'A' : 'B';
-    const [importing, setImporting] = useState(false);
     const [starting, setStarting] = useState(false);
-    const [pickedFile, setPickedFile] = useState<{ path: string; data: ArrayBuffer }>();
+    const { importing, pickPdf, pickedFile } = useLecturePdf(courseId, lectureId, 'recording', updated => {
+        setLecture(updated);
+        setLayoutState('A');
+    });
     const setLayout = (next: RecLayout) => {
         setLayoutState(next);
         void updateSettings({
@@ -239,35 +238,7 @@ export default function H18RecordingPage({
 
     const canImport = lecture?.id === lectureId && !importing && !starting && !finishOpen
         && session.status !== 'stopping' && session.status !== 'stopped';
-    const handleImport = async () => {
-        if (!canImport) return;
-        setImporting(true);
-        try {
-            const picked = await selectPDFFile();
-            if (!picked) return;
-            // The picker can stay open across a session change. Merge only
-            // into the latest row, never the snapshot from page load.
-            const latest = await storageService.getLecture(lectureId);
-            const active = recordingSessionService.getState();
-            if (!latest || latest.is_deleted || (active.lectureId === lectureId
-                && (active.status === 'stopping' || active.status === 'stopped'))) {
-                toastService.info('課堂已結束，未變更教材');
-                return;
-            }
-            const updated = { ...latest, pdf_path: picked.path, updated_at: new Date().toISOString() };
-            await storageService.saveLecture(updated);
-            setLecture(updated);
-            setPickedFile(picked);
-            // Show what was just imported without replacing the default for future lectures.
-            setLayoutState('A');
-            toastService.success('已連結 PDF', '可在雙欄模式閱讀原始檔案，請保留檔案位置。');
-        } catch (err) {
-            console.warn('[H18RecordingPage] import failed:', err);
-            toastService.error('匯入失敗', (err as Error)?.message || '無法讀取教材');
-        } finally {
-            setImporting(false);
-        }
-    };
+    const handleImport = () => { if (canImport) void pickPdf(); };
 
     const isRunning = session.status === 'recording' || session.status === 'paused';
     const isPaused = session.status === 'paused';
@@ -353,7 +324,12 @@ export default function H18RecordingPage({
                 {(layout === 'A' || pdfPath) && (
                     <div className={s.slideMain} hidden={layout !== 'A'}>
                         {pdfPath ? (
-                            <LecturePdf key={pdfPath} path={pdfPath} data={pickedFile?.path === pdfPath ? pickedFile.data : undefined} />
+                            <LecturePdf
+                                key={`${lectureId}:${pdfPath}`}
+                                lectureId={lectureId}
+                                path={pdfPath}
+                                data={pickedFile?.path === pdfPath ? pickedFile.data : undefined}
+                            />
                         ) : (
                             <div className={s.slideEmpty}>
                                 <BookOpen size={36} />
@@ -565,26 +541,6 @@ export default function H18RecordingPage({
 }
 
 /* ────────── Helper components for layout variants ────────── */
-
-function LecturePdf({ path, data }: { path: string; data?: ArrayBuffer }) {
-    const [restored, setRestored] = useState<ArrayBuffer | null>();
-    useEffect(() => {
-        if (data) return;
-        let cancelled = false;
-        // A file picker grant can expire after restart. Do not try to
-        // open arbitrary URLs from stored lecture metadata.
-        void readFile(path).then(bytes => {
-            if (!cancelled) setRestored(bytes.buffer);
-        }).catch(() => {
-            if (!cancelled) setRestored(null);
-        });
-        return () => { cancelled = true; };
-    }, [path, data]);
-    const bytes = data ?? restored;
-    if (bytes === null) return <div className={s.slideEmpty}>無法讀取原始檔案，請點「更換教材」重新選擇 PDF。</div>;
-    const loading = <div className={s.slideEmpty}>正在開啟 PDF…</div>;
-    return bytes ? <Suspense fallback={loading}><PDFViewer pdfData={bytes} /></Suspense> : loading;
-}
 
 interface SubPaneProps {
     session: ReturnType<typeof useRecordingSession>;

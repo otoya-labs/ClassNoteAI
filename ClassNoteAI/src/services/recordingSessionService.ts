@@ -38,6 +38,7 @@ import {
 } from './__contracts__/recordingSessionService.contract';
 
 import { AudioRecorder } from './audioRecorder';
+import { authService } from './authService';
 import { transcriptionService } from './transcriptionService';
 import { subtitleService } from './subtitleService';
 import { taskTrackerService } from './taskTrackerService';
@@ -520,6 +521,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         const lectureId = this.state.lectureId;
         const courseId = this.state.courseId;
+        const owner = authService.getUserIdSegment();
         if (!lectureId || !courseId) {
             // Defensive — start() always sets both. If we somehow got
             // here without identifiers we cannot run the pipeline at all.
@@ -826,7 +828,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     label: lectureTitle || '建立課堂索引',
                     lectureId,
                 });
-                void this.runBackgroundIndex(indexTaskId, lectureId);
+                void this.runBackgroundIndex(indexTaskId, lectureId, owner);
             } catch (err) {
                 console.warn(
                     '[recordingSession.stop] step 5 (index kick-off) failed:',
@@ -1299,38 +1301,34 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
     /**
      * Step 5 background task — run RAG indexing for the lecture, with
-     * progress reported into the task tracker. Failure is non-fatal:
-     * RAG falls back to BM25-only retrieval if there are no embeddings.
+     * progress reported into the task tracker. A failed index must
+     * not affect the already saved recording.
      */
     private async runBackgroundIndex(
         taskId: string,
         lectureId: string,
+        owner: string,
     ): Promise<void> {
         try {
             taskTrackerService.update(taskId, { status: 'running' });
 
-            // ragService pulls in pdfjs-dist which crashes when loaded
-            // at module-eval time in jsdom (`DOMMatrix is not defined`).
-            // Lazy-load it here so it stays out of recordingSessionService's
-            // import graph.
             const { ragService } = await import('./ragService');
 
-            // Build transcriptText from the just-saved subtitles. PDF
-            // text is a separate import flow; we don't have one yet
-            // for live recordings, so pass null.
+            // A recording only updates the transcript. The PDF may already
+            // have been indexed while the microphone was running.
             const storage = await this.storage();
-            const subs = await storage
-                .getSubtitles(lectureId)
-                .catch(() => [] as Awaited<ReturnType<typeof storage.getSubtitles>>);
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+            const subs = await storage.getSubtitles(lectureId);
+            if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
             const transcriptText = subs
-                .map((s) => s.text_en || s.text_zh || '')
+                .map((s) => s.fine_text || s.text_en || s.fine_translation || s.text_zh || '')
                 .filter(Boolean)
                 .join('\n');
 
-            await ragService.indexLecture(
+            const result = await ragService.indexLecture(
                 lectureId,
-                /* pdfText */ null,
-                transcriptText.length > 0 ? transcriptText : null,
+                null,
+                transcriptText,
                 (progress) => {
                     // IndexingProgress.{stage,current,total}; map to 0..1.
                     if (progress.total > 0) {
@@ -1346,6 +1344,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 },
             );
 
+            if (!result.success) throw new Error('無法更新課堂索引');
             taskTrackerService.complete(taskId);
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);

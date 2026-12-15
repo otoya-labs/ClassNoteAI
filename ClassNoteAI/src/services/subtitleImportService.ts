@@ -1,4 +1,5 @@
 import { storageService } from './storageService';
+import { authService } from './authService';
 import { ragService } from './ragService';
 import { translateRough } from './translationService';
 import type { Subtitle } from '../types';
@@ -143,6 +144,7 @@ export const subtitleImportService = {
         options: PasteOptions,
     ): Promise<{ segmentCount: number }> {
         const emit = (p: PasteProgress) => options.onProgress?.(p);
+        const owner = authService.getUserIdSegment();
 
         emit({ stage: 'parsing', message: '解析字幕…' });
         const cues = parseSubtitleInput(rawText);
@@ -215,9 +217,11 @@ export const subtitleImportService = {
                 created_at: nowIso,
             };
         });
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
         await storageService.saveSubtitles(subtitles);
 
         const lecture = await storageService.getLecture(lectureId);
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
         if (lecture) {
             const lastEndMs = cues[cues.length - 1].endMs;
             await storageService.saveLecture({
@@ -233,7 +237,9 @@ export const subtitleImportService = {
             .map((s) => s.text_zh || s.text_en)
             .filter(Boolean)
             .join('\n');
-        await ragService.indexLecture(lectureId, null, transcriptText);
+        if (owner !== authService.getUserIdSegment()) throw new Error('帳號已切換');
+        const result = await ragService.indexLecture(lectureId, null, transcriptText);
+        if (!result.success) throw new Error('字幕已儲存，但無法更新課堂索引。');
 
         emit({ stage: 'done', message: '完成' });
         return { segmentCount: cues.length };
