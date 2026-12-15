@@ -4,6 +4,7 @@ import { useAIHistory, type AIContext } from '../useAIHistory';
 import H18AIDock from '../H18AIDock';
 import H18AIPage from '../H18AIPage';
 import { saveUserNotes } from '../userNotesStore';
+import { resolveCitations } from '../aiGrounding';
 
 const { stream, retrieve, subs, list } = vi.hoisted(() => ({
     stream: vi.fn(), retrieve: vi.fn(), subs: vi.fn(), list: vi.fn(),
@@ -52,6 +53,17 @@ beforeEach(() => {
 });
 
 describe('lecture tutor evidence', () => {
+    it('retains substantiated facts when a different part of the question cannot be answered', () => {
+        const sources = ['A', 'B', 'C'].map(label => ({ label, text: 'source ' + label }));
+        const mixed = resolveCitations('上課 09:00 [來源 1]，下課 11:00。[來源 2]\n地點無法確認。[來源 3]', sources, false);
+        expect(mixed.text).toBe('上課 09:00 [來源 1]，下課 11:00。[來源 2]\n地點無法確認。');
+        expect(mixed.citations.map(c => c.number)).toEqual([1, 2]);
+        expect(mixed.unanswered).toBe(false);
+        const partial = resolveCitations('Not provided. [source 2] Starts at 9 [source 1].', sources, true);
+        expect(partial.citations).toEqual([{ number: 1, label: 'A', excerpt: undefined }]);
+        expect(resolveCitations('資料不足。\n[來源 1]', sources, false).citations).toEqual([]);
+    });
+
     it.each(['page', 'dock'])('shows the matching lecture and excerpt even for the fourth hit in the %s', async surface => {
         retrieve.mockResolvedValue(context(pdf, pdf, pdf, hit('b', 'Joins use keys', 8)));
         stream.mockImplementationOnce(async function* () { yield 'Use JOIN [來源 '; yield '4]'; });
