@@ -38,7 +38,10 @@ export default function RecoveryPromptModal({
     const handleRecover = async (session: RecoverableSession) => {
         setActionState(session.lectureId, { inFlight: true });
         try {
-            const path = await recordingRecoveryService.recover(session.lectureId);
+            const path = await recordingRecoveryService.recover(
+                session.lectureId,
+                session.durationSeconds,
+            );
             console.log(`[Recovery] Recovered ${session.lectureId} → ${path}`);
             setActionState(session.lectureId, { inFlight: false, done: true });
             onSessionResolved(session.lectureId);

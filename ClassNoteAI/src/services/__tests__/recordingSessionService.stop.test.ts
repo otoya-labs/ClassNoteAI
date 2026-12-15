@@ -15,7 +15,7 @@
  *   • Step 3 saveSubtitles fail → fatal, same as step 2
  *   • Step 3 globalSearch invalidate fail → non-fatal, continues to step 4
  *   • Step 4 / Step 5 background failures → tracker fail; status stays done
- *   • Step 6 saveLecture fail → log only, status still flips to stopped/done
+ *   • Step 6 saveLecture fail → stopped/failed, user receives a warning
  *
  * The stop pipeline is the most important user-facing path in Phase 7
  * (recording → review). These tests are the regression net.
@@ -406,6 +406,51 @@ describe('stop() · 6-step pipeline', () => {
         expect(recordingSessionService.getState().stopPhase).toBe('done');
     });
 
+    it('save and close persists the WAV and subtitles without starting background tasks', async () => {
+        await recordingSessionService.start('c', 'lecture-1');
+        mockRecorderInstance.getRecordingInfo.mockReturnValue({
+            duration: 123, sampleRate: 16000, chunks: 1,
+        });
+        expect(await recordingSessionService.mustFinalizeSync()).toBe(true);
+        expect(mockRecorderInstance.stop).toHaveBeenCalledBefore(mockRecorderInstance.finalizeToDisk);
+        expect(storageMockState.saveSubtitlesCalls[0][0]).toMatchObject([{ text_en: 'Hello world' }]);
+        expect(storageMockState.saveLectureCalls[0][0]).toMatchObject({
+            status: 'completed', duration: 123,
+            audio_path: expect.stringMatching(/lecture_lecture-1_.*\.wav$/),
+        });
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(trackerCalls).toHaveLength(0);
+    });
+
+    it.each(['no WAV', 'failed WAV', 'subtitles', 'lecture'])('blocks close on %s failure', async failure => {
+        if (failure === 'no WAV') mockRecorderInstance.finalizeToDisk.mockResolvedValueOnce(null);
+        if (failure === 'failed WAV') mockRecorderInstance.finalizeToDisk.mockRejectedValueOnce(new Error('disk full'));
+        storageMockState.saveSubtitlesShouldThrow = failure === 'subtitles';
+        storageMockState.saveLectureShouldThrow = failure === 'lecture';
+        await recordingSessionService.start('c', 'lecture-1');
+        expect(await recordingSessionService.mustFinalizeSync()).toBe(false);
+        expect(recordingSessionService.getState().stopPhase).toBe('failed');
+        expect(await recordingSessionService.mustFinalizeSync()).toBe(false);
+        if (failure !== 'lecture') expect(storageMockState.saveLectureCalls).toHaveLength(0);
+    });
+
+    it('a stalled WAV write cannot leave the window stuck in stopping', async () => {
+        vi.useFakeTimers();
+        let started!: () => void;
+        const writing = new Promise<void>(resolve => { started = resolve; });
+        mockRecorderInstance.finalizeToDisk.mockImplementationOnce(() => {
+            started();
+            return new Promise(() => undefined);
+        });
+        await recordingSessionService.start('c', 'lecture-1');
+        const saving = recordingSessionService.mustFinalizeSync();
+        await writing;
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await saving).toBe(false);
+        expect(recordingSessionService.getState().stopPhase).toBe('failed');
+        expect(storageMockState.saveLectureCalls).toHaveLength(0);
+    });
+
     it('Step 2: calls recorder.finalizeToDisk with a lecture-scoped path', async () => {
         await recordingSessionService.start('c', 'lecture-77');
         await recordingSessionService.stop();
@@ -522,15 +567,18 @@ describe('stop() · 6-step pipeline', () => {
         expect(saved.audio_path).toMatch(/lecture_lecture-1_.*\.wav$/);
     });
 
-    it('Step 6 saveLecture failure is logged but state still flips to stopped/done', async () => {
+    it('Step 6 saveLecture failure must not report success', async () => {
+        vi.mocked(toastModule.toastService.success).mockClear();
+        vi.mocked(toastModule.toastService.warning).mockClear();
         const events = captureRecordingChangeEvents();
         storageMockState.saveLectureShouldThrow = true;
         await recordingSessionService.start('c', 'lecture-1');
         await recordingSessionService.stop();
-        // Even though saveLecture threw, the user state and the event
-        // still flip.
         expect(recordingSessionService.getState().status).toBe('stopped');
-        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(recordingSessionService.getState().stopPhase).toBe('failed');
+        expect(recordingSessionService.getState().error).toContain('lecture save failed');
+        expect(toastModule.toastService.success).not.toHaveBeenCalled();
+        expect(toastModule.toastService.warning).toHaveBeenCalledTimes(1);
         expect(events.map((e) => e.kind)).toContain('stop');
     });
 
@@ -1027,12 +1075,9 @@ describe('stop() · cp75.28 stamps lecture.duration', () => {
 
         await recordingSessionService.start('c', 'lecture-1');
         await recordingSessionService.stop();
-        // Allow background summary to enter segmentSections.
-        await new Promise((r) => setTimeout(r, 100));
+        await vi.waitFor(() => expect(segmentSections).toHaveBeenCalled(), { timeout: 5000 });
 
-        // segmentSections should have been called with durationSec=600,
-        // i.e. the value just stamped onto the lecture row by step 6.
-        expect(segmentSections).toHaveBeenCalled();
+        // The duration must be committed before summary reads the lecture.
         const call = (segmentSections as ReturnType<typeof vi.fn>).mock
             .calls[0]?.[0] as { durationSec?: number } | undefined;
         expect(call).toBeDefined();

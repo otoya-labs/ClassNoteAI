@@ -372,12 +372,11 @@ describe('cp75.35 · parallel task dedup via AbortController', () => {
         await recordingSessionService.start('c', 'lecture-1');
         await recordingSessionService.stop();
 
-        // Wait for the background task to fully resolve.
-        await new Promise((r) => setTimeout(r, 80));
-
-        // saveNote should have been called — i.e. runBackgroundSummary
-        // ran to completion.
-        expect(storageService.saveNote).toHaveBeenCalled();
+        // Wait for the actual save and completion, even on a busy CI worker.
+        await vi.waitFor(() => {
+            expect(storageService.saveNote).toHaveBeenCalled();
+            expect(taskTrackerService.getActive().some(t => t.kind === 'summarize')).toBe(false);
+        }, { timeout: 5000 });
 
         // None of the signals should be aborted on the happy path.
         expect(capturedSignals.summarizeStream?.aborted).toBe(false);
@@ -385,10 +384,5 @@ describe('cp75.35 · parallel task dedup via AbortController', () => {
         expect(capturedSignals.generateQA?.aborted).toBe(false);
         expect(capturedSignals.extractActionItems?.aborted).toBe(false);
 
-        // And the summarize task is no longer active.
-        const summarizeActive = taskTrackerService
-            .getActive()
-            .find((t) => t.kind === 'summarize');
-        expect(summarizeActive).toBeUndefined();
     });
 });

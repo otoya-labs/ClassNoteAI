@@ -253,16 +253,11 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
     }, [recomputeVirtual]);
 
     // ─── active recording detection (TopBar 中央 island) ─────────────
-    // S1.3 — subscribe to recordingSessionService instead of polling
-    // listLectures every 30 s. The singleton is the authoritative source
-    // while a session is live; we keep one slow safety-net DB probe
-    // (90 s) for recovery on launch / external writes / multi-tab edge
-    // cases — but it only fires while the singleton is idle so we don't
-    // fight the in-memory state.
+    // A database row can outlive a crash. App's recovery prompt owns those
+    // rows. Only the live recorder may display a running timer here.
     const [activeRecLecture, setActiveRecLecture] = useState<{
         lectureId: string;
         courseId: string;
-        startedAtMs: number;
     } | null>(null);
     const [recElapsedSec, setRecElapsedSec] = useState(0);
 
@@ -278,7 +273,6 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             if (live && next.lectureId && next.courseId) {
                 const courseId = next.courseId;
                 const lectureId = next.lectureId;
-                const startedAtMs = next.sessionStartMs ?? Date.now();
                 setActiveRecLecture((cur) => {
                     if (
                         cur &&
@@ -287,7 +281,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     ) {
                         return cur;
                     }
-                    return { lectureId, courseId, startedAtMs };
+                    return { lectureId, courseId };
                 });
                 setRecElapsedSec(Math.max(0, Math.floor(next.elapsed)));
             } else {
@@ -301,65 +295,6 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         const unsub = recordingSessionService.subscribe(apply);
         return unsub;
     }, []);
-
-    // Recovery probe — finds a lecture row left in status='recording'
-    // from a previous app session (e.g. crash). Runs once at mount, and
-    // then every 90 s as a safety-net while the singleton is idle.
-    useEffect(() => {
-        let cancelled = false;
-        const probe = async () => {
-            // Don't fight the singleton — if a session is live, the
-            // subscription above already owns activeRecLecture.
-            if (recordingSessionService.getState().status !== 'idle') return;
-            try {
-                const all = await storageService.listLectures();
-                const rec = all.find((l) => l.status === 'recording');
-                if (cancelled) return;
-                if (rec) {
-                    setActiveRecLecture((cur) => {
-                        if (cur && cur.lectureId === rec.id) return cur;
-                        return {
-                            lectureId: rec.id,
-                            courseId: rec.course_id,
-                            startedAtMs: new Date(
-                                rec.updated_at || rec.created_at,
-                            ).getTime(),
-                        };
-                    });
-                }
-            } catch {
-                /* swallow */
-            }
-        };
-        void probe();
-        const id = setInterval(probe, 90_000);
-        return () => {
-            cancelled = true;
-            clearInterval(id);
-        };
-    }, []);
-
-    // Wall-clock tick for the recovered-from-DB case only. The singleton
-    // pushes elapsed updates on its own; we just need this for the rare
-    // case where a stale 'recording' lecture exists in the DB but no
-    // singleton session is live.
-    useEffect(() => {
-        if (!activeRecLecture) return;
-        if (recordingSessionService.getState().status !== 'idle') return;
-        const tick = () => {
-            setRecElapsedSec(
-                Math.max(
-                    0,
-                    Math.floor(
-                        (Date.now() - activeRecLecture.startedAtMs) / 1000,
-                    ),
-                ),
-            );
-        };
-        tick();
-        const id = setInterval(tick, 1000);
-        return () => clearInterval(id);
-    }, [activeRecLecture]);
 
     // Compute "L#" — 1-based index of the active recording within its
     // course's lecture list (sorted by created_at ASC). Re-loads when

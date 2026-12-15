@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useMemo, useEffect, useState } from "react";
 
 import H18DeepApp from "./components/h18/H18DeepApp";
 import LoginScreen from "./components/LoginScreen";
@@ -10,7 +10,6 @@ import ConfirmDialog from "./components/ConfirmDialog";
 import AIChatWindow from "./components/AIChatWindow";
 import type { RecoverableSession } from "./services/recordingRecoveryService";
 import { storageService } from "./services/storageService";
-import { authService } from "./services/authService";
 import { setupService } from "./services/setupService";
 import { toastService } from "./services/toastService";
 import { confirmService } from "./services/confirmService";
@@ -26,6 +25,18 @@ import { useAuth } from "./contexts/AuthContext";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type AppState = 'loading' | 'setup' | 'ready';
+const bootTime = Date.now();
+
+// A new lecture can be present in SQLite before the microphone starts or
+// the first PCM chunk is written. Only reconcile rows from an earlier run.
+export function isPriorSession(
+    lecture: { id: string; createdAt?: string },
+    current: RecordingSessionState,
+    startedAt = bootTime,
+): boolean {
+    if (lecture.id === current.lectureId) return false;
+    return !lecture.createdAt || Date.parse(lecture.createdAt) < startedAt;
+}
 
 /**
  * S1.10 — App close-request handler dependencies.
@@ -49,85 +60,65 @@ export interface CloseRequestDeps {
             variant?: 'default' | 'danger';
         }) => Promise<boolean>;
     };
-    toast: {
-        success: (message: string, detail?: string) => void;
-        warning: (message: string, detail?: string) => void;
-    };
-    win: {
-        close: () => Promise<void>;
-    };
-    /** Injected so tests don't actually wait the 600ms grace period. */
-    sleep: (ms: number) => Promise<void>;
+    toast: { warning: (message: string, detail?: string) => void };
+    win: { destroy: () => Promise<void> };
 }
 
-/**
- * V4 close flow (PHASE-7-PLAN §8.3).
- *
- *   - status idle/stopped/etc → 不 preventDefault, 直接放行
- *   - status recording/paused → confirm + preventDefault
- *       cancel → 不關
- *       OK → mustFinalizeSync → toast → window.close()
- *
- * The 600 ms `sleep` between toast and close gives the user a beat to
- * see the toast fire before the window disappears.
- *
- * TODO Sprint 2 S2.9: 把 SUMMARIZE_LECTURE / INDEX_LECTURE 任務寫進
- *   pending_actions 表，下次啟動 taskTrackerService 自動撈起來跑。目前
- *   mustFinalizeSync 只 drain 字幕跟存 lecture status='completed'，
- *   summary/index 不跑。
- */
-export async function handleCloseRequest(
-    event: { preventDefault: () => void },
-    deps: CloseRequestDeps,
-): Promise<void> {
-    const state = deps.recordingSession.getState();
-    const recording =
-        state.status === 'recording' || state.status === 'paused';
+/** The custom close button and the native close event share a single prompt
+ *  and a single save. destroy() avoids dispatching another close request. */
+export function createCloseRequestHandler(deps: CloseRequestDeps) {
+    let pending = false;
+    return async (event?: { preventDefault: () => void }): Promise<void> => {
+        // Tauri would otherwise destroy the window after this handler returns,
+        // even for a repeated request while the first one is still pending.
+        event?.preventDefault();
+        if (pending) return;
+        pending = true;
+        try {
+            const state = deps.recordingSession.getState();
+            if (state.status === 'stopping') {
+                deps.toast.warning('正在儲存錄音', '請等儲存完成後再關閉視窗。');
+                return;
+            }
+            if (state.status === 'recording' || state.status === 'paused') {
+                const elapsedMin = Math.max(1, Math.round(state.elapsed / 60));
+                const ok = await deps.confirm.ask({
+                    title: '正在錄音',
+                    message: `課堂錄音 (${elapsedMin} 分鐘) 仍在進行中。要結束並儲存嗎？`,
+                    confirmLabel: '儲存並關閉',
+                    cancelLabel: '取消',
+                    variant: 'danger',
+                });
+                if (!ok) return;
+                const current = deps.recordingSession.getState();
+                if (current.lectureId !== state.lectureId ||
+                    (current.status !== 'recording' && current.status !== 'paused')) return;
+                if (!await deps.recordingSession.mustFinalizeSync()) {
+                    deps.toast.warning('視窗仍開啟', '錄音未能完整儲存，請檢查錄音和字幕。');
+                    return;
+                }
+            } else if (state.stopPhase === 'failed') {
+                const ok = await deps.confirm.ask({
+                    title: '錄音未完整儲存',
+                    message: '關閉後可能遺失部分錄音或字幕。仍要關閉視窗嗎？',
+                    confirmLabel: '仍要關閉',
+                    cancelLabel: '取消',
+                    variant: 'danger',
+                });
+                if (!ok) return;
+            }
 
-    if (!recording) {
-        // Idle / stopping / stopped — nothing to save, let Tauri close
-        // the window normally.
-        return;
-    }
-
-    // Active recording: stop the OS-level close, ask the user, and only
-    // proceed (or not) based on their answer.
-    event.preventDefault();
-
-    const elapsedMin = Math.max(1, Math.round(state.elapsed / 60));
-    const ok = await deps.confirm.ask({
-        title: '正在錄音',
-        message: `課堂錄音 (${elapsedMin} 分鐘) 仍在進行中。要結束並儲存嗎？`,
-        confirmLabel: '結束並關閉',
-        cancelLabel: '取消',
-        variant: 'danger',
-    });
-
-    if (!ok) {
-        // Already preventDefault'd — just bail.
-        return;
-    }
-
-    // Best-effort drain. mustFinalizeSync swallows internal errors and
-    // returns a single bool so we don't have to second-guess what
-    // partially saved.
-    const success = await deps.recordingSession.mustFinalizeSync();
-
-    if (success) {
-        deps.toast.success(
-            '已儲存錄音',
-            '摘要與索引將於下次開啟時於背景生成。',
-        );
-    } else {
-        deps.toast.warning(
-            '部分儲存失敗',
-            '錄音已盡力保留，部分摘要 / 索引可能需手動重試。',
-        );
-    }
-
-    // Let the toast paint before the window evaporates.
-    await deps.sleep(600);
-    await deps.win.close();
+            // A new session may have started while awaiting a dialog or IPC.
+            const latest = deps.recordingSession.getState();
+            if (latest.status !== 'idle' && latest.status !== 'stopped') return;
+            await deps.win.destroy();
+        } catch (err) {
+            console.error('[App] Could not close window:', err);
+            deps.toast.warning('無法關閉視窗', '請確認錄音已儲存後再試。');
+        } finally {
+            pending = false;
+        }
+    };
 }
 
 /**
@@ -417,8 +408,8 @@ function App() {
   // CHAINED. If the app died mid-recording last session, there's a .pcm
   // file on disk and a DB row stuck at status='recording'. We populate
   // `recoverableSessions` state; `RecoveryPromptModal` renders a proper
-  // React UI when there are sessions to resolve. Cleanup of
-  // rows-without-pcm and pcm-without-rows happens silently.
+  // React UI when there are sessions to resolve. Unmatched audio
+  // is preserved because the recovery query only includes this user’s active rows.
   //
   // cp75.27 P1-F — the hard-delete sweep used to run on its own 5s
   // timer, racing the recovery scan. A lecture flagged for recovery at
@@ -429,45 +420,41 @@ function App() {
   // mark and lets any "interrupted recording" toast paint before the
   // GC toast lands on top.
   useEffect(() => {
-    if (appState !== 'ready') return;
+    setRecoverableSessions([]);
+    if (appState !== 'ready' || !user) return;
     let cancelled = false;
 
     const runRecoveryScan = async (): Promise<void> => {
       const { recordingRecoveryService } = await import('./services/recordingRecoveryService');
       const scan = await recordingRecoveryService.scan();
 
-      if (scan.recoverable.length > 0) {
-        setRecoverableSessions(scan.recoverable);
-      }
+      if (cancelled) return;
+      const prior = (lecture: { id: string; createdAt?: string }) =>
+        isPriorSession(lecture, recordingSessionService.getState());
+      const recoverable = scan.recoverable.filter(({ lecture }) => prior(lecture));
+      if (recoverable.length > 0) setRecoverableSessions(recoverable);
 
-      // Clean up any PCM orphans that have no lecture row — these are
-      // dead weight and the user has nothing to recover to.
-      for (const pcm of scan.pcmOrphansWithoutLecture) {
-        try {
-          await recordingRecoveryService.discardOrphanPcm(pcm.lectureId);
-        } catch (err) {
-          console.warn(`[App] Failed to clean orphan PCM ${pcm.lectureId}:`, err);
-        }
-      }
-
-      // And clean up lecture rows whose audio was never written to
+      // Clean up lecture rows whose audio was never written to
       // disk at all (pre-v0.5.2 sessions, or recordings that crashed
       // before the first 5s flush): flip them to 'completed' silently
       // rather than showing a "recover nothing" dialog.
+      const interrupted = [];
       for (const lec of scan.lectureOrphansWithoutPcm) {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
-          // cp75.34 — userId required by the now-gated update_lecture_status.
-          const { authService } = await import('./services/authService');
-          const userId = authService.getUser()?.username || 'default_user';
+          const userId = user.username;
+          if (cancelled) return;
+          if (!prior(lec)) continue;
           await invoke('update_lecture_status', { id: lec.id, status: 'completed', userId });
+          interrupted.push(lec);
           console.log(`[App] Flipped zombie lecture ${lec.id} to completed (no audio on disk)`);
         } catch (err) {
           console.warn(`[App] Failed to reconcile zombie lecture ${lec.id}:`, err);
         }
       }
 
-      const interruptedNotice = buildInterruptedRecordingNotice(scan.lectureOrphansWithoutPcm);
+      if (cancelled) return;
+      const interruptedNotice = buildInterruptedRecordingNotice(interrupted);
       if (interruptedNotice) {
         toastService.show({
           ...interruptedNotice,
@@ -490,8 +477,7 @@ function App() {
             userId,
           });
         },
-        getUserId: () =>
-          authService.getUser()?.username || 'default_user',
+        getUserId: () => user.username,
         toast: { info: toastService.info.bind(toastService) },
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         isCancelled: () => cancelled,
@@ -501,7 +487,7 @@ function App() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [appState]);
+  }, [appState, user]);
 
   // S2.9 — restore persisted LLM tasks (summarize / index) from localStorage
   // on launch. If the previous session was killed mid-flight, this puts a
@@ -543,92 +529,32 @@ function App() {
 
   }, [appState]);
 
-  // S1.10 — Tauri close-request flow (V4). 錄音中按 ✕ 不能直接關，
-  // 否則使用者會丟掉 in-flight 字幕跟還沒 commit 的 lecture row。掛
-  // onCloseRequested 一個 listener，狀態是 recording / paused 才彈
-  // confirm；其餘狀態保持 OS 預設（直接關）。確認後跑 mustFinalizeSync
-  // 把字幕跟 lecture row drain 進 DB，再手動 win.close()。
-  //
-  // 等 appState 'ready' + user 是因為 setup / login 階段沒人有錄音，
-  // 也避免 setup 流程被 confirm dialog 卡住。
+  const requestClose = useMemo(() => createCloseRequestHandler({
+    recordingSession: recordingSessionService,
+    confirm: confirmService,
+    toast: toastService,
+    win: { destroy: () => getCurrentWindow().destroy() },
+  }), []);
+
   useEffect(() => {
     if (appState !== 'ready' || !user) return;
 
-    let unlisten: (() => void) | null = null;
+    let unlisten: (() => void) | undefined;
     let cancelled = false;
-
     (async () => {
       try {
-        const win = getCurrentWindow();
-        unlisten = await win.onCloseRequested((event) =>
-          handleCloseRequest(event, {
-            recordingSession: {
-              getState: () => recordingSessionService.getState(),
-              mustFinalizeSync: () =>
-                recordingSessionService.mustFinalizeSync(),
-            },
-            confirm: {
-              ask: (req) => confirmService.ask(req),
-            },
-            toast: {
-              success: (message, detail) => toastService.success(message, detail),
-              warning: (message, detail) => toastService.warning(message, detail),
-            },
-            win: {
-              close: () => win.close(),
-            },
-            sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-          }),
-        );
-        // If we already unmounted while awaiting, drop the listener now.
-        if (cancelled) {
-          unlisten?.();
-          unlisten = null;
-        }
+        const dispose = await getCurrentWindow().onCloseRequested(requestClose);
+        if (cancelled) dispose();
+        else unlisten = dispose;
       } catch (err) {
-        console.warn('[App] onCloseRequested wire-up failed (non-fatal):', err);
+        console.warn('[App] onCloseRequested wire-up failed:', err);
       }
     })();
-
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [appState, user]);
-
-  // Issue #178 — the custom traffic-light close button does not go through
-  // the OS window manager, so it must explicitly run the same recording-safe
-  // lifecycle as the Tauri close-request listener. For idle state we destroy
-  // the window directly because renderer-initiated `close()` is observable in
-  // Linux app-backed smoke as a no-op while WM_DELETE works.
-  const handleWindowControlClose = useCallback(async () => {
-    if (appState !== 'ready' || !user) return;
-    const win = getCurrentWindow();
-    const state = recordingSessionService.getState();
-    const recording = state.status === 'recording' || state.status === 'paused';
-
-    if (!recording) {
-      await win.destroy();
-      return;
-    }
-
-    await handleCloseRequest(
-      { preventDefault: () => undefined },
-      {
-        recordingSession: {
-          getState: () => recordingSessionService.getState(),
-          mustFinalizeSync: () => recordingSessionService.mustFinalizeSync(),
-        },
-        confirm: { ask: (req) => confirmService.ask(req) },
-        toast: {
-          success: (message, detail) => toastService.success(message, detail),
-          warning: (message, detail) => toastService.warning(message, detail),
-        },
-        win: { close: () => win.destroy() },
-        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-      },
-    );
-  }, [appState, user]);
+  }, [appState, user, requestClose]);
 
   const handleSetupComplete = () => {
     setAppState('ready');
@@ -658,7 +584,7 @@ function App() {
 
   return (
     <ErrorBoundary>
-      <H18DeepApp onRequestClose={handleWindowControlClose} />
+      <H18DeepApp onRequestClose={() => void requestClose()} />
       <RecoveryPromptModal
         sessions={recoverableSessions}
         onSessionResolved={(id) =>
