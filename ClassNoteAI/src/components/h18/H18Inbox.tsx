@@ -21,6 +21,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Inbox } from 'lucide-react';
 import type { Course } from '../../types';
+import { calendarDate } from '../../utils/calendarDate';
 import {
     useAggregatedCanvasInbox,
     type InboxItem,
@@ -115,10 +116,10 @@ function findNextClass(courses: Course[]): NextClassInfo | null {
         const parsed = parseClassTime(t);
         if (!parsed) continue;
         const startBound = c.syllabus_info?.start_date
-            ? new Date(c.syllabus_info.start_date)
+            ? calendarDate(c.syllabus_info.start_date)
             : null;
         const endBound = c.syllabus_info?.end_date
-            ? new Date(c.syllabus_info.end_date)
+            ? calendarDate(c.syllabus_info.end_date)
             : null;
         const cur = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         for (let i = 0; i < 14; i++) {
@@ -238,13 +239,13 @@ const FILTER_DEFS: FilterDef[] = [
         key: 'snoozed',
         label: '已推遲',
         emptyTitle: '沒有已推遲項目',
-        emptyHint: '對某條 row 按 ⏰ 推遲後會出現在這裡。',
+        emptyHint: '在待辦項目按「推遲」後，就會顯示在這裡。',
     },
     {
         key: 'done',
         label: '已完成',
         emptyTitle: '沒有已完成項目',
-        emptyHint: '對某條 row 按 ✓ 完成後會出現在這裡。',
+        emptyHint: '標記為完成的項目會顯示在這裡。'
     },
 ];
 
@@ -302,7 +303,7 @@ export default function H18Inbox({
         };
     }, []);
 
-    const nextClass = useMemo(() => findNextClass(courses), [courses]);
+    const nextClass = useMemo(() => findNextClass(courses), [courses, stateTick]);
 
     /* Resolve effective state for every item; recomputed when items
      * change OR stateTick fires (state event / 60s lazy expiry). */

@@ -26,6 +26,11 @@
     padding: 8px 14px;
 }
 
+.windowsBar {
+    padding-block: 0;
+    padding-right: 0;
+}
+
 .left {
     display: flex;
     align-items: center;
@@ -274,4 +279,27 @@
     background: var(--h18-surface2);
     color: var(--h18-text);
     border-color: var(--h18-border-soft);
+}
+
+/* Reserve room for window actions and the live recording timer at higher
+ * display scaling. Compact secondary labels before shrinking controls. */
+@media (max-width: 1140px) {
+    .meta, .metaDivider { display: none; }
+    .left, .right { gap: 8px; }
+}
+
+@media (max-width: 900px) {
+    .search {
+        min-width: 28px;
+        padding: 0;
+        justify-content: center;
+    }
+    .searchPlaceholder, .searchKbd { display: none; }
+    .searchIcon { font-size: 18px; }
+}
+
+@media (max-width: 690px) {
+    .brand, .recIslandLec, .recIslandShort { display: none; }
+    .bar { padding-left: 8px; }
+    .left, .right { gap: 4px; }
 }

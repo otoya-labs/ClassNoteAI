@@ -12,6 +12,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from './authService';
+import { embeddingService } from './embeddingService';
 import { TextChunk } from './chunkingService';
 
 export interface EmbeddingRecord {
@@ -22,6 +23,8 @@ export interface EmbeddingRecord {
     sourceType: 'pdf' | 'transcript';
     position: number;
     pageNumber?: number;
+    /** Added at retrieval time for course-wide citations, never persisted. */
+    lectureTitle?: string;
     createdAt: string;
 }
 
@@ -238,6 +241,9 @@ class EmbeddingStorageService {
         topK = 5,
         preferredPage?: number
     ): Promise<SearchResult[]> {
+        // On a fresh launch there may be an index on disk but no encoder
+        // in memory. Search must not start a download just to read it.
+        await embeddingService.ensureLoaded({ allowDownload: false });
         const hits = await invoke<BackendSearchHit[]>('semantic_search_lecture', {
             lectureId,
             query,
@@ -259,6 +265,7 @@ class EmbeddingStorageService {
         topK = 5
     ): Promise<SearchResult[]> {
         const userId = authService.getUser()?.username || 'default_user';
+        await embeddingService.ensureLoaded({ allowDownload: false });
         const hits = await invoke<BackendSearchHit[]>('semantic_search_course', {
             courseId,
             userId,

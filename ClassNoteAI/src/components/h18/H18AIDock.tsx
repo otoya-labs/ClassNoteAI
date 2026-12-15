@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { isMac } from '../../utils/platform';
 import { useAIHistory, type AIMsg, type AIContext } from './useAIHistory';
 import s from './H18AIDock.module.css';
 
@@ -34,10 +35,12 @@ export default function H18AIDock({
     contextHint,
     aiContext,
 }: H18AIDockProps) {
-    const { msgs, streaming, send } = useAIHistory();
+    const { msgs, streaming, send, scopeKey } = useAIHistory(aiContext);
     const [input, setInput] = useState('');
     const inputRef = useRef<HTMLInputElement | null>(null);
     const bodyRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => { setInput(''); }, [scopeKey]);
 
     useEffect(() => {
         if (open && inputRef.current) {
@@ -73,9 +76,9 @@ export default function H18AIDock({
                 <div className={s.head}>
                     <span className={s.headIcon} aria-hidden>✦</span>
                     <span className={s.headTitle}>AI 助教</span>
-                    {contextHint && (
-                        <span className={s.contextPill}>{contextHint}</span>
-                    )}
+                    <span className={s.contextPill}>
+                        {aiContext?.label || contextHint || (aiContext?.kind === 'lecture' ? '目前課堂' : aiContext?.kind === 'course' ? '目前課程' : '全域對話')}
+                    </span>
                     <div style={{ flex: 1 }} />
                     <button
                         type="button"
@@ -125,7 +128,7 @@ export default function H18AIDock({
                             value={input}
                             onChange={(e) => setInput(e.target.value)}
                             onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.shiftKey) {
+                                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                                     e.preventDefault();
                                     handleSend();
                                 }
@@ -133,7 +136,7 @@ export default function H18AIDock({
                             placeholder="問任何問題，或貼上關鍵字…"
                             className={s.input}
                         />
-                        <span className={s.inputKbd}>↵</span>
+                        <span className={s.inputKbd}>{isMac() ? 'Return' : 'Enter'}</span>
                     </div>
                     <button
                         type="button"

@@ -10,7 +10,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { storageService } from '../../services/storageService';
+import { isMac } from '../../utils/platform';
 import { useAIHistory, type AIMsg, type AIContext } from './useAIHistory';
 import { keymapService } from '../../services/keymapService';
 import { SHORTCUTS_CHANGE_EVENT } from '../../services/__contracts__/keymapService.contract';
@@ -24,26 +24,13 @@ export interface H18AIPageProps {
 }
 
 export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
-    const { msgs, streaming, send, clear } = useAIHistory();
+    const { msgs, streaming, send, clear, scopeKey } = useAIHistory(aiContext);
     const [input, setInput] = useState('');
-    const [lectureCount, setLectureCount] = useState(0);
+    const scope = aiContext?.kind === 'lecture' ? '課堂對話' : aiContext?.kind === 'course' ? '課程對話' : '全域對話';
     const inputRef = useRef<HTMLInputElement | null>(null);
     const bodyRef = useRef<HTMLDivElement | null>(null);
 
-    useEffect(() => {
-        let cancelled = false;
-        storageService
-            .listLectures()
-            .then((list) => {
-                if (!cancelled) setLectureCount(list.length);
-            })
-            .catch(() => {
-                /* swallow */
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, []);
+    useEffect(() => { setInput(''); }, [scopeKey]);
 
     useEffect(() => {
         const t = setTimeout(() => inputRef.current?.focus(), 80);
@@ -80,19 +67,19 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
 
     return (
         <div className={s.page}>
-            {/* Sidebar — sessions list (single default for now) */}
+            {/* Sidebar — summary of the current conversation */}
             <div className={s.sidebar}>
                 <button type="button" onClick={onBack} className={s.backBtn}>
                     ← 返回
                 </button>
-                <div className={s.sectionHead}>最近對話</div>
-                <button type="button" className={`${s.session} ${s.sessionActive}`}>
+                <div className={s.sectionHead}>目前對話</div>
+                <div className={`${s.session} ${s.sessionActive}`} style={{ cursor: 'default' }}>
                     <div className={s.sessionTitle}>{firstUserText}</div>
                     <div className={s.sessionPreview}>
                         {streaming ? '回覆中…' : userMsgCount > 0 ? `${userMsgCount} 個提問` : '空'}
                     </div>
-                    <div className={s.sessionMeta}>進行中</div>
-                </button>
+                    <div className={s.sessionMeta}>{scope}</div>
+                </div>
                 <button
                     type="button"
                     onClick={async () => {
@@ -103,7 +90,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                             const ok = await confirmService.ask({
                                 title: '清空目前對話？',
                                 message:
-                                    `AIPage 跟 ${aiDockLabel} 浮動 dock 共用同一條 history。\n清空後無法復原（多 session 還沒做）。`,
+                                    `這也會清除 ${aiDockLabel} 浮動視窗中的同一段對話。清空後無法復原。`,
                                 confirmLabel: '清空並開始新對話',
                                 variant: 'danger',
                             });
@@ -113,7 +100,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                         setInput('');
                     }}
                     className={s.newBtn}
-                    title="開始新對話 (清空 history)"
+                    title="清空目前對話並重新開始"
                 >
                     + 新對話
                 </button>
@@ -126,10 +113,10 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                     <div>
                         <div className={s.headTitle}>AI 助教</div>
                         <div className={s.headSub}>
-                            全域對話 · {userMsgCount} 個提問
+                            {scope} · {userMsgCount} 個提問
                         </div>
                     </div>
-                    <span className={s.headBadge}>覆蓋 {lectureCount} 份筆記</span>
+                    {aiContext?.label && <span className={s.headBadge}>{aiContext.label}</span>}
                 </div>
 
                 <div className={s.body} ref={bodyRef}>
@@ -152,7 +139,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                             value={input}
                             onChange={(e) => setInput(e.target.value)}
                             onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.shiftKey) {
+                                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                                     e.preventDefault();
                                     handleSend();
                                 }
@@ -160,7 +147,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                             placeholder="問 AI 任何問題…"
                             className={s.input}
                         />
-                        <span className={s.inputKbd}>⌘↵</span>
+                        <span className={s.inputKbd}>{isMac() ? 'Return' : 'Enter'}</span>
                     </div>
                     <button
                         type="button"
@@ -193,6 +180,7 @@ function Bubble({ m }: { m: AIMsg }) {
                 </span>
             )}
             {m.text}
+            {m.cites?.length ? <div className={s.msgHint}>參考資料 · {m.cites.map(c => c.l).join('、')}</div> : null}
         </div>
     );
 }

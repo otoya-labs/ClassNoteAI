@@ -206,16 +206,12 @@ class TranscriptionService {
     this.unsubscribe = null;
   }
 
-  /**
-   * Pause/resume the audio stream. Parakeet idles on no input, so
-   * "pause" just means "drop incoming chunks until resume()". Crucially
-   * we keep the engine session alive — the previous implementation
-   * cleared `active`, which made the next `addAudioChunk` after pause
-   * trigger a fresh `start()` while the backend session was still open,
-   * losing both the in-flight session and the chunk that triggered it.
-   */
+  // Close the current utterance without ending the lecture or resetting
+  // translations. The ASR queue orders this before resumed chunks or stop.
   pause(): void {
+    if (this.paused) return;
     this.paused = true;
+    if (this.active) void asrPipeline.pause();
   }
 
   resume(): void {

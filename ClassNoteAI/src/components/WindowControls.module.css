@@ -73,3 +73,53 @@
 .btnMax .glyph {
   stroke: #0c4a1a;
 }
+
+.firstRun {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  padding-left: 14px;
+  height: 32px;
+}
+
+.firstRun .windows { margin-left: auto; }
+
+.windows {
+  display: flex;
+  flex: none;
+  align-self: stretch;
+  margin-left: 10px;
+}
+
+.caption {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--h18-text);
+  transition: background 80ms, color 80ms;
+}
+
+.caption svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.caption:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+
+.caption:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+.caption:active { background: color-mix(in srgb, currentColor 15%, transparent); }
+.captionClose:hover { background: #c42b1c; color: white; }
+.captionClose:active { background: #ab2417; color: white; }

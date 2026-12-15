@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Bot, Send, X, Loader2, Minus, Maximize2, Database, Zap, Plus, History, Trash2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { authService } from '../services/authService';
+import { requireAIContextAccess } from './h18/aiContextDerivation';
 import { ragService, IndexingProgress } from '../services/ragService';
 import { chatSessionService, ChatSession, ChatMessage } from '../services/chatSessionService';
 import { chatStream as llmChatStream, usageTracker } from '../services/llm';
@@ -37,7 +39,20 @@ const DEFAULT_HEIGHT = 480;
 const MIN_WIDTH = 280;
 const MIN_HEIGHT = 300;
 
-export default function AIChatPanel({
+function subscribeAccount(notify: () => void) {
+    return authService.subscribe(notify);
+}
+
+// A detached window gets its lecture ID from a URL. Never trust that ID
+// without checking the lecture and course against the signed-in account.
+export default function AIChatPanel(props: AIChatPanelProps) {
+    const owner = React.useSyncExternalStore(subscribeAccount, () => authService.getUserIdSegment());
+    if (!props.isOpen) return null;
+    return <LectureChatPanel key={JSON.stringify([owner, props.lectureId])} {...props} owner={owner} />;
+}
+
+function LectureChatPanel({
+    owner,
     lectureId,
     isOpen,
     onClose,
@@ -46,10 +61,14 @@ export default function AIChatPanel({
     onNavigateToPage,
     onIndexRebuilt,
     displayMode = 'floating',
-}: AIChatPanelProps) {
+}: AIChatPanelProps & { owner: string }) {
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [input, setInput] = useState('');
     const [isLoading, setIsLoading] = useState(false);
+    const [ready, setReady] = useState(false);
+    const [error, setError] = useState('');
+    const busy = useRef(false);
+    const active = useRef<AbortController | null>(null);
     const [isMinimized, setIsMinimized] = useState(false);
     const [useRAG, setUseRAG] = useState(true);
     const [isIndexing, setIsIndexing] = useState(false);
@@ -71,13 +90,23 @@ export default function AIChatPanel({
     const dragRef = useRef({ isDragging: false, startX: 0, startY: 0, startPosX: 0, startPosY: 0 });
     const resizeRef = useRef({ isResizing: false, startX: 0, startY: 0, startWidth: 0, startHeight: 0 });
 
-    // 載入對話歷史和檢查索引狀態
+    // A key change discards drafts and state synchronously. Ignore pending
+    // requests from the previous lecture, including reads during startup.
     useEffect(() => {
-        if (isOpen && lectureId) {
-            loadChatHistory();
-            checkIndexStatus();
-        }
-    }, [isOpen, lectureId]);
+        const controller = new AbortController();
+        active.current = controller;
+        void (async () => {
+            try {
+                await requireAIContextAccess({ kind: 'lecture', lectureId }, owner);
+                if (controller.signal.aborted) return;
+                await Promise.all([loadChatHistory(), checkIndexStatus()]);
+                if (!controller.signal.aborted) setReady(true);
+            } catch (err) {
+                if (!controller.signal.aborted) setError(String(err));
+            }
+        })();
+        return () => controller.abort();
+    }, [lectureId, owner]);
 
     // 檢查是否有 RAG 索引，沒有則自動建立
     const checkIndexStatus = async () => {
@@ -86,7 +115,7 @@ export default function AIChatPanel({
             setHasIndex(indexed);
 
             // 如果沒有索引且有內容可索引，自動建立
-            if (!indexed && (context?.pdfText || context?.transcriptText)) {
+            if (!indexed && !active.current?.signal.aborted && (context?.pdfData || context?.pdfText || context?.transcriptText)) {
                 console.log('[AIChatPanel] 未檢測到索引，自動開始建立...');
                 await buildIndex();
             }
@@ -101,10 +130,11 @@ export default function AIChatPanel({
 
         setIsIndexing(true);
         try {
+            let result;
             if (context?.pdfData) {
                 // 使用 DeepSeek-OCR 模式識別 PDF
                 console.log(`[AIChatPanel] 使用 OCR 模式建立索引 (強制刷新: ${forceRefresh})`);
-                await ragService.indexLectureWithOCR(
+                result = await ragService.indexLectureWithOCR(
                     lectureId,
                     context.pdfData,
                     context?.transcriptText || null,
@@ -114,20 +144,23 @@ export default function AIChatPanel({
             } else if (context?.pdfText || context?.transcriptText) {
                 // 無 PDF 時使用文本模式 (僅錄音轉錄)
                 console.log('[AIChatPanel] 使用文本模式建立索引 (無 PDF)');
-                await ragService.indexLecture(
+                result = await ragService.indexLecture(
                     lectureId,
                     context?.pdfText || null,
                     context?.transcriptText || null,
                     (progress) => setIndexingProgress(progress)
                 );
             }
+            if (!result?.success || !result.chunksCount) throw new Error('找不到可建立索引的課堂資料。');
+            if (active.current?.signal.aborted) return;
             setHasIndex(true);
+            setError('');
             setIndexingProgress(null);
             // Tell the parent so Auto-Follow can re-hydrate page
             // embeddings from the fresh SQLite rows.
             onIndexRebuilt?.();
         } catch (error) {
-            console.error('[AIChatPanel] 建立索引失敗:', error);
+            setError('建立索引失敗：' + String(error));
         } finally {
             setIsIndexing(false);
         }
@@ -203,93 +236,76 @@ export default function AIChatPanel({
     };
 
     const loadChatHistory = async () => {
-        try {
-            const allSessions = await chatSessionService.getSessionsByLecture(lectureId);
-            setSessions(allSessions);
-
-            // Priority order for "which session to open by default":
-            //   1. A session whose lectureId matches this panel's prop.
-            //   2. As a fallback, the most-recent global (null lectureId)
-            //      session that was updated within the last 24h. This
-            //      catches sessions that got saved as global due to an
-            //      FK mismatch in createSession (see note there). If the
-            //      user's intent was to chat about this lecture but the
-            //      session ended up global for DB reasons, treat it as
-            //      theirs rather than showing an empty panel.
-            //   3. Otherwise: start with no session (user's first chat).
-            let lectureSession = allSessions.find(s => s.lectureId === lectureId);
-            if (!lectureSession) {
-                const ONE_DAY = 24 * 60 * 60 * 1000;
-                const cutoff = Date.now() - ONE_DAY;
-                lectureSession = allSessions.find(
-                    (s) => s.lectureId === null && new Date(s.updatedAt).getTime() > cutoff
-                );
-            }
-            if (lectureSession) {
-                setCurrentSession(lectureSession);
-                setMessages(lectureSession.messages);
-            } else {
-                setCurrentSession(null);
-                setMessages([]);
-            }
-        } catch (error) {
-            console.error('[AIChatPanel] 載入對話歷史失敗:', error);
-        }
+        const available = await chatSessionService.getSessionsByLecture(lectureId);
+        const local = available.filter(session => session.lectureId === lectureId);
+        setSessions(local);
+        setCurrentSession(local[0] ?? null);
+        setMessages(local[0]?.messages ?? []);
     };
 
     const createNewSession = async () => {
-        const session = await chatSessionService.createSession(lectureId);
-        setCurrentSession(session);
-        setMessages([]);
-        setSessions(prev => [session, ...prev]);
-        setShowSessions(false);
+        if (!ready || busy.current) return;
+        busy.current = true;
+        setIsLoading(true);
+        try {
+            const session = await chatSessionService.createSession(lectureId);
+            setCurrentSession(session);
+            setMessages([]);
+            setSessions(prev => [session, ...prev]);
+            setShowSessions(false);
+            setError('');
+        } catch (err) {
+            setError('建立對話失敗：' + String(err));
+        } finally {
+            busy.current = false;
+            setIsLoading(false);
+        }
     };
 
     const switchSession = (session: ChatSession) => {
+        if (busy.current || session.lectureId !== lectureId) return;
         setCurrentSession(session);
         setMessages(session.messages);
+        setInput('');
+        setError('');
         setShowSessions(false);
     };
 
     const deleteSession = async (sessionId: string) => {
-        await chatSessionService.deleteSession(sessionId);
-        setSessions(prev => prev.filter(s => s.id !== sessionId));
-        if (currentSession?.id === sessionId) {
-            setCurrentSession(null);
-            setMessages([]);
+        if (busy.current) return;
+        busy.current = true;
+        setIsLoading(true);
+        try {
+            await chatSessionService.deleteSession(sessionId);
+            setSessions(prev => prev.filter(s => s.id !== sessionId));
+            if (currentSession?.id === sessionId) {
+                setCurrentSession(null);
+                setMessages([]);
+            }
+        } catch (err) {
+            setError('刪除對話失敗：' + String(err));
+        } finally {
+            busy.current = false;
+            setIsLoading(false);
         }
     };
 
     const handleSend = async () => {
-        if (!input.trim() || isLoading) return;
-
-        // 自動創建 session (如果沒有)
-        let session = currentSession;
-        if (!session) {
-            session = await chatSessionService.createSession(lectureId);
-            setCurrentSession(session);
-            setSessions(prev => [session!, ...prev]);
-        }
-
+        const question = input.trim();
+        const signal = active.current?.signal;
+        if (!question || busy.current || !ready || !signal || signal.aborted) return;
+        busy.current = true;
+        setIsLoading(true);
+        setShowSessions(false);
+        setError('');
+        const cancelled = () => signal.aborted || owner !== authService.getUserIdSegment();
         const userMessage: ChatMessage = {
             id: crypto.randomUUID(),
             role: 'user',
-            content: input.trim(),
+            content: question,
             timestamp: new Date().toISOString(),
         };
 
-        // 保存用戶消息
-        await chatSessionService.addMessage(session.id, userMessage);
-
-        const updatedMessages = [...messages, userMessage];
-        setMessages(updatedMessages);
-        setInput('');
-        setIsLoading(true);
-
-        // Pre-create the assistant message with empty content, append it
-        // to the UI immediately, then stream deltas into its `content`.
-        // Keeping a stable id lets us target the same message on each
-        // delta without re-rendering the whole list.
         const assistantId = crypto.randomUUID();
         const assistantBase: ChatMessage = {
             id: assistantId,
@@ -297,22 +313,51 @@ export default function AIChatPanel({
             content: '',
             timestamp: new Date().toISOString(),
         };
-        setMessages([...updatedMessages, assistantBase]);
 
         let finalContent = '';
         let finalSources: ChatMessage['sources'] = undefined;
 
+        let savedQuestion = false;
+        let savingReply = false;
         try {
+            await requireAIContextAccess({ kind: 'lecture', lectureId }, owner);
+            if (cancelled()) return;
+            const session = currentSession ?? await chatSessionService.createSession(lectureId);
+            if (cancelled()) return;
+            if (session.lectureId !== lectureId) throw new Error('對話與目前課堂不符。');
+            if (!currentSession) {
+                setCurrentSession(session);
+                setSessions(prev => [session, ...prev]);
+            }
+            await chatSessionService.addMessage(session.id, userMessage);
+            if (cancelled()) return;
+            savedQuestion = true;
+            setInput('');
+            const updated = [...messages, userMessage];
+            setMessages([...updated, assistantBase]);
+            const updateSession = (turns: ChatMessage[]) => setSessions(prev =>
+                prev.map(s => s.id === session.id ? { ...s, messages: turns } : s)
+            );
+            updateSession(updated);
             const chatHistory = await chatSessionService.getHistoryForLLM(session.id);
+            if (cancelled()) return;
+            const last = chatHistory[chatHistory.length - 1];
+            // The SQL history already includes this turn. RAG appends the
+            // question itself, so supply only the preceding history.
+            const prior = last?.role === 'user' && last.content === question ? chatHistory.slice(0, -1) : chatHistory;
+            const summary = prior.find(m => m.role === 'system')?.content;
+            const prompt = '你是一個專業的課程助教，請以繁體中文回答。' + (summary ? '\n' + summary : '');
+            const turns = prior.filter(m => m.role === 'user' || m.role === 'assistant') as Array<{ role: 'user' | 'assistant'; content: string }>;
 
             if (useRAG && hasIndex) {
                 console.log(`[AIChatPanel] 使用 RAG 模式 (當前頁:${currentPage || 'N/A'}, 歷史:${chatHistory.length}條)`);
-                for await (const ev of ragService.chatStream(input.trim(), lectureId, {
+                for await (const ev of ragService.chatStream(question, lectureId, {
                     topK: 5,
-                    systemPrompt: '你是一個專業的課程助教，幫助學生理解課程內容。請用繁體中文回答。',
+                    systemPrompt: prompt,
                     currentPage,
-                    chatHistory: chatHistory.filter(m => m.role !== 'system') as Array<{ role: 'user' | 'assistant'; content: string }>,
+                    chatHistory: turns,
                 })) {
+                    if (cancelled()) return;
                     if (ev.type === 'sources') {
                         finalSources = ev.sources.map(s => ({
                             text: s.chunk.chunkText.slice(0, 100) + '...',
@@ -332,7 +377,7 @@ export default function AIChatPanel({
                 }
             } else {
                 console.log('[AIChatPanel] 使用傳統模式');
-                let systemPrompt = '你是一個專業的課程助教，幫助學生理解課程內容。請用繁體中文回答。';
+                let systemPrompt = prompt;
                 if (context?.pdfText || context?.transcriptText) {
                     systemPrompt += '\n\n以下是課程相關內容供參考：\n';
                     if (context.pdfText) {
@@ -345,11 +390,10 @@ export default function AIChatPanel({
 
                 for await (const delta of llmChatStream([
                     { role: 'system', content: systemPrompt },
-                    ...chatHistory.map((m: { role: string; content: string }) => ({
-                        role: m.role as 'user' | 'assistant' | 'system',
-                        content: m.content,
-                    })),
-                ])) {
+                    ...turns,
+                    { role: 'user', content: question },
+                ], { signal })) {
+                    if (cancelled()) return;
                     if (delta) {
                         finalContent += delta;
                         setMessages(prev => prev.map(m =>
@@ -359,6 +403,8 @@ export default function AIChatPanel({
                 }
             }
 
+            if (cancelled()) return;
+            if (!finalContent.trim()) throw new Error('模型沒有回傳文字，請稍後再試。');
             // Read 'chatStream' first because streaming is the default
             // path now. 'chat' fallback covers legacy non-streaming
             // callers. NEVER read 'translate' here -- that's the tiny
@@ -374,25 +420,24 @@ export default function AIChatPanel({
                 usage,
             };
             setMessages(prev => prev.map(m => (m.id === assistantId ? assistantMessage : m)));
+            updateSession([...updated, assistantMessage]);
+            savingReply = true;
             await chatSessionService.addMessage(session.id, assistantMessage);
-        } catch (error) {
-            console.error('[AIChatPanel] 生成回答失敗:', error);
-            // Replace the in-flight placeholder rather than appending a
-            // new message — otherwise the user sees the empty skeleton
-            // next to the error, which looks like two replies.
-            const errorMessage: ChatMessage = {
-                ...assistantBase,
-                content: `抱歉，生成回答時發生錯誤：${error instanceof Error ? error.message : String(error)}`,
-            };
-            setMessages(prev => prev.map(m => (m.id === assistantId ? errorMessage : m)));
-            await chatSessionService.addMessage(session.id, errorMessage);
+        } catch (err) {
+            if (cancelled()) return;
+            const reason = savingReply ? '回答未儲存' : savedQuestion ? '回覆中斷' : '問題未儲存';
+            setError(reason + '：' + (err instanceof Error ? err.message : String(err)));
+            // Preserve partial text in the current view. Never store
+            // transport errors as assistant responses in future prompts.
+            if (!finalContent) setMessages(prev => prev.filter(m => m.id !== assistantId));
         } finally {
+            busy.current = false;
             setIsLoading(false);
         }
     };
 
     const handleKeyPress = (e: React.KeyboardEvent) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             handleSend();
         }
@@ -443,6 +488,7 @@ export default function AIChatPanel({
                 </div>
                 <div className={s.headerActions}>
                     <button
+                        disabled={isLoading || !ready}
                         onClick={createNewSession}
                         className={s.iconBtn}
                         title="新對話"
@@ -450,6 +496,7 @@ export default function AIChatPanel({
                         <Plus className="w-3 h-3" />
                     </button>
                     <button
+                        disabled={isLoading || !ready}
                         onClick={() => setShowSessions(!showSessions)}
                         className={`${s.iconBtn} ${showSessions ? s.iconBtnActive : ''}`}
                         title="對話歷史"
@@ -650,6 +697,7 @@ export default function AIChatPanel({
                         <div ref={messagesEndRef} />
                     </div>
 
+                    {error && <div role="alert" className="p-2 text-sm text-red-600">{error}</div>}
                     {/* Input */}
                     <div className="p-2 border-t border-gray-200 dark:border-gray-700">
                         <div className="flex gap-2">
@@ -657,14 +705,15 @@ export default function AIChatPanel({
                                 type="text"
                                 value={input}
                                 onChange={(e) => setInput(e.target.value)}
-                                onKeyPress={handleKeyPress}
+                                onKeyDown={handleKeyPress}
                                 placeholder="輸入問題..."
-                                disabled={isLoading}
+                                disabled={isLoading || !ready}
                                 className="flex-1 px-3 py-2 text-sm bg-gray-100 dark:bg-slate-700 border-0 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none disabled:opacity-50"
                             />
                             <button
                                 onClick={handleSend}
-                                disabled={!input.trim() || isLoading}
+                                aria-label="送出"
+                                disabled={!input.trim() || isLoading || !ready}
                                 className="px-3 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition-colors disabled:opacity-50"
                             >
                                 <Send className="w-4 h-4" />

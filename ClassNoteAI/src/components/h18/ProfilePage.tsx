@@ -10,7 +10,7 @@
  *
  * Sub-panes:
  *  - overview     · 學習總覽 + 登出 (real wire)
- *  - transcribe   · 本地轉錄 (Parakeet) 設定 (留白)
+ *  - transcribe   · 本地轉錄 (Nemotron) 模型管理
  *  - translate    · 翻譯 (Gemma / Google / CT2) (留白)
  *  - cloud        · 雲端 LLM provider (留白)
  *  - appearance   · 介面與顯示 (theme / 主頁佈局) (theme 接 toggleTheme)
@@ -71,10 +71,10 @@ const PERSONAL: NavItem[] = [
 ];
 
 const SETTINGS: NavItem[] = [
-    { id: 'transcribe', label: '本地轉錄', hint: 'Parakeet · GPU' },
+    { id: 'transcribe', label: '本地轉錄', hint: 'Nemotron · 英語' },
     { id: 'translate', label: '翻譯', hint: 'Gemma · Google' },
     { id: 'cloud', label: '雲端 AI 助理', hint: '摘要 · Q&A · OCR' },
-    { id: 'appearance', label: '介面與顯示', hint: 'AI · 版面' },
+    { id: 'appearance', label: '介面與顯示', hint: '主題 · 版面' },
     { id: 'audio', label: '音訊與字幕', hint: '麥克風 · 字幕' },
     { id: 'keyboard', label: '鍵盤', hint: '快捷鍵綁定' },
     { id: 'integrations', label: '整合', hint: 'Canvas · LMS RSS' },

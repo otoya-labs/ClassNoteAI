@@ -2,7 +2,7 @@
  * SearchOverlay · v0.7.0 Phase 6.8
  *
  * 對應 docs/design/h18-deep/h18-nav-pages.jsx SearchOverlay (L27+).
- * ⌘K 觸發。從 globalSearchService 拉真實 courses + lectures + actions
+ * 由搜尋快捷鍵觸發。從 globalSearchService 拉真實 courses + lectures + actions
  * 結果。
  *
  * 留白：
@@ -18,7 +18,6 @@ import {
     type SearchItem,
 } from '../../services/globalSearchService';
 import { keymapService } from '../../services/keymapService';
-import { SHORTCUTS_CHANGE_EVENT } from '../../services/__contracts__/keymapService.contract';
 import { H18EmptyState } from './H18EmptyState';
 import s from './SearchOverlay.module.css';
 
@@ -99,14 +98,9 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
         if (el) el.scrollIntoView({ block: 'nearest' });
     }, [sel]);
 
-    // S3a-3: refresh chip labels when shortcuts change.
+    // Refresh labels without rebuilding the course index or resetting selection.
     const [, setShortcutsTick] = useState(0);
-    useEffect(() => {
-        const onChange = () => setShortcutsTick((n) => n + 1);
-        window.addEventListener(SHORTCUTS_CHANGE_EVENT, onChange);
-        return () =>
-            window.removeEventListener(SHORTCUTS_CHANGE_EVENT, onChange);
-    }, []);
+    useEffect(() => keymapService.subscribe(() => setShortcutsTick(n => n + 1)), []);
 
     const grouped = useMemo(() => {
         const order: string[] = [];
@@ -175,8 +169,8 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
                             }
                             description={
                                 query
-                                    ? `試試更短的關鍵字、課程標題、lecture title，或 ${keymapService.getDisplayLabel('newCourse')} / ${keymapService.getDisplayLabel('toggleAiDock')} / ${keymapService.getDisplayLabel('goHome')}。`
-                                    : '可搜尋課程、lecture、或常用動作。'
+                                    ? '試試較短的關鍵字、課程名稱或課堂標題。'
+                                    : '可搜尋課程、課堂、筆記或常用動作。'
                             }
                         />
                     ) : (
@@ -208,9 +202,9 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
                                                 <div className={s.rowSub}>{item.sub}</div>
                                             </div>
                                             <div className={s.rowRight}>
-                                                {item.shortcut && (
+                                                {item.shortcutAction && (
                                                     <span className={s.shortcut}>
-                                                        {item.shortcut}
+                                                        {keymapService.getDisplayLabel(item.shortcutAction)}
                                                     </span>
                                                 )}
                                             </div>

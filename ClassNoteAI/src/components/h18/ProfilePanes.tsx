@@ -17,6 +17,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../../services/authService';
+import { audioDeviceService } from '../../services/audioDeviceService';
+import { microphonePermissionHelp } from '../../services/mediaPermissionService';
 import { storageService } from '../../services/storageService';
 import {
     DEFAULT_GEMMA_ENDPOINT,
@@ -51,6 +53,8 @@ import {
     type ActionId,
 } from '../../services/__contracts__/keymapService.contract';
 import { comboFromEvent } from '../../utils/kbd';
+import { getPlatform } from '../../utils/platform';
+import { formatBytes } from '../../types/setup';
 import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
@@ -364,7 +368,7 @@ export function POverview({
             <PHead>連結</PHead>
             <PRow
                 label="GitHub"
-                hint="原始碼、issue、release notes"
+                hint="原始碼、問題回報與版本說明"
                 right={
                     <PBtn
                         onClick={async () => {
@@ -387,393 +391,137 @@ export function POverview({
  * PTranscribe — 本地轉錄
  * ════════════════════════════════════════════════════════════════ */
 
-const ASR_BACKEND_LABEL: Record<NonNullable<NonNullable<AppSettingsExperimental>['asrBackend']>, string> = {
-    auto: 'Auto',
-    cuda: 'CUDA',
-    metal: 'Metal',
-    vulkan: 'Vulkan',
-    cpu: 'CPU',
-};
+type TranscriptionVariant = 'int8' | 'fp32';
 
-type AppSettingsExperimental = NonNullable<
-    import('../../types').AppSettings['experimental']
->;
-
-interface BuildFeaturesShape {
-    nmt_local: boolean;
-    gpu_cuda: boolean;
-    gpu_metal: boolean;
-    gpu_vulkan: boolean;
+interface TranscriptionStatus {
+    variants: Array<{
+        variant: TranscriptionVariant;
+        present: boolean;
+        bytes_on_disk: number;
+        total_size: number;
+    }>;
+    loaded_variant: TranscriptionVariant | null;
 }
 
 export function PTranscribe() {
-    const { settings, update } = useAppSettings();
-    const exp = settings?.experimental || {};
-    const variant: 'int8' | 'fp32' = exp.parakeetVariant || 'int8';
-    const backend = exp.asrBackend || 'auto';
-    const logLevel = exp.logLevel || 'info';
+    const { settings, loading, update } = useAppSettings();
+    const [status, setStatus] = useState<TranscriptionStatus | null>(null);
+    const [statusError, setStatusError] = useState(false);
+    const [downloading, setDownloading] = useState<TranscriptionVariant | null>(null);
+    const [progress, setProgress] = useState<{ downloaded: number; total: number }>();
 
-    const [features, setFeatures] = useState<BuildFeaturesShape | null>(null);
-    const [featuresErr, setFeaturesErr] = useState<string | null>(null);
-    const [redetecting, setRedetecting] = useState(false);
-
-    // cp75.10 — real download/switch wiring. The previous PTranscribe
-    // had `loaded` hardcoded true for INT8 / undefined for FP32, and the
-    //「下載」button was a cosmetic PBtn with no onClick — so the user
-    // could not download FP32, could not switch to FP32, and had no
-    // signal whether INT8 was actually present locally either.
-    interface ParakeetStatusVariant {
-        variant: 'int8' | 'fp32';
-        present: boolean;
-        loaded: boolean;
-    }
-    interface ParakeetStatusShape {
-        variants?: ParakeetStatusVariant[];
-        loaded_variant?: 'int8' | 'fp32' | null;
-    }
-    const [parakeetStatus, setParakeetStatus] =
-        useState<ParakeetStatusShape | null>(null);
-    const [parakeetDownloading, setParakeetDownloading] =
-        useState<'int8' | 'fp32' | null>(null);
-    const [parakeetProgress, setParakeetProgress] = useState<{
-        variant: 'int8' | 'fp32';
-        downloaded: number;
-        total: number;
-    } | null>(null);
-
-    const refreshParakeetStatus = useCallback(async () => {
+    const refresh = useCallback(async () => {
+        setStatusError(false);
         try {
-            const { invoke } = await import('@tauri-apps/api/core');
-            const status = await invoke<ParakeetStatusShape>(
-                'get_parakeet_status',
-            );
-            setParakeetStatus(status);
+            const result = await invoke<TranscriptionStatus>('get_parakeet_status');
+            if (!result?.variants?.length) throw new Error('缺少模型資訊');
+            setStatus(result);
+            return result;
         } catch (err) {
             console.warn('[PTranscribe] get_parakeet_status failed:', err);
+            setStatus(null);
+            setStatusError(true);
+            return null;
         }
     }, []);
 
-    useEffect(() => {
-        void refreshParakeetStatus();
-    }, [refreshParakeetStatus]);
+    useEffect(() => { void refresh(); }, [refresh]);
 
-    const presentMap = useMemo(() => {
-        const m: Record<'int8' | 'fp32', boolean> = { int8: false, fp32: false };
-        for (const v of parakeetStatus?.variants ?? []) {
-            m[v.variant] = !!v.present;
-        }
-        return m;
-    }, [parakeetStatus]);
+    // Match asr_start_session: use a present preferred model, otherwise
+    // retain an already loaded model or pick the first available variant.
+    const installed = status?.variants.filter(v => v.present) ?? [];
+    const preferred = settings?.experimental?.parakeetVariant;
+    const selected = installed.find(v => v.variant === preferred)
+        ?? installed.find(v => v.variant === status?.loaded_variant)
+        ?? installed[0];
 
-    const loadFeatures = async (force = false) => {
+    const download = async (target: TranscriptionVariant) => {
+        if (downloading) return;
+        setDownloading(target);
+        let unlisten: (() => void) | undefined;
         try {
-            setFeaturesErr(null);
-            const mod = await import('../../services/buildFeaturesService');
-            if (force) mod._resetBuildFeaturesCache();
-            const f = (await mod.getBuildFeatures()) as BuildFeaturesShape;
-            setFeatures(f);
-        } catch (err) {
-            setFeaturesErr(
-                (err as Error)?.message || 'get_build_features 失敗',
-            );
-            setFeatures(null);
-        }
-    };
-
-    useEffect(() => {
-        void loadFeatures(false);
-    }, []);
-
-    const setVariant = async (next: 'int8' | 'fp32') => {
-        // Don't let the user switch to a variant they haven't downloaded
-        // yet — the runtime would just fall back to first_present and
-        // ignore the setting silently. Tell them via toast and stay on
-        // the current variant.
-        if (!presentMap[next]) {
-            void import('../../services/toastService').then(({ toastService }) =>
-                toastService.warning(
-                    `${next === 'fp32' ? 'FP32' : 'INT8'} 模型尚未下載`,
-                    '請先按「下載」取得該變體後再切換。',
-                ),
-            );
-            return;
-        }
-        if (variant === next) return;
-        // cp75.12 — surface concrete switch feedback. Before this the
-        // click silently flipped settings but the user got no signal
-        // (presentMap could also be racey-empty during first render →
-        // looked like "切換不了"). Now: persist + toast that the new
-        // variant takes effect at the next session boot. Active recording
-        // stays on the loaded engine (in-place hot-swap mid-session
-        // would cut audio, which is worse).
-        await update({ experimental: { ...exp, parakeetVariant: next } });
-        void import('../../services/toastService').then(({ toastService }) =>
-            toastService.success(
-                `已切到 ${next === 'fp32' ? 'Parakeet FP32' : 'Parakeet INT8'}`,
-                '下次開始錄音時會自動用此變體。目前錄音中的話請結束再開始。',
-            ),
-        );
-    };
-
-    const handleDownloadVariant = useCallback(
-        async (target: 'int8' | 'fp32') => {
-            if (parakeetDownloading) return;
-            setParakeetDownloading(target);
-            setParakeetProgress({ variant: target, downloaded: 0, total: 0 });
-            const { invoke } = await import('@tauri-apps/api/core');
             const { listen } = await import('@tauri-apps/api/event');
-            const { toastService } = await import(
-                '../../services/toastService'
-            );
-            let unlisten: (() => void) | null = null;
-            try {
-                unlisten = await listen<{
-                    variant: 'int8' | 'fp32';
-                    file_index: number;
-                    file_name: string;
-                    file_size: number;
-                    file_downloaded: number;
-                    total_size: number;
-                    completed: boolean;
-                }>('parakeet-download-progress', (e) => {
-                    if (e.payload.variant !== target) return;
-                    setParakeetProgress({
-                        variant: target,
-                        downloaded: e.payload.file_downloaded,
-                        total: e.payload.total_size,
-                    });
+            // Rust reports progress per file. Keep each file's last count
+            // so the displayed total never resets at file boundaries.
+            const bytes = new Map<number, number>();
+            unlisten = await listen<{
+                variant: TranscriptionVariant;
+                file_index: number;
+                file_downloaded: number;
+                total_size: number;
+            }>('parakeet-download-progress', ({ payload }) => {
+                if (payload.variant !== target) return;
+                bytes.set(payload.file_index, payload.file_downloaded);
+                setProgress({
+                    downloaded: [...bytes.values()].reduce((sum, n) => sum + n, 0),
+                    total: payload.total_size,
                 });
-                await invoke<string>('parakeet_download_model', {
-                    variant: target,
-                });
-                await refreshParakeetStatus();
-                toastService.success(
-                    '模型下載完成',
-                    `${target === 'fp32' ? 'FP32' : 'INT8'} 已下載；可在卡片切換為使用中。`,
-                );
-            } catch (err) {
-                toastService.error(
-                    '模型下載失敗',
-                    (err as Error)?.message || String(err),
-                );
-            } finally {
-                if (unlisten) unlisten();
-                setParakeetDownloading(null);
-                setParakeetProgress(null);
+            });
+            await invoke('parakeet_download_model', { variant: target });
+            const result = await refresh();
+            if (!result?.variants.some(v => v.variant === target && v.present)) {
+                throw new Error('無法確認模型檔案完整，請重新檢查。');
             }
-        },
-        [parakeetDownloading, refreshParakeetStatus],
-    );
+            toastService.success('模型下載完成', `Nemotron ${target.toUpperCase()} 已可使用。`);
+        } catch (err) {
+            toastService.error('模型下載失敗', err instanceof Error ? err.message : String(err));
+        } finally {
+            unlisten?.();
+            setDownloading(null);
+            setProgress(undefined);
+        }
+    };
 
     return (
         <div>
             <PHeader
                 title="本地轉錄模型"
-                hint="Parakeet 在本機跑 — 離線、不上雲、不付 API 費用。透過 parakeet-rs in-process 執行，無 sidecar。"
+                hint="Nemotron 使用本機 CPU 即時轉錄英語。錄音時不需要網路，翻譯與摘要可另外設定。"
             />
-
             <PHead first>模型</PHead>
-            <PRow
-                label="模型管理"
-                hint={(() => {
-                    const downloaded = (['int8', 'fp32'] as const).filter(
-                        (v) => presentMap[v],
-                    ).length;
-                    return `已下載 ${downloaded} / 2 · 點卡片切換；未下載的可按「下載」取得。`;
-                })()}
-            >
-                <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <ModelCard
-                        name="parakeet-int8"
-                        size="852 MB"
-                        wer="WER 8.01%"
-                        hint="8-bit 量化 · 推薦：精度差距在誤差內，下載快 3×"
-                        loaded={presentMap.int8}
-                        active={variant === 'int8'}
-                        downloading={parakeetDownloading === 'int8'}
-                        progress={
-                            parakeetProgress?.variant === 'int8'
-                                ? parakeetProgress
-                                : undefined
-                        }
-                        onSelect={() => setVariant('int8')}
-                        onDownload={() => handleDownloadVariant('int8')}
-                    />
-                    <ModelCard
-                        name="parakeet-fp32"
-                        size="2.5 GB"
-                        wer="WER 8.03%"
-                        hint="原版浮點 · 對精度有極致要求 / A/B 比較的進階使用者"
-                        loaded={presentMap.fp32}
-                        actionLabel="下載"
-                        active={variant === 'fp32'}
-                        downloading={parakeetDownloading === 'fp32'}
-                        progress={
-                            parakeetProgress?.variant === 'fp32'
-                                ? parakeetProgress
-                                : undefined
-                        }
-                        onSelect={() => setVariant('fp32')}
-                        onDownload={() => handleDownloadVariant('fp32')}
-                    />
-                </div>
-            </PRow>
-
-            <PHead>GPU / 效能</PHead>
-            <PRow
-                label="後端偏好"
-                hint="Auto 會在偵測到的後端中選最佳。"
-                right={
-                    <PSelect
-                        value={ASR_BACKEND_LABEL[backend]}
-                        options={Object.values(ASR_BACKEND_LABEL)}
-                        onChange={(label) => {
-                            const entry = (
-                                Object.entries(ASR_BACKEND_LABEL) as [
-                                    keyof typeof ASR_BACKEND_LABEL,
-                                    string,
-                                ][]
-                            ).find(([, l]) => l === label);
-                            if (!entry) return;
-                            update({
-                                experimental: {
-                                    ...exp,
-                                    asrBackend: entry[0],
-                                },
-                            });
-                        }}
-                    />
-                }
-            />
-            <PRow
-                label="GPU 偵測結果"
-                hint={renderFeaturesHint(features, featuresErr, redetecting)}
-                right={
-                    <PBtn
-                        disabled={redetecting}
-                        onClick={async () => {
-                            setRedetecting(true);
-                            await loadFeatures(true);
-                            setRedetecting(false);
-                        }}
-                    >
-                        {redetecting ? '偵測中…' : '重新偵測'}
-                    </PBtn>
-                }
-            />
-
-            <PHead>進階</PHead>
-            <PRow
-                label="Log 等級"
-                hint="info 是預設；debug / trace 會在 console 出更多訊息（log.* 自身需另行串接 Rust tracing）"
-                right={
-                    <PSelect
-                        value={logLevel}
-                        options={['error', 'warn', 'info', 'debug', 'trace']}
-                        onChange={(v) =>
-                            update({
-                                experimental: {
-                                    ...exp,
-                                    logLevel: v as
-                                        | 'error'
-                                        | 'warn'
-                                        | 'info'
-                                        | 'debug'
-                                        | 'trace',
-                                },
-                            })
-                        }
-                    />
-                }
-            />
-        </div>
-    );
-}
-
-/**
- * Render the GPU detection PRow's left-side hint.
- *
- * Cases:
- *  - features 還沒載 → 「偵測中…」
- *  - get_build_features 報錯 → 紅字訊息
- *  - 沒任何 GPU feature 開 → 「CPU only · 這個 build 沒帶 GPU 後端」
- *  - 有 → 列出 ✓ CUDA / ✓ Metal / ✓ Vulkan + dev/release 提示
- *
- * Why dev build 看不到 CUDA：本地 `tauri:dev` 用
- *   `cargo run --no-default-features --features candle-embed,speaker-diarization`
- * 沒帶 `gpu-cuda`。要看到 CUDA 必須安裝 release 的 *_x64-cuda-setup.exe。
- */
-function renderFeaturesHint(
-    features: BuildFeaturesShape | null,
-    err: string | null,
-    redetecting: boolean,
-): ReactNode {
-    if (err) {
-        return (
-            <span style={{ color: 'var(--h18-hot)', fontSize: 11 }}>
-                ⚠ {err}
-            </span>
-        );
-    }
-    if (!features) {
-        return (
-            <span style={{ color: 'var(--h18-text-dim)', fontSize: 11 }}>
-                {redetecting ? '偵測中…' : '載入中…'}
-            </span>
-        );
-    }
-    const enabledGpus: string[] = [];
-    if (features.gpu_cuda) enabledGpus.push('CUDA');
-    if (features.gpu_metal) enabledGpus.push('Metal');
-    if (features.gpu_vulkan) enabledGpus.push('Vulkan');
-
-    if (enabledGpus.length === 0) {
-        return (
-            <span style={{ fontSize: 11, lineHeight: 1.55 }}>
-                <span style={{ fontFamily: 'var(--h18-font-mono)', color: 'var(--h18-text-mid)' }}>
-                    CPU only
-                </span>{' '}
-                — 這個 build 沒帶 GPU 後端。Dev 模式預設只 compile{' '}
-                <span style={{ fontFamily: 'var(--h18-font-mono)' }}>
-                    candle-embed,speaker-diarization
-                </span>
-                ；要 CUDA 請裝 release 的{' '}
-                <span style={{ fontFamily: 'var(--h18-font-mono)' }}>x64-cuda-setup.exe</span>。
-            </span>
-        );
-    }
-    return (
-        <span style={{ fontSize: 11, lineHeight: 1.55 }}>
-            {enabledGpus.map((g, i) => (
-                <span
-                    key={g}
-                    style={{
-                        marginRight: 8,
-                        color: 'var(--h18-accent)',
-                        fontFamily: 'var(--h18-font-mono)',
-                        fontWeight: 600,
-                    }}
+            {!status ? (
+                <PRow
+                    label={statusError ? '無法讀取模型狀態' : '正在檢查本機模型…'}
+                    right={statusError && <PBtn onClick={() => void refresh()}>重新檢查</PBtn>}
+                />
+            ) : (
+                <PRow
+                    label="模型管理"
+                    hint={installed.length
+                        ? '切換模型會在下次開始錄音時生效，進行中的錄音不受影響。'
+                        : '請先下載一個模型，建議選擇檔案較小的 INT8。'}
                 >
-                    ✓ {g}
-                    {i < enabledGpus.length - 1 ? '' : ''}
-                </span>
-            ))}
-            <span style={{ color: 'var(--h18-text-dim)' }}>
-                · 本地翻譯 NMT{' '}
-                {features.nmt_local ? (
-                    <span style={{ color: 'var(--h18-accent)' }}>已啟用</span>
-                ) : (
-                    <span>未啟用</span>
-                )}
-            </span>
-        </span>
+                    <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {status.variants.map(v => (
+                            <ModelCard
+                                key={v.variant}
+                                name={`Nemotron ${v.variant.toUpperCase()}`}
+                                size={formatBytes(v.total_size)}
+                                badge={v.present ? (status.loaded_variant === v.variant ? '已載入' : '已安裝') : '未安裝'}
+                                hint={v.variant === 'int8' ? '量化版，所需空間較少' : '完整精度版，所需空間較多'}
+                                loaded={v.present}
+                                active={selected?.variant === v.variant}
+                                activeLabel="已選擇"
+                                downloading={downloading === v.variant}
+                                progress={downloading === v.variant ? progress : undefined}
+                                actionLabel={v.bytes_on_disk > 0 ? '繼續下載' : '下載'}
+                                onSelect={loading ? undefined : () => void update({
+                                    experimental: { ...settings?.experimental, parakeetVariant: v.variant },
+                                })}
+                                onDownload={downloading ? undefined : () => void download(v.variant)}
+                            />
+                        ))}
+                    </div>
+                </PRow>
+            )}
+        </div>
     );
 }
 
 function ModelCard({
     name,
     size,
-    wer,
+    badge,
     hint,
     loaded,
     actionLabel,
@@ -786,7 +534,7 @@ function ModelCard({
 }: {
     name: string;
     size: string;
-    wer: string;
+    badge: string;
     hint: string;
     loaded?: boolean;
     actionLabel?: string;
@@ -869,7 +617,7 @@ function ModelCard({
                 {size}
             </div>
             <div style={{ fontSize: 10, color: 'var(--h18-text-dim)', fontFamily: 'var(--h18-font-mono)' }}>
-                {wer}
+                {badge}
             </div>
             <div style={{ fontSize: 10, color: 'var(--h18-text-mid)', lineHeight: 1.4 }}>
                 {hint}
@@ -877,7 +625,7 @@ function ModelCard({
             <button
                 type="button"
                 onClick={handleBtnClick}
-                disabled={active || (downloading && showDownload)}
+                disabled={active || (showDownload ? downloading || !onDownload : !onSelect)}
                 style={{
                     padding: '4px 10px',
                     fontSize: 11,
@@ -1212,7 +960,7 @@ export function PTranslate() {
                                 key={v.variant}
                                 name={`translategemma-${v.label.toLowerCase()}`}
                                 size={`${(v.expected_size / 1_000_000_000).toFixed(1)} GB`}
-                                wer={v.label}
+                                badge={v.label}
                                 hint={v.variant === '4b' ? '支援 CPU 或 GPU' : '已安裝的本機模型'}
                                 loaded={v.present}
                                 active={v.present && (selected?.variant === v.variant || !canManage || sidecarBusy !== 'idle')}
@@ -1226,7 +974,7 @@ export function PTranslate() {
                         <ModelCard
                             name="translategemma-4b"
                             size={`${((gemmaStatus?.model_size_bytes ?? 2489909312) / 1_000_000_000).toFixed(1)} GB`}
-                            wer="4B"
+                            badge="4B"
                             hint="支援 CPU 或 GPU"
                             loaded={!!gemmaStatus?.model_present}
                             active={!!gemmaStatus?.model_present}
@@ -1924,12 +1672,6 @@ const HOME_LAYOUT_OPTS: { v: Variant; t: string; d: string }[] = [
     { v: 'C', t: '行事曆為主', d: '大週曆主視，右側 Inbox' },
 ];
 
-const FONT_SIZE_OPTS: { value: 'small' | 'normal' | 'large'; label: string }[] = [
-    { value: 'small', label: '緊湊' },
-    { value: 'normal', label: '標準' },
-    { value: 'large', label: '大' },
-];
-
 export function PAppearance({
     effectiveTheme,
     onToggleTheme,
@@ -1944,16 +1686,11 @@ export function PAppearance({
     const homeOpt =
         HOME_LAYOUT_OPTS.find((o) => o.v === homeLayout) || HOME_LAYOUT_OPTS[0];
     const followSystem = appearance.themeMode === 'system';
-    const fontSize = appearance.fontSize || 'normal';
-    const fontSizeLabel =
-        FONT_SIZE_OPTS.find((o) => o.value === fontSize)?.label || '標準';
-    const compact = appearance.density === 'compact';
-
     return (
         <div>
             <PHeader
                 title="介面與顯示"
-                hint="主頁佈局、錄音版面、主題、AI 助教與字級。"
+                hint="調整首頁佈局和主題。"
             />
 
             {/* 主頁佈局 SVG preview + 3-card switch */}
@@ -2027,56 +1764,16 @@ export function PAppearance({
             />
             <PRow
                 label="跟隨系統"
-                hint="開啟後依系統 prefers-color-scheme 自動切換（appearance.themeMode = 'system'）"
+                hint="自動跟隨系統切換亮色或深色主題。"
                 right={
                     <PToggle
+                        label="跟隨系統"
                         on={followSystem}
                         onChange={(v) =>
                             update({
                                 appearance: {
                                     ...appearance,
                                     themeMode: v ? 'system' : effectiveTheme,
-                                },
-                            })
-                        }
-                    />
-                }
-            />
-
-            <PHead>字級 / 密度</PHead>
-            <PRow
-                label="基準字級"
-                hint="影響 TopBar / Rail / 列表內容（preview 仍走 prose 自身字級）"
-                right={
-                    <PSelect
-                        value={fontSizeLabel}
-                        options={FONT_SIZE_OPTS.map((o) => o.label)}
-                        onChange={(label) => {
-                            const sel = FONT_SIZE_OPTS.find(
-                                (o) => o.label === label,
-                            );
-                            if (!sel) return;
-                            update({
-                                appearance: {
-                                    ...appearance,
-                                    fontSize: sel.value,
-                                },
-                            });
-                        }}
-                    />
-                }
-            />
-            <PRow
-                label="緊湊模式"
-                hint="開啟後 TopBar 跟列表 padding 縮一階，適合 13 吋螢幕"
-                right={
-                    <PToggle
-                        on={compact}
-                        onChange={(v) =>
-                            update({
-                                appearance: {
-                                    ...appearance,
-                                    density: v ? 'compact' : 'comfortable',
                                 },
                             })
                         }
@@ -2174,7 +1871,7 @@ export function PKeyboard() {
         <div onKeyDown={handleKeyDownCapture} tabIndex={-1}>
             <PHeader
                 title="鍵盤快捷鍵"
-                hint="點 chip 進入錄入模式，按下新快捷鍵組合。Esc 取消。"
+                hint="點選目前的快捷鍵，再按下新的組合鍵。按 Esc 取消。"
             />
 
             <PHead first>動作綁定</PHead>
@@ -2217,11 +1914,6 @@ export function PKeyboard() {
  * PAudio — 音訊與字幕
  * ════════════════════════════════════════════════════════════════ */
 
-interface AudioDevice {
-    deviceId: string;
-    label?: string;
-}
-
 const FONT_SIZE_OPTIONS = [
     { value: 12, label: '小' },
     { value: 16, label: '標準' },
@@ -2234,80 +1926,100 @@ export function PAudio() {
     const sub = settings?.subtitle;
     const audioCfg = settings?.audio;
 
-    const [devices, setDevices] = useState<AudioDevice[]>([]);
-    useEffect(() => {
-        let cancelled = false;
-        import('../../services/audioDeviceService')
-            .then(({ audioDeviceService }) => {
-                const list = audioDeviceService.getDevices();
-                if (!cancelled && list) setDevices(list as AudioDevice[]);
-            })
-            .catch(() => {
-                /* swallow */
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, []);
+    const [input, setInput] = useState(() => audioDeviceService.getSnapshot());
+    const [requesting, setRequesting] = useState(false);
+    const [permissionError, setPermissionError] = useState('');
+    useEffect(() => audioDeviceService.subscribe(snapshot => {
+        setInput(snapshot);
+        if (snapshot.hasPermissionDetails) setPermissionError('');
+    }), []);
+
+    const requestPermission = async () => {
+        setRequesting(true);
+        setPermissionError('');
+        try {
+            await audioDeviceService.requestMicrophonePermission();
+        } catch (error) {
+            setPermissionError(error instanceof Error ? error.message : '無法取得麥克風權限。');
+        } finally {
+            setRequesting(false);
+        }
+    };
+
+    const devices = input.devices.filter(d => d.deviceId && d.deviceId !== 'default');
+    const preferred = input.preferredDeviceId || audioCfg?.device_id;
+    const currentDevice = devices.some(d => d.deviceId === preferred) ? preferred : '';
+    const selectDevice = async (id: string) => {
+        // Recording reads the live service cache. Persist through the same
+        // settings hook as the other controls so the panel also stays in sync.
+        await audioDeviceService.setPreferredDevice(id || undefined, { persist: false });
+        await update({
+            audio: {
+                sample_rate: 16000,
+                chunk_duration: 2,
+                ...audioCfg,
+                device_id: id || undefined,
+            },
+        });
+    };
 
     const fontSize = sub?.font_size ?? 16;
     const fontLabel =
         FONT_SIZE_OPTIONS.find((o) => o.value === fontSize)?.label || '標準';
-    const deviceLabels = devices.length > 0
-        ? ['預設裝置', ...devices.map((d) => d.label || d.deviceId)]
-        : ['預設裝置'];
-    const currentDevice = audioCfg?.device_id
-        ? (devices.find((d) => d.deviceId === audioCfg.device_id)?.label ||
-              audioCfg.device_id)
-        : '預設裝置';
 
     return (
         <div>
             <PHeader
                 title="音訊與字幕"
-                hint="麥克風選擇、聲道、字幕字級與雙語顯示。"
+                hint="選擇錄音用的麥克風，調整字幕字級與雙語顯示。"
             />
 
             <PHead first>麥克風</PHead>
+            {!input.hasPermissionDetails && (
+                <PRow
+                    label="麥克風權限"
+                    hint={permissionError || (
+                        input.permissionState === 'denied' ? microphonePermissionHelp()
+                        : '允許存取後可查看裝置名稱。檢查完成就會停止使用麥克風。'
+                    )}
+                    right={
+                        <PBtn onClick={requestPermission} disabled={requesting}>
+                            {requesting ? '檢查中…' : '檢查麥克風權限'}
+                        </PBtn>
+                    }
+                />
+            )}
             <PRow
                 label="輸入裝置"
-                hint={
-                    devices.length > 0
-                        ? `偵測到 ${devices.length} 個輸入裝置`
-                        : '尚未列舉輸入裝置（首次使用麥克風授權後出現）'
-                }
+                hint="新的選擇會在下次錄音時生效。"
                 right={
-                    <PSelect
+                    <select
+                        aria-label="輸入裝置"
+                        className={s.select}
+                        style={{ maxWidth: 'min(300px, 36vw)' }}
                         value={currentDevice}
-                        options={deviceLabels}
-                        onChange={(label) => {
-                            const d = devices.find(
-                                (x) => (x.label || x.deviceId) === label,
-                            );
-                            update({
-                                audio: {
-                                    sample_rate: audioCfg?.sample_rate ?? 48000,
-                                    chunk_duration: audioCfg?.chunk_duration ?? 5,
-                                    device_id: d?.deviceId,
-                                },
-                            });
-                        }}
-                    />
+                        onChange={e => void selectDevice(e.target.value)}
+                    >
+                        <option value="">系統預設裝置</option>
+                        {devices.map(d => (
+                            <option key={d.deviceId} value={d.deviceId}>{d.label}</option>
+                        ))}
+                    </select>
                 }
             />
             <PRow
-                label="自動切換偵測"
-                hint="移除耳機 / 關靜音時提示再次選裝置 (recordingDeviceMonitor 開關)"
+                label="輸入裝置變更提醒"
+                hint="錄音期間若偵測到麥克風變更，顯示提醒。"
                 right={
                     <PToggle
+                        label="輸入裝置變更提醒"
                         on={audioCfg?.auto_switch_detection !== false}
                         onChange={(v) =>
                             update({
                                 audio: {
-                                    sample_rate: audioCfg?.sample_rate ?? 48000,
-                                    chunk_duration:
-                                        audioCfg?.chunk_duration ?? 5,
-                                    device_id: audioCfg?.device_id,
+                                    sample_rate: 16000,
+                                    chunk_duration: 2,
+                                    ...audioCfg,
                                     auto_switch_detection: v,
                                 },
                             })
@@ -3079,19 +2791,19 @@ export function PIntegrations() {
         <div>
             <PHeader
                 title="整合"
-                hint="把 Canvas 等 LMS 平台的 feed 接進來，App 會在課程預覽顯示提醒。"
+                hint="連結 Canvas 行事曆，查看課程活動與作業期限。"
             />
 
             <PHead first>Canvas</PHead>
             <PRow
-                label="Calendar RSS (全域)"
+                label="Canvas 行事曆連結"
                 hint={
                     <>
-                        Canvas 帳號底下**所有課程**的事件 / 截止日，是 per-user 一條 URL。
+                        這個連結包含你所有課程的活動和截止日期，請勿分享。
                         <br />
                         到 Canvas → Calendar 頁右下角點「Calendar Feed」即可取得。
                         <br />
-                        填好後按右側「⇄ 配對課程」配對 Canvas 課程到本機。
+                        貼上後按「配對課程」，將 Canvas 課程對應到本機課程。
                     </>
                 }
                 right={
@@ -3117,9 +2829,9 @@ export function PIntegrations() {
                     pairingError ? (
                         <span style={{ color: 'var(--h18-hot)' }}>⚠ {pairingError}</span>
                     ) : ignoredCourseIds.length > 0 ? (
-                        `已忽略 ${ignoredCourseIds.length} 門課；重新配對可在 wizard 裡取消忽略。`
+                        `已忽略 ${ignoredCourseIds.length} 門課。重新配對時可取消忽略。`
                     ) : (
-                        '抓一次行事曆，列出所有 Canvas 課讓你決定要對應、新建還是忽略。'
+                        '讀取行事曆後，可逐一選擇配對、新建或忽略課程。'
                     )
                 }
                 right={
@@ -3135,7 +2847,7 @@ export function PIntegrations() {
 
             <PHead>每門課的設定</PHead>
             <p style={{ fontSize: 11, color: 'var(--h18-text-dim)', lineHeight: 1.7, marginTop: 6 }}>
-                Canvas 的「課程公告 RSS」是 per-course 的，每門課自己的 announcements feed 不一樣。
+                每門課都有自己的 Canvas 課程公告連結。
                 請到該課程的「課程編輯」頁底下「Canvas 公告」卡片填入。
             </p>
 
@@ -3175,11 +2887,9 @@ export function PAbout() {
         // System info (best effort from navigator)
         try {
             const ua = navigator.userAgent;
-            const platform =
-                /Windows NT ([\d.]+)/.exec(ua)?.[0] ||
-                /Mac OS X ([\d_]+)/.exec(ua)?.[0]?.replace(/_/g, '.') ||
-                /Linux/.exec(ua)?.[0] ||
-                'Unknown OS';
+            const platform = {
+                windows: 'Windows', macos: 'macOS', linux: 'Linux', unknown: '未知系統',
+            }[getPlatform()];
             const arch = /x64|arm64|aarch64|x86_64/.exec(ua)?.[0] || '';
             setSystemInfo(`${platform}${arch ? ' · ' + arch : ''}`);
         } catch {
@@ -3244,10 +2954,10 @@ export function PAbout() {
             '../../services/confirmService'
         );
         const ok = await confirmService.ask({
-            title: '重新執行 Setup Wizard？',
+            title: '下次啟動時重新執行設定精靈？',
             message:
-                '這會清掉「setup 已完成」的標記，下次啟動時會重新跑環境檢查 + 模型下載精靈。已下載的模型不會被刪除。',
-            confirmLabel: '重置並關閉',
+                '下次開啟 ClassNoteAI 時會重新檢查環境並下載缺少的模型。已下載的模型會保留，程式不會自動關閉。',
+            confirmLabel: '下次啟動時重新設定',
             variant: 'danger',
         });
         if (!ok) return;
@@ -3260,8 +2970,8 @@ export function PAbout() {
                 '../../services/toastService'
             );
             toastService.show({
-                message: 'Setup 標記已清除',
-                detail: '請手動關閉並重新開啟 App，會自動進入 Setup Wizard。',
+                message: '下次啟動時會開啟設定精靈',
+                detail: '完成目前的工作後，請關閉並重新開啟 ClassNoteAI。',
                 type: 'success',
                 durationMs: 0,
             });
@@ -3396,18 +3106,18 @@ export function PAbout() {
 
             <PHead>診斷</PHead>
             <PRow
-                label="開啟 app data 資料夾"
-                hint="包含 audio / pdf / RAG index / 設定檔"
+                label="應用程式資料夾"
+                hint="包含錄音、PDF、搜尋索引與設定檔。"
                 right={<PBtn onClick={handleOpenFolder}>開啟</PBtn>}
             />
             <PRow
                 label="DevTools"
-                hint="WebView2 開發者工具（除錯用）"
+                hint="開啟開發者工具以協助排查問題。"
                 right={<PBtn onClick={handleOpenDevTools}>開啟</PBtn>}
             />
             <PRow
-                label="重新執行 Setup Wizard"
-                hint="重新走一次首次啟動的環境檢查與模型下載流程"
+                label="重新執行設定精靈"
+                hint="再次檢查系統環境，並下載缺少的模型。"
                 right={
                     <PBtn danger onClick={handleResetSetup}>
                         重置
@@ -3418,7 +3128,7 @@ export function PAbout() {
             <PHead>連結</PHead>
             <PRow
                 label="GitHub"
-                hint="原始碼、issues、release notes"
+                hint="原始碼、問題回報與版本說明"
                 right={<PBtn onClick={() => handleOpenGitHub()}>前往</PBtn>}
             />
             <PRow

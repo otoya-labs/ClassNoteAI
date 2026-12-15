@@ -49,7 +49,13 @@ function hasUsableParakeetModel(status: ParakeetStatus): boolean {
 }
 
 export class AsrPipeline {
+  // A lecture keeps one subtitle/translation stream. Each uninterrupted
+  // stretch of audio gets a fresh decoder, including its own native clock.
   private sessionId: string | null = null;
+  private decoderId: string | null = null;
+  private decoderOffsetSec = 0;
+  private decoderSamples = 0;
+  private pending: Promise<void> = Promise.resolve();
   private fallbackAccumulator = new SentenceAccumulator();
   private startedAt = 0;
   private lastAudioEndSec = 0;
@@ -91,6 +97,9 @@ export class AsrPipeline {
       preferredVariant: preferredVariant ?? null,
     });
     this.sessionId = sessionId;
+    this.decoderId = sessionId;
+    this.decoderOffsetSec = 0;
+    this.decoderSamples = 0;
     this.startedAt = Date.now();
     this.lastAudioEndSec = 0;
     this.committedTranscript = '';
@@ -110,83 +119,127 @@ export class AsrPipeline {
       this.onText(event.payload);
     });
     this.unlistenEnded = await listen<AsrSessionEndedEvent>('asr-session-ended', (event) => {
-      if (event.payload.session_id !== this.sessionId) return;
+      if (event.payload.session_id !== this.decoderId) return;
       console.log('[asrPipeline] engine reported session ended:', event.payload.session_id);
     });
 
     console.log(`[asrPipeline] session ${this.sessionId} ready (in-process Nemotron)`);
   }
 
-  async pushAudio(pcm: Int16Array): Promise<void> {
-    if (!this.sessionId) {
-      console.warn('[asrPipeline] pushAudio before start()');
-      return;
-    }
-    try {
-      await invoke('asr_push_audio', {
-        sessionId: this.sessionId,
-        pcm: Array.from(pcm),
-      });
-    } catch (e) {
-      console.warn('[asrPipeline] pushAudio failed:', e);
-    }
+  // Recorder callbacks are fire-and-forget. Queue native calls in capture
+  // order so neither pause nor stop can overtake an in-flight audio push.
+  private enqueue(operation: () => Promise<void>): Promise<void> {
+    const task = this.pending.then(operation);
+    this.pending = task.catch(error => console.warn('[asrPipeline] operation failed:', error));
+    return task;
   }
 
-  async stop(): Promise<void> {
-    if (!this.sessionId) return;
-    const id = this.sessionId;
+  pushAudio(pcm: Int16Array): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.sessionId || pcm.length === 0) return;
+      try {
+        if (!this.decoderId) {
+          // Reuse the loaded model. Only open a new decoder on actual
+          // resumed audio, never on a paused stop or an empty resume.
+          const sessionId = crypto.randomUUID();
+          await invoke('asr_start_session', { sessionId, preferredVariant: null });
+          this.decoderId = sessionId;
+        }
+        this.decoderSamples += pcm.length;
+        await invoke('asr_push_audio', {
+          sessionId: this.decoderId,
+          pcm: Array.from(pcm),
+        });
+      } catch (error) {
+        console.warn('[asrPipeline] pushAudio failed:', error);
+      }
+    });
+  }
 
+  pause(): Promise<void> {
+    return this.enqueue(() => this.finishDecoder());
+  }
+
+  private async finishDecoder(): Promise<void> {
+    if (!this.sessionId || !this.decoderId) return;
     let transcript = '';
+    let ended = false;
     try {
-      transcript = await invoke<string>('asr_end_session', { sessionId: id });
-      console.log(`[asrPipeline] session ${id} final transcript: ${transcript.length} chars`);
-    } catch (e) {
-      console.warn('[asrPipeline] end_session failed (non-fatal):', e);
+      // Keep the text listener attached through native tail events.
+      transcript = await invoke<string>('asr_end_session', { sessionId: this.decoderId });
+      ended = true;
+    } catch (error) {
+      console.warn('[asrPipeline] end_session failed (non-fatal):', error);
     }
 
-    if (this.unlistenText) {
-      this.unlistenText();
-      this.unlistenText = null;
-    }
-    if (this.unlistenEnded) {
-      this.unlistenEnded();
-      this.unlistenEnded = null;
-    }
-
-    if (typeof transcript === 'string' && transcript.trim().length > 0) {
-      this.consumeTranscriptSnapshot(transcript, this.lastAudioEndSec, true);
-    } else {
+    const endSec = this.decoderSamples
+      ? this.decoderOffsetSec + this.decoderSamples / SAMPLE_RATE
+      : this.lastAudioEndSec;
+    if (typeof transcript === 'string' && transcript.trim()) {
+      this.consumeTranscriptSnapshot(transcript, endSec, true);
+    } else if (this.fallbackAccumulator.bufferedWordCount) {
       for (const sent of this.fallbackAccumulator.flush()) {
         this.commitSentence(sent.text, sent.startSec, sent.endSec);
       }
+    } else if (this.previewText.trim()) {
+      // Even a failed finalization must not drop a visible partial.
+      const snapshot = [this.committedTranscript, this.previewText].filter(Boolean).join(' ');
+      this.consumeTranscriptSnapshot(snapshot, endSec, true);
     }
 
-    this.sessionId = null;
+    if (ended) {
+      this.decoderId = null;
+      this.decoderOffsetSec = endSec;
+      this.decoderSamples = 0;
+      this.committedTranscript = '';
+    }
+    this.fallbackAccumulator.reset();
+    this.previewText = '';
+    this.finalTailStartSec = endSec;
+    this.lastAudioEndSec = endSec;
+    subtitleStream.emit({ kind: 'partial_text', sessionId: this.sessionId, text: '', audioEndSec: endSec });
+  }
 
-    subtitleStream.emit({
-      kind: 'session_ended',
-      sessionId: id,
-      finalWallClockMs: Date.now() - this.startedAt,
+  stop(): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.sessionId) return;
+      const id = this.sessionId;
+      await this.finishDecoder();
+      this.unlistenText?.();
+      this.unlistenText = null;
+      this.unlistenEnded?.();
+      this.unlistenEnded = null;
+      this.decoderId = null;
+      this.sessionId = null;
+      subtitleStream.emit({
+        kind: 'session_ended',
+        sessionId: id,
+        finalWallClockMs: Date.now() - this.startedAt,
+      });
     });
   }
 
   private onText(payload: AsrTextEvent): void {
-    if (!this.sessionId || payload.session_id !== this.sessionId) return;
-    const sessionId = this.sessionId;
-
+    if (!this.sessionId || payload.session_id !== this.decoderId) return;
+    // Native end_session pads the last partial chunk to 560 ms. Never
+    // charge that padding (or time paused) to the saved audio timeline.
+    const localEnd = this.decoderSamples
+      ? Math.min(this.decoderSamples / SAMPLE_RATE, payload.audio_end_sec)
+      : payload.audio_end_sec;
+    const audioEndSec = this.decoderOffsetSec + localEnd;
     this.appendPreviewDelta(payload.delta);
     if (payload.transcript && payload.transcript.trim().length > 0) {
-      this.consumeTranscriptSnapshot(payload.transcript, payload.audio_end_sec, false);
+      this.consumeTranscriptSnapshot(payload.transcript, audioEndSec, false);
     } else {
-      this.consumeLegacyDelta(payload);
+      this.consumeLegacyDelta({ ...payload, audio_end_sec: audioEndSec });
     }
-    this.lastAudioEndSec = payload.audio_end_sec;
+    this.lastAudioEndSec = audioEndSec;
 
     subtitleStream.emit({
       kind: 'partial_text',
-      sessionId,
+      sessionId: this.sessionId,
       text: this.previewText,
-      audioEndSec: payload.audio_end_sec,
+      audioEndSec,
     });
   }
 

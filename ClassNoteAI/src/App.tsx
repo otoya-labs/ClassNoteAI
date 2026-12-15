@@ -1,6 +1,8 @@
 import { useMemo, useEffect, useState } from "react";
 
 import H18DeepApp from "./components/h18/H18DeepApp";
+import { FirstRunTitleBar } from "./components/WindowControls";
+import { applyTheme } from "./utils/theme";
 import LoginScreen from "./components/LoginScreen";
 import ErrorBoundary from "./components/ErrorBoundary";
 import SetupWizard from "./components/SetupWizard";
@@ -212,7 +214,7 @@ function App() {
   // Credentials and defaults are scoped by the local username. AuthContext
   // re-renders this gate after login or registration. Never mark setup done
   // here, or mount the first-run forms against the anonymous storage bucket.
-  if (!user) return <LoginScreen onComplete={() => {}} />;
+  if (!user) return <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /></>;
 
   // Detached AI 助教 webview: spawned by openDetachedAiTutor with the
   // `?aiTutorWindow=1` query flag. That window shares this bundle
@@ -325,11 +327,7 @@ function SignedInApp({ user }: { user: User }) {
     const initTheme = async () => {
       try {
         const settings = await storageService.getAppSettings();
-        if (settings?.theme === 'dark') {
-          document.documentElement.classList.add('dark');
-        } else {
-          document.documentElement.classList.remove('dark');
-        }
+        applyTheme(settings?.appearance?.themeMode ?? settings?.theme ?? 'light');
       } catch (error) {
         console.error('Failed to load theme settings:', error);
       }
@@ -576,7 +574,7 @@ function SignedInApp({ user }: { user: User }) {
 
   // Show setup wizard if setup is not complete
   if (appState === 'setup') {
-    return <SetupWizard onComplete={handleSetupComplete} />;
+    return <><FirstRunTitleBar /><SetupWizard onComplete={handleSetupComplete} /></>;
   }
 
   return (

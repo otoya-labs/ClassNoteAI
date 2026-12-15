@@ -18,6 +18,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AudioRecorder } from '../audioRecorder';
+import { microphonePermissionHelp } from '../mediaPermissionService';
 
 vi.mock('../toastService', () => ({
     toastService: {
@@ -130,7 +131,7 @@ describe('AudioRecorder.getMediaStream — fallback path (regression #99)', () =
     it('NotAllowedError → no fallback, throws normalized error mentioning system settings', async () => {
         getUserMedia.mockRejectedValueOnce(makeError('NotAllowedError'));
         const rec = new AudioRecorder({ deviceId: 'whatever' });
-        await expect(callPrivate(rec)).rejects.toThrow(/系統設定/);
+        await expect(callPrivate(rec)).rejects.toThrow(microphonePermissionHelp());
         // Critical: NO fallback attempt should fire (permission denial isn't recoverable by retry).
         expect(getUserMedia).toHaveBeenCalledTimes(1);
         expect(mockedToast.warning).not.toHaveBeenCalled();

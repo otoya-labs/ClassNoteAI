@@ -17,10 +17,8 @@ import {
     Mic,
     Languages,
     HardDrive,
-    ExternalLink
 } from 'lucide-react';
-import { openUrl } from '@tauri-apps/plugin-opener';
-import { setupService } from '../services/setupService';
+import { setupService, type HardwareInfo } from '../services/setupService';
 import { consentService } from '../services/consentService';
 import AIProviderSettings from './AIProviderSettings';
 import {
@@ -46,7 +44,7 @@ type WizardStep =
     | 'recording-consent'
     | 'canvas-integration' // v0.7.x: optional Canvas LMS calendar integration
     | 'checking'
-    | 'gpu-check'     // v0.6.1: detect NVIDIA/Vulkan/Metal + save preference
+    | 'gpu-check'
     | 'review'
     | 'installing'
     | 'complete';
@@ -72,26 +70,11 @@ export const SETUP_VISUAL_STEPS: WizardStep[] = [
     'recording-consent',
     'canvas-integration',
     'checking',
+    'gpu-check',
     'review',
     'installing',
     'complete',
 ];
-
-interface DriverHint {
-    severity: string;
-    title: string;
-    message: string;
-    action_url: string;
-    action_label: string;
-}
-
-interface GpuDetection {
-    cuda: { gpu_name: string; driver_version: string } | null;
-    metal: boolean;
-    vulkan: boolean;
-    effective: string;
-    driver_hint?: DriverHint | null;
-}
 
 export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [step, setStep] = useState<WizardStep>('welcome');
@@ -114,8 +97,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [consentChecked, setConsentChecked] = useState(false);
     const [consentError, setConsentError] = useState<string | null>(null);
 
-    // v0.6.1: GPU backend detection state for the `gpu-check` step.
-    const [gpuDetection, setGpuDetection] = useState<GpuDetection | null>(null);
+    const [hardwareInfo, setHardwareInfo] = useState<HardwareInfo[]>([]);
 
     // v0.7.x: Canvas Calendar RSS URL captured on the optional
     // `canvas-integration` step. Saved into AppSettings on transition.
@@ -123,11 +105,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [canvasIntegrationError, setCanvasIntegrationError] = useState<string | null>(null);
     const [canvasIntegrationBusy, setCanvasIntegrationBusy] = useState(false);
 
-    // Check requirements when entering checking step. v0.6.1: after
-    // the env check we insert `gpu-check` so users see their hardware
-    // story (CUDA / Vulkan / Metal / CPU) before committing to a
-    // multi-GB model download — avoids the "why is this so slow?"
-    // surprise post-install.
     const checkRequirements = useCallback(async () => {
         setStep('checking');
         setError(null);
@@ -135,27 +112,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         try {
             const setupStatus = await setupService.checkStatus();
             setStatus(setupStatus);
-            // Kick off GPU detection in parallel with the env check so
-            // the gpu-check step has data ready when we transition.
-            // Swallow errors: older binaries missing the command just
-            // skip the GPU step content gracefully.
+            // Driver information is optional. A failed probe must not block setup.
             try {
-                const { invoke } = await import('@tauri-apps/api/core');
-                const d = await invoke<GpuDetection>('detect_gpu_backends', {
-                    preference: 'auto',
-                });
-                setGpuDetection(d);
+                setHardwareInfo(await setupService.getHardwareInfo());
             } catch {
-                /* detection unavailable — step still renders a CPU fallback notice */
+                setHardwareInfo([]);
             }
-
-            // cp75.23 — was dead conditional, intent was lost; collapsed.
-            // Both branches set `gpu-check`. The branching logic that
-            // routes "complete → skip review, incomplete → show review"
-            // already lives in continueFromGpuCheck (which inspects
-            // status.is_complete to decide between 'complete' and
-            // 'review'), so the gpu-check step is the correct shared
-            // landing pad regardless.
             setStep('gpu-check');
         } catch (err) {
             setError(`環境檢查失敗: ${err}`);
@@ -174,21 +136,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
     }, []);
 
     const continueFromGpuCheck = useCallback(async () => {
-        // Persist the auto preference so the ImportModal / settings
-        // both pick it up on first open. User can override in settings.
-        try {
-            const { storageService } = await import('../services/storageService');
-            const existing = (await storageService.getAppSettings()) ?? {} as any;
-            await storageService.saveAppSettings({
-                ...existing,
-                experimental: {
-                    ...(existing.experimental ?? {}),
-                    asrBackend: 'auto',
-                },
-            });
-        } catch {
-            /* non-fatal; settings can be set later */
-        }
         if (status?.is_complete) {
             await finishSetup();
         } else {
@@ -359,7 +306,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 select so the chosen option is actually visible. */}
             <div className="w-full max-w-md mx-auto mt-6 mb-4 flex flex-col gap-4 text-left">
                 <label className="block">
-                    <span className="block text-sm font-medium mb-1.5 text-white/90">
+                    <span className="block text-sm font-medium mb-1.5">
                         目標語言
                     </span>
                     <select
@@ -556,19 +503,19 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 老師、同學、校規與所在地法律限制。
             </p>
 
-            <div className="w-full max-w-lg mx-auto my-4 rounded-xl border border-amber-400/20 bg-amber-500/10 p-4 text-left text-sm text-white/90 space-y-3">
+            <div className="w-full max-w-lg mx-auto my-4 rounded-xl border border-amber-400/20 bg-amber-500/10 p-4 text-left text-sm space-y-3">
                 <p>開始錄音前，請你自行確認：</p>
-                <ul className="list-disc pl-5 space-y-1 text-white/75">
+                <ul className="list-disc pl-5 space-y-1">
                     <li>是否已取得課堂錄音所需的同意</li>
                     <li>是否符合學校政策、課程規範與當地法律</li>
                     <li>若內容包含第三人聲音，是否涉及隱私或個資風險</li>
                 </ul>
-                <p className="text-white/65">
-                    我們不會替你判斷合法與否，但會把這個提醒保留下來，之後不再反覆打擾。
+                <p className="text-[var(--h18-text-mid)]">
+                    這項確認只會儲存在本機。首次錄音時，請另行允許 ClassNoteAI 使用麥克風。
                 </p>
             </div>
 
-            <label className="w-full max-w-lg mx-auto flex items-start gap-3 rounded-lg border border-white/15 bg-white/5 px-4 py-3 text-left cursor-pointer">
+            <label className="w-full max-w-lg mx-auto flex items-start gap-3 rounded-lg border border-[var(--h18-border)] px-4 py-3 text-left cursor-pointer">
                 <input
                     type="checkbox"
                     checked={consentChecked}
@@ -578,8 +525,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     }}
                     className="mt-1 h-4 w-4 rounded border-white/30 bg-slate-900 text-blue-500"
                 />
-                <span className="text-sm text-white/90">
-                    我了解 ClassNoteAI 只提供本地工具；實際錄音是否合規，仍需由我自行確認並遵守相關規定。
+                <span className="text-sm">
+                    我了解錄音前須取得必要的同意，並遵守相關規定。
                 </span>
             </label>
 
@@ -724,28 +671,28 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         <div className="setup-step welcome-step">
             <h2 className="setup-subtitle">整合 Canvas (可選)</h2>
             <p className="setup-description">
-                如果學校用 Canvas LMS 上課，貼一條 Calendar RSS 進來，
-                ClassNote 會自動把作業到期、考試日期顯示在每堂課的提醒區。
+                若學校使用 Canvas，可先儲存行事曆連結，再到「個人頁 → 整合」讀取並配對課程。
                 <br />
-                這一步可以跳過，之後在「個人頁 → 整合」也能設定。
+                也可以先跳過，之後再設定。
             </p>
 
             <div style={{ marginTop: 18, width: '100%', maxWidth: 480 }}>
-                <label
+                <label htmlFor="setup-canvas-feed"
                     style={{
                         fontSize: 11,
                         letterSpacing: '0.08em',
                         fontWeight: 700,
-                        color: 'rgba(255,255,255,0.7)',
+                        color: 'var(--h18-text-mid)',
                         fontFamily: 'monospace',
                         textTransform: 'uppercase',
                         display: 'block',
                         marginBottom: 6,
                     }}
                 >
-                    Calendar RSS URL (全域，per-user)
+                    Canvas 行事曆連結
                 </label>
                 <input
+                    id="setup-canvas-feed"
                     type="url"
                     value={canvasCalendarRssDraft}
                     onChange={(e) => setCanvasCalendarRssDraft(e.target.value)}
@@ -754,9 +701,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         width: '100%',
                         padding: '10px 12px',
                         borderRadius: 6,
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        background: 'rgba(0,0,0,0.3)',
-                        color: '#fff',
+                        border: '1px solid var(--h18-border)',
+                        background: 'var(--h18-surface2)',
+                        color: 'var(--h18-text)',
                         fontSize: 12,
                         fontFamily: 'monospace',
                         outline: 'none',
@@ -767,12 +714,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     style={{
                         marginTop: 8,
                         fontSize: 11,
-                        color: 'rgba(255,255,255,0.55)',
+                        color: 'var(--h18-text-mid)',
                         lineHeight: 1.55,
                     }}
                 >
-                    Canvas 取得方式：登入 Canvas → Calendar 頁面 → 右下角「Calendar Feed」點擊複製連結。
-                    這條 URL 含你帳號底下所有課程的事件，按一次抓就能幫所有課程建提醒。
+                    登入 Canvas，在 Calendar 頁面點選「Calendar Feed」並複製連結。
+                    持有連結的人可以讀取你的課程行事曆，請勿分享。
                 </p>
                 {canvasIntegrationError && (
                     <div
@@ -782,7 +729,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             background: 'rgba(220, 38, 38, 0.15)',
                             border: '1px solid rgba(220, 38, 38, 0.4)',
                             borderRadius: 6,
-                            color: '#fca5a5',
+                            color: 'var(--h18-hot)',
                             fontSize: 12,
                         }}
                     >
@@ -793,7 +740,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
             <div className="setup-actions" style={{ marginTop: 24 }}>
                 <button
-                    className="setup-button"
+                    className="setup-button secondary"
                     onClick={() => saveCanvasCalendarRssAndContinue(true)}
                     disabled={canvasIntegrationBusy}
                 >
@@ -813,15 +760,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 </button>
             </div>
 
-            <p
-                style={{
-                    marginTop: 18,
-                    fontSize: 10.5,
-                    color: 'rgba(255,255,255,0.5)',
-                }}
-            >
-                跳過了？沒關係 — 之後到「個人頁 → 整合」可隨時設定 + 配對課程。
-            </p>
         </div>
     );
 
@@ -834,156 +772,34 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         </div>
     );
 
-    // v0.6.1: GPU-check step. Reuses the same `requirements-list` /
-    // `requirement-item` classes as the env-check step for visual
-    // consistency with the rest of the wizard (dark translucent cards
-    // on the gradient background). Previously used ad-hoc white
-    // cards that looked out of place.
-    const renderGpuCheck = () => {
-        const rows: { ok: boolean; label: string; detail: string }[] = gpuDetection
-            ? [
-                  {
-                      ok: !!gpuDetection.cuda,
-                      label: 'CUDA (NVIDIA)',
-                      detail: gpuDetection.cuda
-                          ? `${gpuDetection.cuda.gpu_name} · driver ${gpuDetection.cuda.driver_version}`
-                          : '未偵測到 NVIDIA 驅動',
-                  },
-                  {
-                      ok: gpuDetection.vulkan,
-                      label: 'Vulkan',
-                      detail: gpuDetection.vulkan
-                          ? 'Vulkan loader 已存在'
-                          : '未偵測到 Vulkan runtime',
-                  },
-                  {
-                      ok: gpuDetection.metal,
-                      label: 'Metal (macOS)',
-                      detail: gpuDetection.metal ? '原生支援' : '不適用此系統',
-                  },
-              ]
-            : [];
-        const driverHint = gpuDetection?.driver_hint;
-        return (
-            <div className="setup-step review-step">
-                <h2 className="setup-subtitle">硬體加速偵測</h2>
-                <p className="setup-description">硬體資訊供參考。實際加速支援取決於安裝版本。</p>
-
-                {driverHint && (
-                    // Non-blocking driver-version advisory. Matches the
-                    // banner in LocalModelExperimentalSettings so users
-                    // see the same wording in the wizard + in the live
-                    // settings panel.
-                    <div
-                        style={{
-                            display: 'flex',
-                            gap: '0.75rem',
-                            padding: '0.875rem',
-                            marginBottom: '1rem',
-                            borderRadius: '0.5rem',
-                            background:
-                                driverHint.severity === 'warning'
-                                    ? 'rgba(251, 191, 36, 0.08)'
-                                    : 'rgba(59, 130, 246, 0.08)',
-                            border:
-                                driverHint.severity === 'warning'
-                                    ? '1px solid rgba(251, 191, 36, 0.3)'
-                                    : '1px solid rgba(59, 130, 246, 0.3)',
-                        }}
-                    >
-                        <AlertTriangle
-                            className="w-5 h-5"
-                            style={{
-                                marginTop: '0.125rem',
-                                flexShrink: 0,
-                                color:
-                                    driverHint.severity === 'warning'
-                                        ? '#f59e0b'
-                                        : '#3b82f6',
-                            }}
-                        />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                            <div
-                                style={{
-                                    fontSize: '0.875rem',
-                                    fontWeight: 600,
-                                    marginBottom: '0.25rem',
-                                    color:
-                                        driverHint.severity === 'warning'
-                                            ? '#d97706'
-                                            : '#2563eb',
-                                }}
-                            >
-                                {driverHint.title}
-                            </div>
-                            <p
-                                style={{
-                                    fontSize: '0.8125rem',
-                                    lineHeight: 1.5,
-                                    color: 'rgba(255,255,255,0.8)',
-                                    margin: 0,
-                                }}
-                            >
-                                {driverHint.message}
-                            </p>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    void openUrl(driverHint.action_url);
-                                }}
-                                style={{
-                                    marginTop: '0.5rem',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '0.25rem',
-                                    fontSize: '0.8125rem',
-                                    fontWeight: 500,
-                                    color: '#818cf8',
-                                    background: 'transparent',
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    padding: 0,
-                                }}
-                            >
-                                {driverHint.action_label}
-                                <ExternalLink className="w-3.5 h-3.5" />
-                            </button>
-                        </div>
-                    </div>
-                )}
-
+    const renderGpuCheck = () => (
+        <div className="setup-step review-step">
+            <h2 className="setup-subtitle">本機轉錄與硬體資訊</h2>
+            <p className="setup-description">
+                Nemotron 即時英語轉錄使用 CPU，無需安裝額外的顯示卡驅動程式。
+            </p>
+            {hardwareInfo.length > 0 && (
                 <div className="requirements-list">
-                    {rows.map((r) => (
-                        <div
-                            key={r.label}
-                            className={`requirement-item ${r.ok ? 'installed' : 'missing'}`}
-                        >
+                    {hardwareInfo.map(({ label, detail }) => (
+                        <div className="requirement-item installed" key={label}>
                             <div className="requirement-info">
-                                {r.ok ? (
-                                    <CheckCircle className="w-5 h-5" style={{ color: '#22c55e' }} />
-                                ) : (
-                                    <XCircle className="w-5 h-5" style={{ color: 'rgba(255,255,255,0.3)' }} />
-                                )}
+                                <CheckCircle className="w-5 h-5 text-green-500" />
                                 <div className="requirement-details">
-                                    <span className="requirement-name">{r.label}</span>
-                                    <span className="requirement-desc">{r.detail}</span>
+                                    <span className="requirement-name">{label}</span>
+                                    <span className="requirement-desc">{detail}</span>
                                 </div>
                             </div>
                         </div>
                     ))}
                 </div>
-
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
-                        className="btn-primary"
-                        onClick={continueFromGpuCheck}
-                    >
-                        繼續 <ArrowRight className="w-5 h-5" />
-                    </button>
-                </div>
+            )}
+            <div className="setup-actions">
+                <button className="setup-button primary" onClick={continueFromGpuCheck}>
+                    繼續 <ArrowRight className="w-5 h-5" />
+                </button>
             </div>
-        );
-    };
+        </div>
+    );
 
     // Render review step
     const renderReview = () => {

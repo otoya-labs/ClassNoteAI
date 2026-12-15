@@ -172,8 +172,7 @@ impl Database {
     /// We do NOT filter `is_deleted` here — a soft-deleted session is
     /// still legitimately the owner's, and the verify helper just needs
     /// to refuse cross-user writes; "the session is in trash" is a
-    /// separate concern handled at the message-write level (currently
-    /// not enforced — see cp75.22 follow-up).
+    /// separate concern handled at the message-write level.
     pub fn find_chat_session_owner(&self, session_id: &str) -> Option<String> {
         self.conn
             .query_row(
@@ -2052,19 +2051,29 @@ impl Database {
         // the sidebar, reopened and my conversation was gone."
         //
         // The upsert below mutates the existing row in place instead,
-        // keeping child messages intact.
-        self.conn.execute(
+        // keeping child messages intact. Check ownership in the same
+        // statement so a delayed write cannot move or revive a session.
+        // IS compares nullable lecture IDs, including global conversations.
+        let changed = self.conn.execute(
             "INSERT INTO chat_sessions (id, lecture_id, user_id, title, summary, created_at, updated_at, is_deleted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE ?2 IS NULL OR EXISTS (
+                SELECT 1 FROM lectures l JOIN courses c ON c.id = l.course_id
+                WHERE l.id = ?2 AND c.user_id = ?3 AND l.is_deleted = 0 AND c.is_deleted = 0
+             )
              ON CONFLICT(id) DO UPDATE SET
-                lecture_id = excluded.lecture_id,
-                user_id = excluded.user_id,
                 title = excluded.title,
                 summary = excluded.summary,
                 updated_at = excluded.updated_at,
-                is_deleted = excluded.is_deleted",
+                is_deleted = excluded.is_deleted
+             WHERE chat_sessions.user_id = excluded.user_id
+               AND chat_sessions.lecture_id IS excluded.lecture_id
+               AND chat_sessions.is_deleted = 0",
             rusqlite::params![id, lecture_id, user_id, title, summary, created_at, updated_at, is_deleted as i32]
         )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -2127,11 +2136,20 @@ impl Database {
         sources: Option<&str>,
         timestamp: &str,
     ) -> SqlResult<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO chat_messages (id, session_id, role, content, sources, timestamp) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        // A message ID is permanently bound to its original session.
+        let changed = self.conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, sources, timestamp)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM chat_sessions WHERE id = ?2 AND is_deleted = 0)
+             ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role, content = excluded.content,
+                sources = excluded.sources, timestamp = excluded.timestamp
+             WHERE chat_messages.session_id = excluded.session_id",
             rusqlite::params![id, session_id, role, content, sources, timestamp]
         )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -2169,7 +2187,7 @@ impl Database {
             "SELECT m.id, m.session_id, m.role, m.content, m.sources, m.timestamp 
              FROM chat_messages m
              INNER JOIN chat_sessions s ON m.session_id = s.id
-             WHERE s.user_id = ?1 ORDER BY m.timestamp ASC",
+             WHERE s.user_id = ?1 AND s.is_deleted = 0 ORDER BY m.timestamp ASC",
         )?;
         let msgs: Vec<_> = stmt
             .query_map([user_id], |row| {

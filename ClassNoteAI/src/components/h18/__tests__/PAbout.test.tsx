@@ -1,14 +1,18 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PAbout } from '../ProfilePanes';
+import { PAbout, PAppearance } from '../ProfilePanes';
+import { confirmService } from '../../../services/confirmService';
+import { setupService } from '../../../services/setupService';
+import { toastService } from '../../../services/toastService';
 
-const { checkForUpdates, openUrl } = vi.hoisted(() => ({
+const { checkForUpdates, openUrl, update } = vi.hoisted(() => ({
     checkForUpdates: vi.fn(),
     openUrl: vi.fn(),
+    update: vi.fn(),
 }));
 
 vi.mock('../useAppSettings', () => ({
-    useAppSettings: () => ({ settings: {}, update: vi.fn() }),
+    useAppSettings: () => ({ settings: { appearance: { density: 'compact', fontSize: 'large' } }, update }),
 }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '0.7.1' }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl }));
@@ -16,9 +20,35 @@ vi.mock('../../../services/updateService', () => ({ updateService: { checkForUpd
 
 afterEach(() => {
     vi.clearAllMocks();
+    vi.restoreAllMocks();
+});
+
+it('hides unsupported appearance controls while retaining stored preferences', () => {
+    render(<PAppearance effectiveTheme="light" onToggleTheme={vi.fn()} applyTheme={vi.fn()} />);
+    expect(screen.queryByText(/緊湊模式|基準字級|prefers-color-scheme|appearance\.themeMode/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '跟隨系統' }));
+    expect(update).toHaveBeenCalledWith({
+        appearance: { density: 'compact', fontSize: 'large', themeMode: 'system' },
+    });
 });
 
 describe('About page updates', () => {
+    it('explains that resetting setup applies on the next launch', async () => {
+        const ask = vi.spyOn(confirmService, 'ask').mockResolvedValue(true);
+        const reset = vi.spyOn(setupService, 'resetStatus').mockResolvedValue(undefined);
+        const toast = vi.spyOn(toastService, 'show');
+        render(<PAbout />);
+        fireEvent.click(screen.getByRole('button', { name: '重置' }));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+            message: '下次啟動時會開啟設定精靈',
+        })));
+        expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+            confirmLabel: '下次啟動時重新設定',
+            message: expect.stringContaining('程式不會自動關閉'),
+        }));
+        expect(reset).toHaveBeenCalledOnce();
+    });
+
     it('opens the download page for the detected prerelease', async () => {
         checkForUpdates.mockResolvedValueOnce({ available: true, version: '0.8.0-beta.2' });
         render(<PAbout />);

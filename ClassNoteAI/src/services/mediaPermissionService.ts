@@ -1,3 +1,5 @@
+import { getPlatform } from '../utils/platform';
+
 export type MicrophonePermissionState =
   | 'granted'
   | 'prompt'
@@ -8,6 +10,23 @@ export type MicrophonePermissionState =
 export interface MicrophonePermissionSnapshot {
   state: MicrophonePermissionState;
   supported: boolean;
+}
+
+// getUserMedia rejects with DOMException, which need not inherit Error
+// in every webview.
+export function isMediaError(error: unknown): error is Error | DOMException {
+  return error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException);
+}
+
+export function microphonePermissionHelp(): string {
+  switch (getPlatform()) {
+    case 'windows':
+      return '麥克風權限被拒絕。請在 Windows 設定搜尋「麥克風隱私權設定」，開啟麥克風存取權，並允許桌面應用程式存取麥克風。';
+    case 'macos':
+      return '麥克風權限被拒絕。請在 macOS「系統設定 → 隱私權與安全性 → 麥克風」允許 ClassNoteAI 存取，舊版可在「系統偏好設定 → 安全性與隱私權」調整。';
+    default:
+      return '麥克風權限被拒絕。請在系統的隱私權或音訊設定中允許 ClassNoteAI 存取麥克風。';
+  }
 }
 
 class MediaPermissionService {
@@ -69,25 +88,20 @@ class MediaPermissionService {
 
   isRecoverableDeviceSelectionError(error: unknown): boolean {
     return (
-      error instanceof Error &&
+      isMediaError(error) &&
       (error.name === 'OverconstrainedError' || error.name === 'NotFoundError')
     );
   }
 
   normalizeMicrophoneError(error: unknown): Error {
-    if (!(error instanceof Error)) {
+    if (!isMediaError(error)) {
       return new Error('麥克風初始化失敗');
     }
 
     switch (error.name) {
       case 'NotAllowedError':
       case 'SecurityError':
-        // Keep the OS-specific breadcrumbs — this is a native Tauri app,
-        // not a browser tab, and users who hit this often don't know
-        // where the permission lives. Restored from v0.6.0-alpha.9 #94.
-        return new Error(
-          '麥克風權限被拒絕，請到系統設定（macOS：系統偏好設定 → 安全性與隱私權 → 麥克風；Windows：設定 → 隱私權 → 麥克風）允許 ClassNote AI 使用麥克風',
-        );
+        return new Error(microphonePermissionHelp());
       case 'NotFoundError':
         return new Error('未找到可用的麥克風設備，請檢查設備連接');
       case 'NotReadableError':

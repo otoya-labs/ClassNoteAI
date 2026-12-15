@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import AIChatPanel from './AIChatPanel';
 import { storageService } from '../services/storageService';
 
@@ -16,6 +16,25 @@ import { storageService } from '../services/storageService';
 export default function AIChatWindow() {
     const params = new URLSearchParams(window.location.search);
     const lectureId = params.get('lectureId') ?? '';
+    const [accountChanged, setAccountChanged] = useState(false);
+
+    // The main and detached webviews do not share the in-memory auth
+    // singleton. Discard the panel as soon as the main window signs out.
+    useEffect(() => {
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === null) return setAccountChanged(true);
+            if (event.key !== 'classnote_current_user') return;
+            try {
+                const from = JSON.parse(event.oldValue || 'null')?.username;
+                const to = JSON.parse(event.newValue || 'null')?.username;
+                if (!to || from !== to) setAccountChanged(true);
+            } catch {
+                setAccountChanged(true);
+            }
+        };
+        window.addEventListener('storage', onStorage);
+        return () => window.removeEventListener('storage', onStorage);
+    }, []);
 
     useEffect(() => {
         (async () => {
@@ -58,6 +77,10 @@ export default function AIChatWindow() {
             }
         };
     }, []);
+
+    if (accountChanged) {
+        return <p role="alert">帳號已變更，請從主視窗重新開啟 AI 助教。</p>;
+    }
 
     if (!lectureId) {
         return (

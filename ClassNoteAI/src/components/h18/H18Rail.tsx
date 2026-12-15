@@ -12,7 +12,7 @@
  * (urgent = due today/tomorrow OR announcement <24h, pending state).
  */
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Home, BookText, Sparkles } from 'lucide-react';
 import type { Course } from '../../types';
 import type { H18ActiveNav } from '../../types/h18Nav';
@@ -60,7 +60,16 @@ export default function H18Rail({
 }: H18RailProps) {
     const [menu, setMenu] = useState<MenuState | null>(null);
     const isActive = (key: string) => activeNav === key;
-    const isCourseActive = (id: string) => activeNav === `course:${id}`;
+    const isCourseActive = (id: string) => activeNav === `course:${id}` ||
+        activeNav === `course-edit:${id}` || activeNav.startsWith(`review:${id}:`);
+    // Keep course numbers visible when several titles share a prefix.
+    const chips = useMemo(() => {
+        const codes = courses.map(c => courseShort(c.title, c.keywords));
+        const duplicated = new Set(codes.filter((code, i) => codes.indexOf(code) !== i));
+        return courses.map((course, i) => duplicated.has(codes[i])
+            ? course.title.match(/\b\d{2,4}[A-Za-z]?\b/)?.[0] ?? codes[i]
+            : codes[i]);
+    }, [courses]);
     const menuCourse = menu ? courses.find((c) => c.id === menu.courseId) : null;
     const urgentLookup = (id: string): number => {
         if (!urgentByCourseId) return 0;
@@ -91,9 +100,9 @@ export default function H18Rail({
 
             <div className={s.divider} />
 
-            {courses.map((c) => {
+            {courses.map((c, i) => {
                 const color = courseColor(c.id);
-                const short = courseShort(c.title, c.keywords);
+                const short = chips[i];
                 const active = isCourseActive(c.id);
                 const unread = urgentLookup(c.id);
                 return (

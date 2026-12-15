@@ -15,11 +15,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const startMock = vi.fn().mockResolvedValue(undefined);
 const stopMock = vi.fn().mockResolvedValue(undefined);
+const pauseMock = vi.fn().mockResolvedValue(undefined);
 const pushAudioMock = vi.fn().mockResolvedValue(undefined);
 vi.mock('../streaming/asrPipeline', () => ({
   asrPipeline: {
     start: (...args: unknown[]) => startMock(...args),
     stop: () => stopMock(),
+    pause: () => pauseMock(),
     pushAudio: (chunk: Int16Array) => pushAudioMock(chunk),
   },
 }));
@@ -40,6 +42,7 @@ function fakeChunk(samples: number[] = [1, 2, 3]): AudioChunk {
 beforeEach(() => {
   startMock.mockClear();
   stopMock.mockClear();
+  pauseMock.mockClear();
   pushAudioMock.mockClear();
 });
 
@@ -122,9 +125,11 @@ describe('transcriptionService.addAudioChunk — implicit start', () => {
 });
 
 describe('transcriptionService.pause / resume — regression #R3', () => {
-  it('pause() does NOT stop the underlying session', async () => {
+  it('pause() marks one utterance boundary without stopping the lecture', async () => {
     await transcriptionService.start();
     transcriptionService.pause();
+    transcriptionService.pause();
+    expect(pauseMock).toHaveBeenCalledTimes(1);
     expect(stopMock).not.toHaveBeenCalled();
   });
 
