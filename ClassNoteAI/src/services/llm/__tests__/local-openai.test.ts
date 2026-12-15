@@ -57,9 +57,23 @@ describe('local OpenAI-compatible provider', () => {
   it('fails locally when the selected server is offline', async () => {
     configure();
     http.mockRejectedValueOnce(new Error('offline'));
-    await expect(chat([{ role: 'user', content: 'CS 101' }])).rejects.toThrow('offline');
+    await expect(chat([{ role: 'user', content: 'CS 101' }])).rejects.toMatchObject({
+      kind: 'network', providerId: LOCAL_PROVIDER_ID, message: expect.stringContaining('無法連上本機 AI'),
+    });
     expect(http).toHaveBeenCalledTimes(1);
     expect(http.mock.calls[0][0]).toBe(endpoint + '/chat/completions');
+  });
+
+  it('gives recovery steps on native connection errors without retrying in the cloud', async () => {
+    configure();
+    const error = 'error sending request for url (' + endpoint + '/chat/completions)';
+    http.mockRejectedValueOnce(error).mockRejectedValueOnce(new Error(error));
+    await expect(discoverLocalModels(endpoint)).rejects.toThrow('啟動模型服務');
+    const stream = chatStream([{ role: 'user', content: 'Which key?' }]);
+    await expect(stream.next()).rejects.toMatchObject({
+      kind: 'network', message: expect.stringContaining('重新讀取模型'),
+    });
+    expect(http.mock.calls.map(([url]) => url)).toEqual([endpoint + '/models', endpoint + '/chat/completions']);
   });
 
   it('streams through the selected local model and records token usage', async () => {
