@@ -120,6 +120,10 @@ vi.mock('../../../services/examMarksStore', () => ({
 // cp75.32 — added generateQA + extractActionItems stubs (default []).
 // `targets=['qa']` selection wires `generateQA` so existing tests must
 // not crash when the runtime imports it from this mock.
+vi.mock('../../../services/llm/registry', () => ({
+    resolveActiveProvider: vi.fn(async () => ({})),
+}));
+
 vi.mock('../../../services/llm/tasks', () => ({
     summarizeStream: vi.fn(async function* () {
         yield { phase: 'reduce-delta', delta: '## 摘要\n' };

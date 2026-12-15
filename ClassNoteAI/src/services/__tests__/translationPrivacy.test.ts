@@ -15,6 +15,68 @@ beforeEach(() => {
 });
 
 describe('subtitle translation privacy', () => {
+  it('drains local subtitles without requests or retries when Gemma is not installed', async () => {
+    getAppSettings.mockResolvedValue(null);
+    setMockInvokeResult('get_gemma_status', { model_present: false, sidecar_running: false });
+    const events: SubtitleEvent[] = [];
+    const unsubscribe = subtitleStream.subscribe(event => events.push(event));
+    try {
+      for (const id of ['one', 'two', 'three']) {
+        translationPipeline.enqueue({ id, sessionId: 'lecture', textEn: id, enqueuedAt: 0 });
+      }
+      await translationPipeline.awaitDrain();
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('get_gemma_status');
+      expect(events.some(event => event.kind === 'translation_failed')).toBe(false);
+      expect(translationPipeline.getQueueLength()).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('checks again when a new recording starts after installing Gemma', async () => {
+    getAppSettings.mockResolvedValue({ translation: { provider: 'gemma', gemma_endpoint: '' } });
+    setMockInvokeResult('get_gemma_status', { model_present: false, sidecar_running: false });
+    translationPipeline.enqueue({ id: 'a', sessionId: 'first', textEn: 'One.', enqueuedAt: 0 });
+    await translationPipeline.awaitDrain();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_gemma_status');
+
+    translationPipeline.reset();
+    setMockInvokeResult('get_gemma_status', { model_present: true, sidecar_running: false });
+    setMockInvokeResult('translate_rough', { translated_text: '二', source: 'rough' });
+    translationPipeline.enqueue({ id: 'b', sessionId: 'next', textEn: 'Two.', enqueuedAt: 0 });
+    await translationPipeline.awaitDrain();
+    expect(invoke).toHaveBeenCalledWith('translate_rough', expect.objectContaining({
+      provider: 'gemma', gemmaEndpoint: undefined,
+    }));
+  });
+
+  it.each([
+    { model_present: false, sidecar_running: true },
+    new Error('status unavailable'),
+  ])('attempts translation when the sidecar is running or status is unknown (%s)', async status => {
+    getAppSettings.mockResolvedValue(null);
+    setMockInvokeResult('get_gemma_status', status);
+    setMockInvokeResult('translate_rough', { translated_text: '測試', source: 'rough' });
+    translationPipeline.enqueue({ id: 'a', sessionId: 'lecture', textEn: 'Test.', enqueuedAt: 0 });
+    await translationPipeline.awaitDrain();
+    expect(invoke).toHaveBeenCalledWith('translate_rough', expect.objectContaining({ provider: 'gemma' }));
+  });
+
+  it.each([
+    { provider: 'gemma', gemma_endpoint: 'http://127.0.0.1:9090' },
+    { provider: 'gemma', gemma_endpoint: 'http://127.0.0.1:8080' },
+    { provider: 'local', gemma_endpoint: undefined },
+  ])('honors an explicit provider or endpoint (%s)', async translation => {
+    getAppSettings.mockResolvedValue({ translation });
+    setMockInvokeResult('get_gemma_status', { model_present: false, sidecar_running: false });
+    setMockInvokeResult('translate_rough', { translated_text: '測試', source: 'rough' });
+    translationPipeline.enqueue({ id: 'a', sessionId: 'lecture', textEn: 'Test.', enqueuedAt: 0 });
+    await translationPipeline.awaitDrain();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('translate_rough', expect.objectContaining({
+      provider: translation.provider, gemmaEndpoint: translation.gemma_endpoint,
+    }));
+  });
+
   it.each([undefined, 'gemma', 'local'])('never falls back to Google from %s', async provider => {
     getAppSettings.mockResolvedValue(provider ? { translation: { provider } } : null);
     setMockInvokeResult('translate_rough', new Error('local model unavailable'));
