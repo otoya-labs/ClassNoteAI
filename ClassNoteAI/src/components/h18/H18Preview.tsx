@@ -77,6 +77,7 @@ function shortDate(iso?: string): string {
 
 function formatDuration(seconds?: number): string {
     if (!seconds || seconds < 1) return '—';
+    if (seconds < 60) return `${seconds}s`;
     const m = Math.floor(seconds / 60);
     if (m < 60) return `${m}m`;
     return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`;

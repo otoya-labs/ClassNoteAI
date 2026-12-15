@@ -1528,7 +1528,10 @@ Rules:
   });
   trackUsage(provider!.descriptor.id, model, 'syllabus', res.usage);
   try {
-    const parsed = JSON.parse(res.content) as SyllabusInfo;
+    // Some compatible models wrap structured replies in a Markdown block.
+    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(res.content.trim());
+    const parsed = JSON.parse(fenced?.[1] ?? res.content) as SyllabusInfo;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     // Models sometimes add example calendar dates to an undated Week 1 /
     // Week 2 list. Do this before merging so existing user dates survive.
     const source = description ?? '';

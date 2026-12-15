@@ -114,6 +114,14 @@ describe('local OpenAI-compatible provider', () => {
     expect(body.messages[1].content[1].image_url.url).toBe('data:image/png;base64,eA==');
   });
 
+  it('accepts a fenced syllabus object and rejects non-object replies', async () => {
+    configure();
+    http.mockResolvedValueOnce(completion('```json\n{"instructor":"Sam Example"}\n```'))
+      .mockResolvedValueOnce(completion('["wrong shape"]'));
+    expect(await extractSyllabus('CS 101', 'Sam Example')).toEqual({ instructor: 'Sam Example' });
+    expect(await extractSyllabus('CS 101', 'Sam Example')).toEqual({});
+  });
+
   it('keeps undated topics free of invented calendar dates without removing explicit dates', async () => {
     configure();
     const response = JSON.stringify({
