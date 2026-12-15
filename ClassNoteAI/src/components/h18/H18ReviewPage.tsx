@@ -204,7 +204,7 @@ export default function H18ReviewPage({
     const [audioSrc, setAudioSrc] = useState<string | null>(null);
     const [audioErr, setAudioErr] = useState<string | null>(null);
     const [currentSec, setCurrentSec] = useState(0);
-    const [seekTo, setSeekTo] = useState<number | null>(null);
+    const [seekTo, setSeekTo] = useState<{ seconds: number } | null>(null);
     const [autoFollow, setAutoFollow] = useState(true);
     const [activeSubId, setActiveSubId] = useState<string | null>(null);
 
@@ -396,6 +396,9 @@ export default function H18ReviewPage({
     useEffect(() => {
         const cur = loadUserNotes(lectureId);
         setTab('notes');
+        setAudioOpen(false);
+        setSeekTo(null);
+        setCurrentSec(0);
         setEditingNotes(false);
         setNotesDraft(cur);
         setNotesSavedAt(null);
@@ -606,7 +609,8 @@ export default function H18ReviewPage({
     const examCount = (note?.qa_records?.length ?? 0) + examMarks.length;
 
     const startSeek = (sec: number) => {
-        setSeekTo(sec);
+        // Each click is a new request, including replaying the same mark.
+        setSeekTo({ seconds: sec });
         // open audio bar if user wants to hear it
         if (audioSrc && !audioOpen) setAudioOpen(true);
     };
