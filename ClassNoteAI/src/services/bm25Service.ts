@@ -24,6 +24,8 @@
  */
 
 import MiniSearch from 'minisearch';
+import { authService } from './authService';
+import { queryEvidence, tokenizePassage } from './retrievalTerms';
 import { embeddingStorageService, type EmbeddingRecord } from './embeddingStorageService';
 
 export interface BM25Result {
@@ -42,13 +44,15 @@ class BM25Service {
      *  the embeddings table so we inherit whatever chunking the dense
      *  side used — keeps BM25 and dense voting on the same unit. */
     private async ensureIndex(lectureId: string) {
-        const hit = this.indices.get(lectureId);
+        const owner = authService.getUserIdSegment();
+        const key = JSON.stringify([owner, lectureId]);
+        const hit = this.indices.get(key);
         if (hit) return hit;
 
-        const chunks = await embeddingStorageService.getEmbeddingsByLecture(lectureId);
+        const chunks = await embeddingStorageService.getEmbeddingsByLecture(lectureId, false);
         const index = new MiniSearch<{ id: string; text: string }>({
             fields: ['text'],
-            storeFields: ['id'],
+            tokenize: tokenizePassage,
             searchOptions: {
                 boost: { text: 1 },
                 // These hits can become cited evidence without any dense
@@ -60,13 +64,15 @@ class BM25Service {
         });
         index.addAll(chunks.map((c) => ({ id: c.id, text: c.chunkText })));
         const entry = { index, chunks: new Map(chunks.map(c => [c.id, c])) };
-        this.indices.set(lectureId, entry);
+        if (chunks.length && owner === authService.getUserIdSegment()) this.indices.set(key, entry);
         return entry;
     }
 
     /** Drop the cache for a lecture (call after re-indexing embeddings). */
     public invalidate(lectureId: string) {
-        this.indices.delete(lectureId);
+        for (const key of this.indices.keys()) {
+            if (JSON.parse(key)[1] === lectureId) this.indices.delete(key);
+        }
     }
 
     /** Top-K chunks for `query`. Returns chunk ids + raw BM25-ish score.
@@ -75,13 +81,12 @@ class BM25Service {
     public async search(lectureId: string, query: string, topK = 20): Promise<BM25Result[]> {
         // A hit on "what is the" alone is not evidence for the subject
         // of the question, especially with no embedding model available.
-        const terms = query.replace(/\b(?:a|an|the|and|of|on|in|at|for|to|about|that|this|it|was|is|are|be|do|does|did|what|where|how|why|when|which|who|can|could|you|please|me|explain|tell|lecture|class|course)\b/gi, ' ').trim();
-        if (!terms) return [];
+        if (!tokenizePassage(query).length) return [];
         const { index, chunks } = await this.ensureIndex(lectureId);
-        const hits = index.search(terms).slice(0, topK);
+        const hits = index.search(query).slice(0, topK);
         return hits.flatMap(h => {
             const chunk = chunks.get(String(h.id));
-            return chunk && chunk.lectureId === lectureId
+            return chunk && chunk.lectureId === lectureId && queryEvidence(query, chunk.chunkText)
                 ? [{ chunkId: chunk.id, score: h.score, chunk }]
                 : [];
         });

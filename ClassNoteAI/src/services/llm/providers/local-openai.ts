@@ -45,12 +45,27 @@ export function saveLocalConnection(connection: LocalConnection | null): void {
   }
 }
 
+function localRequestFailed(error: unknown): never {
+  // Tauri may reject with a string instead of an Error. Preserve API,
+  // parsing and cancellation failures instead of calling them all offline.
+  if (!(error instanceof LLMError) && !/abort/i.test(String(error)) &&
+      /error sending request|failed to fetch|fetch failed|connection refused|^offline$/i.test(
+        error instanceof Error ? error.message : String(error),
+      )) {
+    throw new LLMError(
+      '無法連上本機 AI。請啟動模型服務，再到「個人頁 → 雲端 AI 助理 → 本機 AI」檢查網址並重新讀取模型。',
+      'network', LOCAL_PROVIDER_ID, error,
+    );
+  }
+  throw error;
+}
+
 export async function discoverLocalModels(endpoint: string): Promise<string[]> {
   const response = await fetch(localEndpoint(endpoint) + '/models', {
     maxRedirections: 0,
     connectTimeout: 5000,
     signal: AbortSignal.timeout(10000),
-  });
+  }).catch(localRequestFailed);
   if (!response.ok) throw new Error('讀取模型失敗，HTTP ' + response.status);
   const { data } = await response.json();
   const ids = new Set<string>();
@@ -111,10 +126,14 @@ export class LocalOpenAIProvider implements LLMProvider {
   }
 
   async complete(request: LLMRequest) {
-    return completeOpenAICompatible(this.config(request), request);
+    return completeOpenAICompatible(this.config(request), request).catch(localRequestFailed);
   }
 
   async *stream(request: LLMRequest) {
-    yield* streamOpenAICompatible(this.config(request), request);
+    try {
+      yield* streamOpenAICompatible(this.config(request), request);
+    } catch (error) {
+      localRequestFailed(error);
+    }
   }
 }

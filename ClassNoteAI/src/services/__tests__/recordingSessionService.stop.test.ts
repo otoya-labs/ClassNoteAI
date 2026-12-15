@@ -835,6 +835,24 @@ describe('stop() · background summary', () => {
 });
 
 describe('stop() · background RAG index', () => {
+    it('indexes the refined transcript without replacing slides and tracks a returned failure', async () => {
+        const { ragService } = await import('../ragService');
+        vi.mocked(ragService.indexLecture).mockResolvedValueOnce({ success: false, chunksCount: 0 });
+        storageMockState.subsForLecture = [
+            { text_en: 'Rough', fine_text: 'Refined' },
+            { text_en: '', text_zh: '原文' },
+        ];
+        await recordingSessionService.start('c', 'lecture-1');
+        await recordingSessionService.stop();
+        await vi.waitFor(() => expect(ragService.indexLecture).toHaveBeenCalledWith(
+            'lecture-1', null, 'Refined\n原文', expect.any(Function),
+        ));
+        const task = trackerCalls.find(c => c.fn === 'start' && c.input.kind === 'index');
+        expect(task).toBeDefined();
+        expect(trackerCalls).toContainEqual({ fn: 'fail', id: task!.id, err: '無法更新課堂索引' });
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+    });
+
     it('failure → tracker fail (does not affect stop pipeline status)', async () => {
         ragShouldThrow = true;
         await recordingSessionService.start('c', 'lecture-1');

@@ -6,10 +6,10 @@
  *
  * 留白：
  *  - Multi-session list — 我們先用單一 default session，session 切換留 P6.x
- *  - Lecture-scoped citations — 同 dock，沒 RAG hover
  */
 
 import { useEffect, useRef, useState } from 'react';
+import AISources from './AISources';
 import { isMac } from '../../utils/platform';
 import { useAIHistory, type AIMsg, type AIContext } from './useAIHistory';
 import { keymapService } from '../../services/keymapService';
@@ -116,7 +116,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                             {scope} · {userMsgCount} 個提問
                         </div>
                     </div>
-                    {aiContext?.label && <span className={s.headBadge}>{aiContext.label}</span>}
+                    {aiContext?.label && <span className={s.headBadge} title={aiContext.label}>{aiContext.label}</span>}
                 </div>
 
                 <div className={s.body} ref={bodyRef}>
@@ -180,7 +180,7 @@ function Bubble({ m }: { m: AIMsg }) {
                 </span>
             )}
             {m.text}
-            {m.cites?.length ? <div className={s.msgHint}>參考資料 · {m.cites.map(c => c.l).join('、')}</div> : null}
+            <AISources message={m} />
         </div>
     );
 }

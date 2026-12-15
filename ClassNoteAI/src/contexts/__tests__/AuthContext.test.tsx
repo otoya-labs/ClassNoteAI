@@ -11,7 +11,10 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, act } from '@testing-library/react';
+import { render, act, screen, fireEvent } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
+import { setMockInvokeResult } from '../../test/setup';
+import LoginScreen from '../../components/LoginScreen';
 import { AuthProvider, useAuth } from '../AuthContext';
 import { authService } from '../../services/authService';
 import { recordingSessionService } from '../../services/recordingSessionService';
@@ -65,6 +68,53 @@ describe('AuthContext.logout · Phase 7 R-1', () => {
         });
 
         expect(resetSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears only the signed-in account credentials while preserving local preferences', async () => {
+        keyStore.set('github-models', 'pat', 'legacy');
+        await authService.setCurrentUser('alex.lee');
+        keyStore.set('github-models', 'pat', 'other');
+        await authService.setCurrentUser('alex');
+        keyStore.set('github-models', 'pat', 'mine');
+        keyStore.set('chatgpt-oauth', 'refreshToken', 'refresh');
+        keyStore.set('local-openai', 'connection', 'my-local-model');
+        const auth = mountAuth();
+        await act(async () => { await auth.logout(); });
+        expect(authService.getUser()).toBeNull();
+        expect(keyStore.get('github-models', 'pat')).toBe('legacy');
+        expect(localStorage.getItem('llm.alex.lee.github-models.pat')).toBe('other');
+        expect(localStorage.getItem('llm.alex.github-models.pat')).toBeNull();
+        expect(localStorage.getItem('llm.alex.chatgpt-oauth.refreshToken')).toBeNull();
+        expect(localStorage.getItem('llm.alex.local-openai.connection')).toBe('my-local-model');
+    });
+
+    it('preserves provider credentials when logging into an existing account', async () => {
+        setMockInvokeResult('check_local_user', true);
+        await authService.setCurrentUser('alex');
+        keyStore.set('github-models', 'pat', 'mine');
+        authService.logout();
+        const auth = mountAuth();
+        await act(async () => { expect(await auth.login('alex')).toBe(true); });
+        expect(keyStore.get('github-models', 'pat')).toBe('mine');
+    });
+
+    it.each([
+        ['check_local_user', '無法讀取本機帳號，請稍後再試。'],
+        ['register_local_user', '無法建立帳號，請稍後再試。'],
+    ])('keeps the login page open when %s fails', async (command, message) => {
+        const complete = vi.fn();
+        setMockInvokeResult(command, new Error('database unavailable'));
+        render(<AuthProvider><LoginScreen onComplete={complete} /></AuthProvider>);
+        const input = screen.getByPlaceholderText('用戶名 (Username)');
+        fireEvent.change(input, { target: { value: 'alex' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(await screen.findByText(message)).toBeInTheDocument();
+        expect(complete).not.toHaveBeenCalled();
+        expect(authService.getUser()).toBeNull();
+        expect(localStorage.getItem('classnote_current_user')).toBeNull();
+        if (command === 'check_local_user') {
+            expect(invoke).not.toHaveBeenCalledWith('register_local_user', { username: 'alex' });
+        }
     });
 
     it('wipes every stored API key (clearAll behavior)', async () => {

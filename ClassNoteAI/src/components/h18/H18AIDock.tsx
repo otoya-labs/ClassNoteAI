@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import AISources from './AISources';
 import { isMac } from '../../utils/platform';
 import { useAIHistory, type AIMsg, type AIContext } from './useAIHistory';
 import s from './H18AIDock.module.css';
@@ -76,7 +77,7 @@ export default function H18AIDock({
                 <div className={s.head}>
                     <span className={s.headIcon} aria-hidden>✦</span>
                     <span className={s.headTitle}>AI 助教</span>
-                    <span className={s.contextPill}>
+                    <span className={s.contextPill} title={aiContext?.label || contextHint}>
                         {aiContext?.label || contextHint || (aiContext?.kind === 'lecture' ? '目前課堂' : aiContext?.kind === 'course' ? '目前課程' : '全域對話')}
                     </span>
                     <div style={{ flex: 1 }} />
@@ -169,15 +170,7 @@ function Bubble({ m }: { m: AIMsg }) {
                 </span>
             )}
             {m.text}
-            {m.cites && m.cites.length > 0 && (
-                <div className={s.cites}>
-                    {m.cites.map((c, j) => (
-                        <span key={j} className={s.cite}>
-                            → {c.l}
-                        </span>
-                    ))}
-                </div>
-            )}
+            <AISources message={m} />
         </div>
     );
 }

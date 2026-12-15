@@ -266,6 +266,10 @@
 }
 
 .heroMeta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
     font-size: 12px;
     color: var(--h18-text-mid);
     margin-top: 4px;
@@ -379,6 +383,13 @@
 }
 
 /* Transcript ─────────────────────────────────────────────────── */
+.pdfPane {
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--h18-surface);
+}
+
 .transcript {
     background: var(--h18-surface);
     overflow: auto;

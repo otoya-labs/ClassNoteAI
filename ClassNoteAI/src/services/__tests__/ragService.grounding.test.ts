@@ -95,6 +95,25 @@ it('uses a keyword hit when embeddings fail and the original question when trans
     expect(course.chunks.map(h => h.chunk.lectureId)).toEqual(['one']);
 });
 
+it('finds a specific code even when a different lecture has a stronger dense hit', async () => {
+    const exact = hit('one', 'real', 'Cedar-27 received a tuition waiver.', .48);
+    setMockInvokeResult('semantic_search_course', [second]);
+    setMockInvokeResult('get_embeddings_by_lecture', [exact, unrelated]);
+    const res = await ragService.retrieveCourseContext('Cedar-27', 'db');
+    expect(res.chunks.map(h => h.chunk.id)).toContain('real');
+    expect(vi.mocked(invoke).mock.calls).toContainEqual(['get_embeddings_by_lecture', {
+        lectureId: 'one', includeVectors: false, userId: 'test-owner',
+    }]);
+});
+
+it('does not promote an unrelated Chinese page just because the question is Chinese', async () => {
+    vi.mocked(http).mockResolvedValueOnce(completion('What is a primary key?'));
+    const noise = hit('two', 'zh', '水平分片的路由條件。', .71, 3);
+    setMockInvokeResult('semantic_search_course', [noise, definition]);
+    const result = await ragService.retrieveCourseContext('什麼是主鍵？', 'db');
+    expect(result.chunks[0].chunk.id).toBe('key-1');
+});
+
 it('preserves short slide text and page numbers and refreshes BM25 after replacement', async () => {
     setMockInvokeResult('get_embeddings_by_lecture', [weak]);
     expect((await ragService.retrieveContext('weather', 'one')).chunks).toHaveLength(1);
@@ -156,7 +175,9 @@ it('does not cite examples as evidence for an exam date when no embeddings are a
 it('does not switch from a selected offline local provider to an available cloud service', async () => {
     keyStore.set('github-models', 'pat', 'fake-fixture-only');
     vi.mocked(http).mockRejectedValueOnce(new Error('offline'));
-    await expect(ragService.chat('Which exam date?', 'one')).rejects.toThrow('offline');
+    await expect(ragService.chat('Which exam date?', 'one')).rejects.toMatchObject({
+        kind: 'network', providerId: LOCAL_PROVIDER_ID, cause: expect.objectContaining({ message: 'offline' }),
+    });
     expect(vi.mocked(http).mock.calls.map(([url]) => url)).toEqual([local.endpoint + '/chat/completions']);
 });
 

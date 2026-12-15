@@ -210,10 +210,12 @@ class EmbeddingStorageService {
         await invoke('replace_embeddings_for_lecture', { lectureId, inputs, userId });
     }
 
-    public async getEmbeddingsByLecture(lectureId: string): Promise<EmbeddingRecord[]> {
+    public async getEmbeddingsByLecture(lectureId: string, includeVectors = true): Promise<EmbeddingRecord[]> {
         await this.migrateLegacyIfNeeded(lectureId);
         const rows = await invoke<BackendEmbeddingRow[]>('get_embeddings_by_lecture', {
             lectureId,
+            includeVectors,
+            userId: authService.getUserIdSegment(),
         });
         return rows.map(toRecord);
     }
@@ -222,7 +224,7 @@ class EmbeddingStorageService {
         lectureId: string,
         pageNumber: number
     ): Promise<EmbeddingRecord[]> {
-        const all = await this.getEmbeddingsByLecture(lectureId);
+        const all = await this.getEmbeddingsByLecture(lectureId, false);
         return all.filter((r) => r.pageNumber === pageNumber);
     }
 
@@ -246,6 +248,7 @@ class EmbeddingStorageService {
         await embeddingService.ensureLoaded({ allowDownload: false });
         const hits = await invoke<BackendSearchHit[]>('semantic_search_lecture', {
             lectureId,
+            userId: authService.getUserIdSegment(),
             query,
             topK,
             preferredPage: preferredPage ?? null,
@@ -284,14 +287,17 @@ class EmbeddingStorageService {
 
     public async hasEmbeddings(lectureId: string): Promise<boolean> {
         await this.migrateLegacyIfNeeded(lectureId);
-        const count = await invoke<number>('count_embeddings', { lectureId });
+        const count = await invoke<number>('count_embeddings', {
+            lectureId,
+            userId: authService.getUserIdSegment(),
+        });
         return count > 0;
     }
 
     public async getStats(
         lectureId: string
     ): Promise<{ total: number; pdf: number; transcript: number }> {
-        const records = await this.getEmbeddingsByLecture(lectureId);
+        const records = await this.getEmbeddingsByLecture(lectureId, false);
         return {
             total: records.length,
             pdf: records.filter((r) => r.sourceType === 'pdf').length,

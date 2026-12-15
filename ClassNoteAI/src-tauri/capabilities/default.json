@@ -29,6 +29,17 @@
     "fs:default",
     "fs:allow-appdata-read-recursive",
     {
+      "identifier": "fs:allow-mkdir",
+      "allow": [
+        { "path": "$APPDATA/lecture-pdfs" },
+        { "path": "$APPDATA/lecture-pdfs/*" }
+      ]
+    },
+    {
+      "identifier": "fs:allow-write-file",
+      "allow": [{ "path": "$APPDATA/lecture-pdfs/*/*.pdf" }]
+    },
+    {
       "identifier": "fs:allow-read",
       "options": {
         "scope": [

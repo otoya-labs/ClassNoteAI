@@ -189,6 +189,21 @@ describe('exportService', () => {
             expect(out).toContain('### [01:05]');
         });
 
+        it('exports real saved sections without bullets alongside personal notes and review material', () => {
+            const out = exportLectureMarkdown(baseLecture, {
+                sections: [{ title: 'Keys', timestamp: 8, content: 'Each row has its own identifier.' }],
+                personalNotes: 'Two people can share a name.',
+                marks: [{ elapsedSec: 11, markedAtMs: 1, text: 'Alex' }],
+                qa_records: [{ question: 'Which field?', answer: 'Student number', timestamp: 10 }],
+            }, []);
+            expect(out).toContain('[00:08] Keys');
+            expect(out).toContain('Each row has its own identifier.');
+            expect(out).toContain('Two people can share a name.');
+            expect(out).toContain('[00:11] 考點 Alex');
+            expect(out).toContain('Student number');
+            expect(out).not.toContain('undefined');
+        });
+
         it('skips summary section when summary is missing', () => {
             const out = exportLectureMarkdown(baseLecture, {}, []);
             expect(out).not.toContain('## 摘要');
@@ -305,7 +320,7 @@ describe('exportService', () => {
                 title: 'Test',
                 duration: 0,
             });
-            (storageService.getSubtitles as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
+            (storageService.getSubtitles as ReturnType<typeof vi.fn>).mockResolvedValueOnce([{ timestamp: 0, text_en: 'Hello' }]);
             (save as ReturnType<typeof vi.fn>).mockResolvedValueOnce(null);
 
             const result = await exportLecture('lec-1', 'srt');
@@ -324,18 +339,28 @@ describe('exportService', () => {
             expect(writeTextFile).not.toHaveBeenCalled();
         });
 
-        it('does not call getNote when format=srt', async () => {
+        it('does not offer to save an empty SRT', async () => {
+            vi.mocked(storageService.getLecture).mockResolvedValueOnce({ title: 'Draft' } as never);
+            vi.mocked(storageService.getSubtitles).mockResolvedValueOnce([]);
+            await expect(exportLecture('draft', 'srt')).rejects.toThrow(/還沒有可匯出的字幕/);
+            expect(save).not.toHaveBeenCalled();
+        });
+
+        it('uses reviewed subtitles without calling getNote when format=srt', async () => {
             (storageService.getLecture as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
                 id: 'lec-1',
                 title: 'Test',
                 duration: 0,
             });
-            (storageService.getSubtitles as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
+            (storageService.getSubtitles as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+                { timestamp: 0, text_en: 'wrong', fine_text: 'correct', fine_translation: '正確' },
+            ]);
             (save as ReturnType<typeof vi.fn>).mockResolvedValueOnce('/tmp/Test.srt');
 
             await exportLecture('lec-1', 'srt');
 
             expect(storageService.getNote).not.toHaveBeenCalled();
+            expect(writeTextFile).toHaveBeenCalledWith('/tmp/Test.srt', expect.stringContaining('correct\n正確'));
         });
     });
 });
