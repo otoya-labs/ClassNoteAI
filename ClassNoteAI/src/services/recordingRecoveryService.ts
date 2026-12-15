@@ -54,13 +54,19 @@ export interface OrphanedLecture {
   date: string;
   courseId: string;
   createdAt?: string;
+  finalizedWav?: {
+    path: string;
+    duration_seconds: number;
+    bytes: number;
+    sample_rate: number;
+    channels: number;
+  };
 }
 
-/** Combined view: a recoverable session needs BOTH a DB row (so we know
- *  what lecture it belongs to) AND a .pcm file on disk (so there's
- *  actual audio to recover). An unmatched PCM can belong to another user. */
+/** Only offer files matched to a recording owned by the current user. */
 export interface RecoverableSession extends OrphanedRecording {
   lecture: OrphanedLecture;
+  finalizedPath?: string;
 }
 
 class RecordingRecoveryService {
@@ -83,7 +89,8 @@ class RecordingRecoveryService {
         started_at: string | null;
         transcript_segments?: number;
       }>>('find_orphaned_recordings'),
-      invoke<Array<{ id: string; title: string; date: string; course_id: string; created_at?: string }>>(
+      invoke<Array<{ id: string; title: string; date: string; course_id: string;
+        created_at?: string; finalized_wav?: OrphanedLecture['finalizedWav'] }>>(
         'list_orphaned_recording_lectures',
         {
           // cp75.7: scope orphan list to the current user so we don't
@@ -115,6 +122,7 @@ class RecordingRecoveryService {
         date: l.date,
         courseId: l.course_id,
         createdAt: l.created_at,
+        finalizedWav: l.finalized_wav,
       });
     }
 
@@ -131,7 +139,23 @@ class RecordingRecoveryService {
       }
     }
     for (const [id, lec] of lectureById) {
-      if (!pcmById.has(id)) lectureOrphansWithoutPcm.push(lec);
+      if (pcmById.has(id)) continue;
+      const wav = lec.finalizedWav;
+      if (!wav) {
+        lectureOrphansWithoutPcm.push(lec);
+        continue;
+      }
+      recoverable.push({
+        lecture: lec,
+        lectureId: id,
+        finalizedPath: wav.path,
+        durationSeconds: Math.round(wav.duration_seconds),
+        sampleRate: wav.sample_rate,
+        channels: wav.channels,
+        bytes: wav.bytes,
+        startedAt: lec.createdAt ?? null,
+        transcriptSegments: 0,
+      });
     }
 
     return { recoverable, pcmOrphansWithoutLecture, lectureOrphansWithoutPcm };
@@ -141,7 +165,7 @@ class RecordingRecoveryService {
   // failed SQLite write so Retry can finish saving without rewrapping it.
   private readonly pendingWavs = new Map<string, string>();
 
-  async recover(lectureId: string, durationSeconds?: number): Promise<string> {
+  async recover(lectureId: string, durationSeconds?: number, finalizedPath?: string): Promise<string> {
     const userId = authService.getUser()?.username || 'default_user';
     const lecture = await invoke<Lecture | null>('get_lecture', { id: lectureId });
     if (!lecture || lecture.is_deleted || lecture.status !== 'recording') {
@@ -152,7 +176,7 @@ class RecordingRecoveryService {
     // and transcript in place for another attempt.
     const { lastTimestamp } = await this.importTranscript(lectureId, userId);
     const key = JSON.stringify([userId, lectureId]);
-    let finalPath = this.pendingWavs.get(key);
+    let finalPath = finalizedPath ?? this.pendingWavs.get(key);
     if (!finalPath) {
       const audioDir = await invoke<string>('get_audio_dir');
       const sep = audioDir.includes('\\') ? '\\' : '/';

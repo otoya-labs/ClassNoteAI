@@ -21,6 +21,8 @@
  * isomorphic-dompurify) at boot when only the type/contract is needed.
  */
 
+import { invoke } from '@tauri-apps/api/core';
+import type { PersistedTranscriptSegment } from './recordingRecoveryService';
 import type { SubtitleState, SubtitleSegment } from '../types/subtitle';
 import type { Section, QARecord, ActionItem } from '../types';
 
@@ -41,6 +43,7 @@ import { subtitleService } from './subtitleService';
 import { taskTrackerService } from './taskTrackerService';
 import { translationPipeline } from './streaming/translationPipeline';
 import { summarizeStream } from './llm/tasks';
+import { resolveActiveProvider } from './llm/registry';
 import { buildDeviceChangeWarning, type RecordingInputSnapshot } from './recordingDeviceMonitor';
 import { toRelativeSeconds } from '../utils/subtitleTimestamp';
 
@@ -125,6 +128,25 @@ async function withStopTimeout<T>(
     }
 }
 
+// Normal stop and recovery must write identical IDs so retries update the
+// same SQLite rows. The live pipeline appends sentences in commit order.
+function transcriptFields(
+    seg: SubtitleSegment,
+    index: number,
+    lectureId: string,
+    sessionStart: number,
+): PersistedTranscriptSegment {
+    return {
+        id: `sub-${lectureId}-${index}`,
+        timestamp: toRelativeSeconds(seg.startTime, sessionStart),
+        text_en: seg.roughText ?? seg.displayText ?? '',
+        text_zh: seg.roughTranslation ?? seg.displayTranslation,
+        type: seg.fineText ? 'fine' : 'rough',
+        speaker_role: seg.speakerRole,
+        speaker_id: seg.speakerId,
+    };
+}
+
 class RecordingSessionServiceImpl implements RecordingSessionService {
     private state: RecordingSessionState = { ...INITIAL_STATE, segments: [] };
     private subscribers = new Set<(s: RecordingSessionState) => void>();
@@ -139,6 +161,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private lastInputSnapshot: RecordingInputSnapshot | null = null;
     /** Subtitle stream subscription (so `state.segments` mirrors live ASR). */
     private subtitleUnsub: (() => void) | null = null;
+    private readonly transcriptWrites = new Map<string, Promise<void>>();
     /** Ref to the active mic track so we can subscribe `onended` and inspect
      *  `readyState` from the visibilitychange handler. */
     private micTrack: MediaStreamTrack | null = null;
@@ -574,7 +597,6 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // Build the canonical audio path the same way the recovery
             // service does (recordingRecoveryService.recover) so the
             // app's audio-path conventions stay consistent.
-            const { invoke } = await import('@tauri-apps/api/core');
             const audioDir = await withStopTimeout(
                 invoke<string>('get_audio_dir'), 'get_audio_dir', SAVE_TIMEOUT_MS,
             );
@@ -618,41 +640,17 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             const storage = await this.storage();
             const segments = subtitleService.getSegments();
 
-            // Map SubtitleSegment → Subtitle for DB persistence.
-            // We use 'rough' for `type` because Sprint 3 'live' enum
-            // expansion (V11) hasn't shipped yet — fixture S0.2 also
-            // uses 'rough'. timestamps stored as **relative seconds (float)**
-            // since lecture start, per V12 schema (PHASE-7-PLAN §8.1 / S2.11).
-            // `toRelativeSeconds` is idempotent against already-relative input
-            // and clamps any clock-skew negatives to 0.
+            // The sidecar stores the original text and translation. Retain
+            // the refined layers separately in SQLite on normal completion.
             const sessionStart = this.state.sessionStartMs ?? 0;
             const subtitles = segments.map((seg, i) => {
-                const relSec = toRelativeSeconds(seg.startTime, sessionStart);
                 const startMs = Math.max(0, seg.startTime - sessionStart);
-                // Phase 7 cp74.1: persist BOTH layers separately so we
-                // never overwrite the rough original with the LLM-refined
-                // version. text_en / text_zh hold rough; fine_text /
-                // fine_translation hold the refined version (undefined
-                // until a future fine-refinement pipeline runs).
-                //
-                // type = 'fine' iff fine_text is set, else 'rough'. This
-                // makes `type` a derived "best available tier" pointer.
-                // Keep displayTranslation in the rough fallback chain as
-                // last-resort because older code paths may set it without
-                // writing back to roughTranslation (Bug 2 defensive).
-                const roughEn = seg.roughText ?? seg.displayText ?? '';
-                const roughZh =
-                    seg.roughTranslation ?? seg.displayTranslation;
                 return {
-                    id: `sub-${lectureId}-${i}`,
+                    ...transcriptFields(seg, i, lectureId, sessionStart),
                     lecture_id: lectureId,
-                    timestamp: relSec,
-                    text_en: roughEn,
-                    text_zh: roughZh,
                     fine_text: seg.fineText,
                     fine_translation: seg.fineTranslation,
                     fine_confidence: seg.fineConfidence,
-                    type: (seg.fineText ? 'fine' : 'rough') as 'fine' | 'rough',
                     source: 'live' as const,
                     confidence: seg.roughConfidence,
                     created_at: new Date(
@@ -790,16 +788,18 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // — stop() should return to the user in seconds, not the 30-60s
             // a long lecture's reduce phase takes.
             // ──────────────────────────────────────────────────────────────
-            this.setState({ stopPhase: 'summary' });
             try {
-                const summaryTaskId = taskTrackerService.start({
-                    kind: 'summarize',
-                    label: '生成課堂摘要',
-                    lectureId,
-                });
-                // Fire-and-forget. runBackgroundSummary handles its own
-                // tracker complete/fail bookkeeping.
-                void this.runBackgroundSummary(summaryTaskId, lectureId);
+                // Local recording and indexing work without a cloud provider.
+                // Only create a summary task if the user configured one.
+                if (await resolveActiveProvider()) {
+                    this.setState({ stopPhase: 'summary' });
+                    const summaryTaskId = taskTrackerService.start({
+                        kind: 'summarize',
+                        label: '生成課堂摘要',
+                        lectureId,
+                    });
+                    void this.runBackgroundSummary(summaryTaskId, lectureId);
+                }
             } catch (err) {
                 console.warn(
                     '[recordingSession.stop] step 4 (summary kick-off) failed:',
@@ -830,6 +830,19 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
 
         this.cleanupListeners();
+        // Delete only after the WAV, subtitles and lecture were saved. Queue
+        // behind every append, including translations arriving during stop.
+        if (this.state.segments.length > 0) {
+            const cleanup = this.queueTranscriptWrite(lectureId, () =>
+                invoke<void>('discard_orphaned_transcript', { lectureId }),
+            );
+            try {
+                await withStopTimeout(cleanup, 'transcript cleanup', 1500);
+            } catch (err) {
+                // A slow cleanup is harmless once the DB commit succeeded.
+                console.warn('[recordingSession] transcript cleanup pending', err);
+            }
+        }
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
         if (!exiting) await this.emitFinalStopToast(segmentSaved);
@@ -860,7 +873,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             } else {
                 toast.success(
                     '✓ 錄音已儲存',
-                    '字幕入庫；摘要與索引在背景生成中。',
+                    '字幕已儲存，可在任務清單查看背景處理進度。',
                 );
             }
         } catch (err) {
@@ -1444,13 +1457,28 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
     }
 
+    // Native appends and cleanup for a given lecture must reach disk in
+    // order. A rejected write must not prevent later captions from saving.
+    private queueTranscriptWrite(lectureId: string, write: () => Promise<void>): Promise<void> {
+        const prior = this.transcriptWrites.get(lectureId) ?? Promise.resolve();
+        const next = prior.then(write).catch((err) => {
+            console.warn('[recordingSession] transcript backup failed', err);
+        });
+        this.transcriptWrites.set(lectureId, next);
+        void next.then(() => {
+            if (this.transcriptWrites.get(lectureId) === next) this.transcriptWrites.delete(lectureId);
+        });
+        return next;
+    }
+
     private attachSubtitleSubscriber(): void {
         if (this.subtitleUnsub) return;
         this.subtitleUnsub = subtitleService.subscribe((sub: SubtitleState) => {
             // Map SubtitleSegment[] → RecordingSegment[]. Live segments
             // store `startTime/endTime` as **wall-clock ms**; convert to
             // session-relative ms here so RecordingSegment is consistent.
-            const sessionStart = this.state.sessionStartMs ?? 0;
+            const { lectureId, status, sessionStartMs, stopPhase } = this.state;
+            const sessionStart = sessionStartMs ?? 0;
             const segments: RecordingSegment[] = sub.segments.map(
                 (seg: SubtitleSegment) => ({
                     id: seg.id,
@@ -1465,6 +1493,21 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                         seg.displayTranslation,
                 }),
             );
+            // Partial hypotheses update only currentText. Persist committed
+            // sentences and later changes with the same id, so recovery
+            // keeps the latest translation without duplicating the sentence.
+            if (lectureId && (status === 'recording' || status === 'paused' ||
+                (status === 'stopping' && stopPhase === 'transcribe'))) {
+                segments.forEach((seg, i) => {
+                    const old = this.state.segments[i];
+                    if (old?.id === seg.id && old.textEn === seg.textEn &&
+                        old.textZh === seg.textZh && old.startMs === seg.startMs) return;
+                    const segment = transcriptFields(sub.segments[i], i, lectureId, sessionStart);
+                    void this.queueTranscriptWrite(lectureId, () =>
+                        invoke<void>('append_transcript_segment', { lectureId, segment }),
+                    );
+                });
+            }
             this.setState({
                 segments,
                 currentText: sub.currentText,

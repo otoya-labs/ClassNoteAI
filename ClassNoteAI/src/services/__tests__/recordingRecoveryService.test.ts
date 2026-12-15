@@ -143,6 +143,31 @@ describe('recordingRecoveryService.recover', () => {
         expect(calls).not.toContain('update_lecture_status');
     });
 
+    it('offers a WAV left between finalize and database commit without auto-completing it', async () => {
+        const lecture = { id: 'wav', title: 'Lecture', status: 'recording', duration: 0 };
+        const path = '/audio/lecture_wav_123.wav';
+        setMockInvokeResult('find_orphaned_recordings', []);
+        setMockInvokeResult('list_orphaned_recording_lectures', [{
+            ...lecture, finalized_wav: {
+                path, duration_seconds: 13.8, bytes: 441644, sample_rate: 16000, channels: 1,
+            },
+        }]);
+        const scan = await recordingRecoveryService.scan();
+        expect(scan.lectureOrphansWithoutPcm).toHaveLength(0);
+        const session = scan.recoverable[0];
+        expect(session.finalizedPath).toBe(path);
+        expect(vi.mocked(invoke).mock.calls).toHaveLength(2);
+
+        setMockInvokeResult('get_lecture', lecture);
+        setMockInvokeResult('read_orphaned_transcript', []);
+        await recordingRecoveryService.recover(session.lectureId, session.durationSeconds, session.finalizedPath);
+        expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain('finalize_recording');
+        expect(invoke).toHaveBeenCalledWith('save_lecture', {
+            userId: expect.any(String),
+            lecture: { ...lecture, audio_path: path, duration: 14, status: 'completed', is_deleted: false },
+        });
+    });
+
     it('keeps a finalized WAV for retry if saving the lecture fails', async () => {
         setMockInvokeResult('get_lecture', { id: 'retry', status: 'recording' });
         setMockInvokeResult('get_audio_dir', '/tmp/audio');

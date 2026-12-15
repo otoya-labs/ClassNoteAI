@@ -154,6 +154,10 @@ vi.mock('../storageService', () => ({
 // react to its 'cancelled' status transition by aborting the shared
 // controller. Mocking subscribe would defeat the test.
 
+vi.mock('../llm/registry', () => ({
+    resolveActiveProvider: vi.fn(async () => ({ descriptor: { id: 'mock-provider' } })),
+}));
+
 // ─── llm/tasks: capture signal arg per call ────────────────────────────
 
 const capturedSignals: Record<string, AbortSignal | undefined> = {};
