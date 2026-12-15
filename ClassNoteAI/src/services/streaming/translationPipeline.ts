@@ -269,34 +269,22 @@ class TranslationPipeline {
     const RETRY_DELAY_MS = 500;
     let lastError: unknown = null;
 
-    // cp75.1: read source/target language from settings instead of
-    // hardcoding 'en' → 'zh'. Falls back to en → zh-TW to preserve the
-    // pre-cp75 default behaviour for users who never touched the
-    // PTranslate language pickers.
-    let sourceLang = 'en';
-    let targetLang = 'zh-TW';
-    try {
-      const { storageService } = await import('../storageService');
-      const settings = await storageService.getAppSettings();
-      const src = settings?.translation?.source_language;
-      const tgt = settings?.translation?.target_language;
-      // 'auto' source means "let ASR decide"; we still need a concrete
-      // code for the translator's prompt → fall back to 'en' since that's
-      // what the ASR pipeline emits today (Phase 8 will plumb the real
-      // detected language through).
-      if (src && src !== 'auto') sourceLang = src;
-      if (tgt) targetLang = tgt;
-    } catch {
-      // settings read failed — keep defaults
-    }
-
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        // Check queued work and retries too. A recording or import can
+        // continue after the user has turned off automatic translation.
+        const { storageService } = await import('../storageService');
+        const settings = (await storageService.getAppSettings())?.translation;
+        if (settings?.enabled === false) return;
+        const src = settings?.source_language;
         const result = await translateRough(
           job.textEn,
-          sourceLang,
-          targetLang,
+          src && src !== 'auto' ? src : 'en',
+          settings?.target_language || 'zh-TW',
           /* useCache */ true,
+          settings?.provider ?? 'gemma',
+          settings?.google_api_key,
+          settings?.gemma_endpoint,
         );
         const latencyMs = performance.now() - start;
         const zh = (result.translated_text || '').trim();
@@ -309,16 +297,12 @@ class TranslationPipeline {
           });
           return;
         }
-        // The TranslationResult.source field ('Rough' | 'Fine') doesn't
-        // distinguish between local CT2 / Gemma / Google. Until backend
-        // returns provider tag, mark as 'gemma' (current default) — the UI
-        // only uses this for telemetry/badges, not for correctness.
         subtitleStream.emit({
           kind: 'translation_ready',
           id: job.id,
           sessionId: job.sessionId,
           textZh: zh,
-          provider: 'gemma',
+          provider: result.provider ?? settings?.provider ?? 'gemma',
           latencyMs,
         });
         return;

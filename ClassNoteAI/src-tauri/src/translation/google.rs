@@ -86,15 +86,14 @@ pub async fn translate_with_google_api(
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| TranslationError::RemoteError(format!("請求失敗: {}", e)))?;
+        .map_err(|e| TranslationError::RemoteError(format!("請求失敗: {}", e.without_url())))?;
 
     // 檢查 HTTP 狀態碼
     if !response.status().is_success() {
         let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
         return Err(TranslationError::RemoteError(format!(
-            "Google API 錯誤 ({}): {}",
-            status, error_text
+            "Google API 錯誤 ({})",
+            status
         )));
     }
 
@@ -102,7 +101,7 @@ pub async fn translate_with_google_api(
     let response_json: GoogleTranslateResponse = response
         .json()
         .await
-        .map_err(|e| TranslationError::RemoteError(format!("解析響應失敗: {}", e)))?;
+        .map_err(|e| TranslationError::RemoteError(format!("解析響應失敗: {}", e.without_url())))?;
 
     // 提取翻譯結果
     if let Some(translation) = response_json.data.translations.first() {
@@ -135,10 +134,6 @@ pub async fn translate_with_google_unofficial(
         });
     }
 
-    println!("[GoogleTranslate] 開始翻譯（非官方接口）:");
-    println!("  原文: {}", text);
-    println!("  源語言: {} -> 目標語言: {}", source_lang, target_lang);
-
     // 轉換語言代碼
     let google_source_lang = match source_lang {
         "en" => "en",
@@ -152,11 +147,6 @@ pub async fn translate_with_google_unofficial(
         _ => target_lang,
     };
 
-    println!(
-        "  Google 語言代碼: {} -> {}",
-        google_source_lang, google_target_lang
-    );
-
     // 構建請求 URL（使用 Google Translate 網頁接口）
     let url = format!(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
@@ -164,8 +154,6 @@ pub async fn translate_with_google_unofficial(
         google_target_lang,
         urlencoding::encode(text)
     );
-
-    println!("  請求 URL: {}", url);
 
     // 發送 HTTP 請求，模擬瀏覽器
     let client = reqwest::Client::builder()
@@ -177,7 +165,7 @@ pub async fn translate_with_google_unofficial(
         .get(&url)
         .send()
         .await
-        .map_err(|e| TranslationError::RemoteError(format!("請求失敗: {}", e)))?;
+        .map_err(|e| TranslationError::RemoteError(format!("請求失敗: {}", e.without_url())))?;
 
     if !response.status().is_success() {
         return Err(TranslationError::RemoteError(format!(
@@ -190,62 +178,21 @@ pub async fn translate_with_google_unofficial(
     let response_text = response
         .text()
         .await
-        .map_err(|e| TranslationError::RemoteError(format!("讀取響應失敗: {}", e)))?;
+        .map_err(|e| TranslationError::RemoteError(format!("讀取響應失敗: {}", e.without_url())))?;
 
-    // 記錄響應文本的前 500 個字符用於調試
-    let response_preview = if response_text.len() > 500 {
-        format!("{}...", &response_text[..500])
-    } else {
-        response_text.clone()
-    };
-    println!("[GoogleTranslate] 響應預覽: {}", response_preview);
-
-    // Google Translate 返回的格式類似：[[["翻譯結果",...],...],...]
-    // 我們需要提取第一個翻譯結果
-    let json_value: serde_json::Value = serde_json::from_str(&response_text).map_err(|e| {
-        let error_msg = format!(
-            "解析 JSON 失敗: {}。響應前 200 字符: {}",
-            e,
-            &response_text[..response_text.len().min(200)]
-        );
-        println!("[GoogleTranslate] {}", error_msg);
-        TranslationError::RemoteError(error_msg)
-    })?;
-
-    // 提取翻譯文本
-    let translated_text = if let Some(array) = json_value.as_array() {
-        if let Some(first_array) = array.get(0).and_then(|v| v.as_array()) {
-            // 遍歷所有翻譯數組，找到第一個有效的翻譯文本
-            let mut found_text: Option<String> = None;
-            for translation_array in first_array.iter() {
-                if let Some(translation_array) = translation_array.as_array() {
-                    if let Some(text) = translation_array.get(0).and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
-                            found_text = Some(text.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(text) = found_text {
-                println!("[GoogleTranslate] 提取到翻譯文本: {}", text);
-                text
-            } else {
-                let error_msg = format!("無法從響應中提取翻譯文本。響應結構: {:?}", json_value);
-                println!("[GoogleTranslate] {}", error_msg);
-                return Err(TranslationError::RemoteError(error_msg));
-            }
-        } else {
-            let error_msg = format!("響應格式不正確（缺少第一層數組）。響應: {:?}", json_value);
-            println!("[GoogleTranslate] {}", error_msg);
-            return Err(TranslationError::RemoteError(error_msg));
-        }
-    } else {
-        let error_msg = format!("響應不是有效的 JSON 數組。響應: {:?}", json_value);
-        println!("[GoogleTranslate] {}", error_msg);
-        return Err(TranslationError::RemoteError(error_msg));
-    };
+    // Subtitle text and request URLs may contain private lecture data.
+    let json_value: serde_json::Value = serde_json::from_str(&response_text)
+        .map_err(|e| TranslationError::RemoteError(format!("解析 JSON 失敗: {}", e)))?;
+    let translated_text = json_value
+        .get(0)
+        .and_then(|v| v.as_array())
+        .and_then(|parts| {
+            parts
+                .iter()
+                .find_map(|part| part.get(0)?.as_str().filter(|text| !text.is_empty()))
+        })
+        .ok_or_else(|| TranslationError::RemoteError("無法從回應中取得翻譯文字".to_string()))?
+        .to_owned();
 
     Ok(TranslationResult {
         translated_text,
