@@ -724,6 +724,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // Falls back to 0 only when the recorder is null, missing the
         // API (older test stubs), or throws.
         let recordedDurationSec = 0;
+        let lectureTitle = '';
         try {
             const info = this.recorder?.getRecordingInfo?.();
             if (info && Number.isFinite(info.duration) && info.duration > 0) {
@@ -742,6 +743,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 storage.getLecture(lectureId), 'getLecture', SAVE_TIMEOUT_MS,
             );
             if (lecture) {
+                lectureTitle = lecture.title?.trim() ?? '';
                 await withStopTimeout(storage.saveLecture({
                     ...lecture,
                     duration: recordedDurationSec,
@@ -795,7 +797,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     this.setState({ stopPhase: 'summary' });
                     const summaryTaskId = taskTrackerService.start({
                         kind: 'summarize',
-                        label: '生成課堂摘要',
+                        label: lectureTitle || '生成課堂摘要',
                         lectureId,
                     });
                     void this.runBackgroundSummary(summaryTaskId, lectureId);
@@ -816,7 +818,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             try {
                 const indexTaskId = taskTrackerService.start({
                     kind: 'index',
-                    label: '建立 RAG 索引',
+                    label: lectureTitle || '建立課堂索引',
                     lectureId,
                 });
                 void this.runBackgroundIndex(indexTaskId, lectureId);

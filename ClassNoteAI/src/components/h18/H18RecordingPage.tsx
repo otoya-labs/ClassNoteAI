@@ -349,8 +349,9 @@ export default function H18RecordingPage({
             </div>
 
             <div className={layout === 'B' ? s.bodyB : s.body}>
-                {layout === 'A' && (
-                    <div className={s.slideMain}>
+                {/* Keep the reader mounted so a focus-mode round trip preserves page and zoom. */}
+                {(layout === 'A' || pdfPath) && (
+                    <div className={s.slideMain} hidden={layout !== 'A'}>
                         {pdfPath ? (
                             <LecturePdf key={pdfPath} path={pdfPath} data={pickedFile?.path === pdfPath ? pickedFile.data : undefined} />
                         ) : (
