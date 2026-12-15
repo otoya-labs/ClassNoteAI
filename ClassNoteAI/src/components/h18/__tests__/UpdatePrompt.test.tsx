@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { UpdateProvider } from '../UpdatePrompt';
+import { authService } from '../../../services/authService';
+import { UpdateProvider, rememberUpdatePreference } from '../UpdatePrompt';
 import { PAbout } from '../ProfilePanes';
 import type { RecordingSessionState } from '../../../services/recordingSessionService';
 
@@ -28,6 +29,7 @@ beforeEach(() => {
     // jsdom has a dialog element but lacks native top-layer and focus behaviour.
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     HTMLDialogElement.prototype.close = function () { this.open = false; };
+    vi.stubEnv('DEV', false);
     lock.current = false;
     readSettings.mockResolvedValue(null);
     recording.getState.mockReturnValue({ status: 'idle' });
@@ -37,16 +39,31 @@ beforeEach(() => {
 
 afterEach(() => {
     cleanup();
+    authService.logout();
+    localStorage.removeItem('classnote.updates.signedOut');
+    vi.unstubAllEnvs();
     vi.useRealTimers();
     vi.resetAllMocks();
     Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
     Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
 });
 
-async function startup() {
+async function advance(ms: number) {
+    await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await vi.dynamicImportSettled();
+    });
+}
+
+async function startWithTimer(beforeCheck?: () => void) {
     vi.useFakeTimers();
     render(<UpdateProvider installing={lock}><div /></UpdateProvider>);
-    await act(async () => { await vi.advanceTimersByTimeAsync(3001); });
+    beforeCheck?.();
+    await advance(3000);
+}
+
+async function startup() {
+    await startWithTimer();
     vi.useRealTimers();
 }
 
@@ -57,6 +74,137 @@ async function manualCheck() {
 }
 
 describe('ClassNoteAI updater', () => {
+    it('automatically installs once after a full ten-second countdown, even before login', async () => {
+        await startWithTimer();
+        expect(screen.getByRole('dialog')).toHaveTextContent('10 秒後自動下載並安裝');
+        fireEvent.mouseMove(window);
+        await advance(9999);
+        expect(install).not.toHaveBeenCalled();
+        await advance(1);
+        expect(install).toHaveBeenCalledWith(expect.any(Function), release);
+        expect(lock.current).toBe(true);
+        await advance(20000);
+        expect(install).toHaveBeenCalledOnce();
+    });
+
+    it('does not schedule an update in a development build', async () => {
+        vi.stubEnv('DEV', true);
+        await startWithTimer();
+        await advance(10000);
+        expect(check).not.toHaveBeenCalled();
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it.each([{ autoDownload: false }, { autoInstall: false }])('respects existing opt-out %j', async updates => {
+        readSettings.mockResolvedValue({ updates });
+        await startWithTimer();
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+        await advance(20000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('remembers a signed-in opt-out after logout without sharing the channel', async () => {
+        rememberUpdatePreference({ autoDownload: false, channel: 'alpha' });
+        await startWithTimer();
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('makes a signed-out launch respect a previous opt-out of startup checks', async () => {
+        rememberUpdatePreference({ autoCheck: false });
+        await startWithTimer();
+        expect(check).not.toHaveBeenCalled();
+    });
+
+    it('only prompts if someone interacted during startup', async () => {
+        await startWithTimer(() => fireEvent.keyDown(window, { key: 'Tab' }));
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it.each(['pointerdown', 'wheel', 'touchstart', 'input', 'keydown'])('cancels the countdown on %s', async type => {
+        await startWithTimer();
+        fireEvent(window, new Event(type));
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('respects deferral through the original deadline', async () => {
+        await startWithTimer();
+        fireEvent.click(screen.getByText('稍後再說'));
+        await advance(20000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('supports installing immediately and never retries a failed installer', async () => {
+        install.mockRejectedValueOnce(new Error('驗簽失敗'));
+        await startWithTimer();
+        fireEvent.click(screen.getByText('立即安裝'));
+        await advance(20);
+        expect(install).toHaveBeenCalledOnce();
+        expect(screen.getByRole('alert')).toHaveTextContent('驗簽失敗');
+        await advance(30000);
+        expect(install).toHaveBeenCalledOnce();
+    });
+
+    it('does not retry a failed unattended install', async () => {
+        install.mockRejectedValueOnce(new Error('驗簽失敗'));
+        await startWithTimer();
+        await advance(10000);
+        expect(screen.getByRole('alert')).toHaveTextContent('驗簽失敗');
+        await advance(30000);
+        expect(install).toHaveBeenCalledOnce();
+    });
+
+    it('never rearms after recording changes from active to idle', async () => {
+        await startWithTimer();
+        act(() => notify({ status: 'recording' }));
+        act(() => notify({ status: 'stopped', stopPhase: 'done' }));
+        act(() => notify({ status: 'idle' }));
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('never auto-installs after a previously stopped session', async () => {
+        recording.getState.mockReturnValue({ status: 'stopped', stopPhase: 'done' });
+        await startWithTimer();
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+    });
+
+    it('cancels an automatic install when the account changes', async () => {
+        await startWithTimer();
+        await act(async () => { await authService.setCurrentUser('test-switch-account'); });
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+        expect(screen.getByText('下載並安裝')).toBeEnabled();
+    });
+
+    it('rechecks preferences and recording state at the deadline', async () => {
+        await startWithTimer();
+        readSettings.mockResolvedValue({ updates: { autoCheck: false } });
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('retains manual control when the active recording changes before the last check', async () => {
+        await startWithTimer();
+        recording.getState.mockReturnValue({ status: 'stopped', stopPhase: 'done' });
+        await advance(10000);
+        expect(install).not.toHaveBeenCalled();
+    });
+
+    it('can disable auto-install while continuing to check', () => {
+        render(<PAbout />);
+        fireEvent.click(screen.getByRole('button', { name: '啟動時自動安裝' }));
+        expect(save).toHaveBeenCalledWith({ updates: { channel: 'stable', autoInstall: false, autoDownload: false } });
+    });
+
     it('offers startup updates by default and allows deferral without downloading', async () => {
         await startup();
         expect(await screen.findByRole('dialog')).toHaveTextContent('v0.8.0');

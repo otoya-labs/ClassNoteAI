@@ -35,10 +35,10 @@ it('hides unsupported appearance controls while retaining stored preferences', (
 });
 
 describe('About page updates', () => {
-    it('keeps manual update checks and hides unsupported automatic actions', () => {
+    it('allows startup checks and installation to be configured separately', () => {
         render(<PAbout />);
         expect(screen.getByText('更新通道')).toBeInTheDocument();
-        expect(screen.queryByText(/自動下載更新|自動安裝/)).toBeNull();
+        expect(screen.getByRole('button', { name: '啟動時自動安裝' })).toHaveAttribute('aria-pressed', 'true');
         expect(update).not.toHaveBeenCalled();
     });
 

@@ -56,7 +56,7 @@ import { comboFromEvent } from '../../utils/kbd';
 import { getPlatform } from '../../utils/platform';
 import { formatBytes } from '../../types/setup';
 import type { UpdateInfo } from '../../services/updateService';
-import { updateDownloadUrl, useUpdatePrompt } from './UpdatePrompt';
+import { autoInstallEnabled, rememberUpdatePreference, updateDownloadUrl, useUpdatePrompt } from './UpdatePrompt';
 import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
@@ -171,7 +171,9 @@ export function PToggle({
     on,
     onChange,
     label = '切換',
+    disabled = false,
 }: {
+    disabled?: boolean;
     on: boolean;
     label?: string;
     onChange?: (v: boolean) => void;
@@ -179,6 +181,7 @@ export function PToggle({
     return (
         <button
             type="button"
+            disabled={disabled}
             onClick={() => onChange?.(!on)}
             className={`${s.toggle} ${on ? s.toggleOn : ''}`}
             aria-pressed={on}
@@ -2874,6 +2877,11 @@ export function PAbout() {
     const { settings, update } = useAppSettings();
     const updates = settings?.updates;
     const promptUpdate = useUpdatePrompt();
+    const setPreferences = (patch: { autoCheck?: boolean; autoInstall?: boolean; autoDownload?: boolean }) => {
+        const next = { ...updates, ...patch };
+        rememberUpdatePreference(next);
+        void update({ updates: next });
+    };
     const [version, setVersion] = useState<string>('—');
     const [systemInfo, setSystemInfo] = useState<string>('—');
     const [updateState, setUpdateState] = useState<{
@@ -3058,12 +3066,24 @@ export function PAbout() {
             <PHead>更新</PHead>
             <PRow
                 label="啟動時檢查更新"
-                hint="發現新版本會先詢問，確認後才下載並安裝。"
+                hint="關閉後仍可使用上方的「檢查更新」。"
                 right={
                     <PToggle
                         label="啟動時檢查更新"
                         on={updates?.autoCheck !== false}
-                        onChange={(autoCheck) => update({ updates: { ...updates, autoCheck } })}
+                        onChange={(autoCheck) => setPreferences({ autoCheck })}
+                    />
+                }
+            />
+            <PRow
+                label="啟動時自動安裝"
+                hint="開啟程式後若尚未操作，會倒數 10 秒再安裝並重新啟動。可選擇稍後再說。"
+                right={
+                    <PToggle
+                        label="啟動時自動安裝"
+                        disabled={updates?.autoCheck === false}
+                        on={autoInstallEnabled(updates)}
+                        onChange={(autoInstall) => setPreferences({ autoInstall, autoDownload: autoInstall })}
                     />
                 }
             />

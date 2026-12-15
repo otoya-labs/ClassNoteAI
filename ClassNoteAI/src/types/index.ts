@@ -427,10 +427,11 @@ export interface AppSettings {
    */
   updates?: {
     channel?: 'stable' | 'beta' | 'alpha';
-    /** Check at startup by default. Installation always needs confirmation. */
+    /** Check at startup by default. */
     autoCheck?: boolean;
-    /** Retain legacy values without silently enabling installation. */
+    /** A previous opt-out also prevents unattended installation. */
     autoDownload?: boolean;
+    /** Apply signed updates on an idle startup after a cancelable countdown. */
     autoInstall?: boolean;
   };
   /**
