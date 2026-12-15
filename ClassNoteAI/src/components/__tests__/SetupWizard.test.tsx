@@ -41,6 +41,7 @@ import SetupWizard from '../SetupWizard';
 
 afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
 });
 
 describe('SetupWizard — smoke', () => {
@@ -94,7 +95,7 @@ describe('SetupWizard — smoke', () => {
 });
 
 describe('SetupWizard — first recording', () => {
-    async function openInstallation() {
+    async function openHardwareInfo() {
         const user = userEvent.setup();
         setMockInvokeResult('check_setup_status', {
             is_complete: false,
@@ -111,10 +112,50 @@ describe('SetupWizard — first recording', () => {
         expect(screen.getAllByRole('combobox')).toHaveLength(1);
         await user.click(screen.getByRole('button', { name: /繼續/ }));
         await user.click(await screen.findByRole('button', { name: /跳過此步驟/ }));
+        await screen.findByText('本機轉錄與硬體資訊');
+        return user;
+    }
+
+    async function openInstallation() {
+        const user = await openHardwareInfo();
         await user.click(await screen.findByRole('button', { name: /繼續/ }));
         await screen.findByText('Nemotron INT8');
         return user;
     }
+
+    it('Windows displays relevant drivers only and never overwrites ASR preferences', async () => {
+        vi.stubGlobal('navigator', { ...navigator, platform: 'Win32' });
+        setMockInvokeResult('detect_gpu_backends', {
+            cuda: { gpu_name: 'Test NVIDIA', driver_version: '600.00' },
+            vulkan: true, metal: true,
+        });
+        const user = await openHardwareInfo();
+        expect(screen.getByText(/即時英語轉錄使用 CPU/)).toBeInTheDocument();
+        expect(screen.getByText('Test NVIDIA')).toBeInTheDocument();
+        expect(screen.getByText('Vulkan')).toBeInTheDocument();
+        expect(screen.queryByText(/Metal|macOS/)).toBeNull();
+        await user.click(screen.getByRole('button', { name: /繼續/ }));
+        await screen.findByText('Nemotron INT8');
+        expect(storageService.saveAppSettings).toHaveBeenCalledTimes(1);
+    });
+
+    it('macOS lists Metal without Windows or NVIDIA driver instructions', async () => {
+        vi.stubGlobal('navigator', { ...navigator, platform: 'MacIntel' });
+        setMockInvokeResult('detect_gpu_backends', {
+            cuda: { gpu_name: 'Test NVIDIA', driver_version: '600.00' },
+            vulkan: true, metal: true,
+        });
+        await openHardwareInfo();
+        expect(screen.getByText('Metal')).toBeInTheDocument();
+        expect(screen.queryByText(/Windows|NVIDIA|Vulkan/)).toBeNull();
+    });
+
+    it('an unavailable optional GPU probe cannot block model installation', async () => {
+        vi.stubGlobal('navigator', { ...navigator, platform: 'Win32' });
+        setMockInvokeResult('detect_gpu_backends', new Error('probe unavailable'));
+        await openInstallation();
+        expect(screen.getByRole('button', { name: /開始安裝/ })).toBeEnabled();
+    });
 
     it('defaults to the live English model without optional downloads', async () => {
         const user = await openInstallation();

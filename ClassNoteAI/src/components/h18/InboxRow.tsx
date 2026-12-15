@@ -197,7 +197,7 @@ export default function InboxRow({
                                 e.stopPropagation();
                                 onMarkDone();
                             }}
-                            title="標記為完成 (E)"
+                            title="標記為完成"
                             aria-label="標記為完成"
                         >
                             ✓
@@ -210,7 +210,7 @@ export default function InboxRow({
                                     e.stopPropagation();
                                     setSnoozeOpen((o) => !o);
                                 }}
-                                title="推遲 (H)"
+                                title="推遲"
                                 aria-label="推遲"
                                 aria-expanded={snoozeOpen}
                             >

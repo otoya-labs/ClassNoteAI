@@ -4,8 +4,8 @@
  * 對應 docs/design/h18-deep/h18-parts.jsx H18TopBar (L52-103).
  *
  * 取代 MainWindow 的中央 nav TopBar。新模型：
- *   left  · WindowControls (traffic lights) + logo "C" + brand + datetime
- *   right · ⌘K search trigger + 錄音 button + 主題切換 + TaskIndicator
+ *   left  · traffic lights on non-Windows hosts, logo, brand and date
+ *   right · search, theme, tasks and Windows caption buttons
  *
  * Inbox count 在 prototype 是 "Inbox · 14 項"，但 reminders schema
  * 沒做 → 留白（不顯示）。
@@ -13,6 +13,7 @@
 
 import { useEffect, useState } from 'react';
 import { Moon, Sun } from 'lucide-react';
+import { getPlatform } from '../../utils/platform';
 import WindowControls from '../WindowControls';
 import TaskIndicator from '../TaskIndicator';
 import { keymapService } from '../../services/keymapService';
@@ -95,14 +96,15 @@ export default function H18TopBar({
 
     const searchLabel = keymapService.getDisplayLabel('search');
     const themeLabel = keymapService.getDisplayLabel('toggleTheme');
+    const windowsControls = showWindowControls && getPlatform() === 'windows';
 
     return (
         <div
-            className={`${s.bar} ${dense ? s.barDense : ''}`}
+            className={`${s.bar} ${dense ? s.barDense : ''} ${windowsControls ? s.windowsBar : ''}`}
             data-tauri-drag-region
         >
             <div className={s.left} data-tauri-drag-region>
-                {showWindowControls && (
+                {showWindowControls && !windowsControls && (
                     <>
                         <span data-tauri-drag-region="false">
                             <WindowControls onClose={onRequestClose} />
@@ -123,7 +125,7 @@ export default function H18TopBar({
                 >
                     Inbox · {inboxCount} 項
                 </button>
-                <div className={s.divider} />
+                <div className={`${s.divider} ${s.metaDivider}`} />
                 <span className={s.meta}>{now}</span>
             </div>
 
@@ -179,6 +181,7 @@ export default function H18TopBar({
 
                 <TaskIndicator />
             </div>
+            {windowsControls && <WindowControls onClose={onRequestClose} />}
         </div>
     );
 }

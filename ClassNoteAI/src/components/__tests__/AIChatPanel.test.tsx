@@ -21,8 +21,15 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+
+vi.mock('../../services/storageService', () => ({
+    storageService: {
+        getLecture: vi.fn(async (id: string) => ({ id, course_id: 'owner-course' })),
+        getCourse: vi.fn(async (id: string) => ({ id, user_id: 'default_user' })),
+    },
+}));
 
 vi.mock('../../services/ragService', () => ({
     ragService: {
@@ -43,13 +50,15 @@ vi.mock('../../services/ragService', () => ({
 
 vi.mock('../../services/chatSessionService', () => ({
     chatSessionService: {
+        getSessionsByLecture: vi.fn(async () => []),
         listSessions: vi.fn(() => Promise.resolve([])),
         getMessages: vi.fn(() => Promise.resolve([])),
         getHistoryForLLM: vi.fn(() => Promise.resolve([])),
         createSession: vi.fn((id: string) =>
             Promise.resolve({
                 id: 'sess-1',
-                lecture_id: id,
+                lectureId: id,
+                messages: [],
                 title: 'New session',
                 created_at: '2026-04-23T00:00:00Z',
                 updated_at: '2026-04-23T00:00:00Z',
@@ -69,10 +78,13 @@ vi.mock('../../services/llm', () => ({
     }),
     usageTracker: {
         record: vi.fn(),
+        latest: vi.fn(),
     },
 }));
 
 import AIChatPanel from '../AIChatPanel';
+import { chatSessionService } from '../../services/chatSessionService';
+import { storageService } from '../../services/storageService';
 import { ragService } from '../../services/ragService';
 
 const mockedRag = vi.mocked(ragService);
@@ -167,6 +179,64 @@ describe('AIChatPanel — send-button behaviour', () => {
         const [query, lectureIdArg] = mockedRag.chatStream.mock.calls[0];
         expect(query).toBe("What is Newton's third law?");
         expect(lectureIdArg).toBe('lec-1');
+    });
+});
+
+describe('AIChatPanel — lecture scope', () => {
+    it('blocks detached contexts outside the current account before even reading the index', async () => {
+        vi.mocked(storageService.getCourse).mockResolvedValueOnce({
+            id: 'owner-course', user_id: 'other-account', title: 'Private', created_at: '2026-01-01',
+        });
+        renderPanel({ displayMode: 'detached' });
+        expect(await screen.findByRole('alert')).toHaveTextContent('無法存取');
+        expect(mockedRag.hasIndex).not.toHaveBeenCalled();
+        expect(chatSessionService.getSessionsByLecture).not.toHaveBeenCalled();
+        expect(screen.getByRole('textbox')).toBeDisabled();
+    });
+
+    it('does not adopt a recent global conversation when opening a new lecture', async () => {
+        const now = new Date().toISOString();
+        vi.mocked(chatSessionService.getSessionsByLecture).mockResolvedValueOnce([{
+            id: 'global', lectureId: null, title: 'other lecture', createdAt: now, updatedAt: now,
+            messages: [{ id: 'old', role: 'user', content: 'private question', timestamp: now }],
+        }]);
+        renderPanel();
+        await waitFor(() => expect(screen.getByRole('textbox')).toBeEnabled());
+        expect(screen.queryByText('private question')).toBeNull();
+        fireEvent.click(screen.getByTitle('對話歷史'));
+        expect(screen.queryByText('other lecture')).toBeNull();
+    });
+
+    it('sends the user question to RAG once and includes the preceding conversation', async () => {
+        vi.mocked(chatSessionService.getHistoryForLLM).mockResolvedValueOnce([
+            { role: 'system', content: 'prior topic' },
+            { role: 'assistant', content: 'previous reply' },
+            { role: 'user', content: 'why?' },
+        ]);
+        renderPanel();
+        const input = screen.getByRole('textbox');
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'why?' } });
+        fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
+        expect(chatSessionService.createSession).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: '送出' }));
+        await screen.findByText('mocked rag reply');
+        const [query, , args] = mockedRag.chatStream.mock.calls[0];
+        expect(query).toBe('why?');
+        expect(args?.chatHistory).toEqual([{ role: 'assistant', content: 'previous reply' }]);
+        expect(args?.systemPrompt).toContain('prior topic');
+    });
+
+    it('shows database failures, retains the draft and never starts generation', async () => {
+        vi.mocked(chatSessionService.createSession).mockRejectedValueOnce(new Error('write failed'));
+        renderPanel();
+        const input = screen.getByRole('textbox');
+        await waitFor(() => expect(input).toBeEnabled());
+        fireEvent.change(input, { target: { value: 'preserve this' } });
+        fireEvent.click(screen.getByRole('button', { name: '送出' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('write failed');
+        expect(input).toHaveValue('preserve this');
+        expect(mockedRag.chatStream).not.toHaveBeenCalled();
     });
 });
 

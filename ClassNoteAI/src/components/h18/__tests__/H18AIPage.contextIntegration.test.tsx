@@ -57,6 +57,8 @@ vi.mock('../../../services/ragService', () => ({
 
 vi.mock('../../../services/storageService', () => ({
     storageService: {
+        getLecture: vi.fn(async (id) => ({ id, course_id: 'C1', status: 'draft' })),
+        getCourse: vi.fn(async (id) => ({ id, user_id: 'default_user' })),
         getNote: getNoteMock,
         getSubtitles: getSubtitlesMock,
         listLectures: listLecturesMock,

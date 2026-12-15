@@ -7,8 +7,39 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { SetupStatus, Progress, Requirement, isInstalled } from '../types/setup';
+import { getPlatform } from '../utils/platform';
+
+interface GpuDetection {
+    cuda: { gpu_name: string; driver_version: string } | null;
+    metal: boolean;
+    vulkan: boolean;
+}
+
+export interface HardwareInfo {
+    label: string;
+    detail: string;
+}
 
 export const setupService = {
+    /** The native probe reports drivers, not the active ASR execution provider. */
+    async getHardwareInfo(): Promise<HardwareInfo[]> {
+        const platform = getPlatform();
+        if (platform === 'unknown') return [];
+        const info = await invoke<GpuDetection>('detect_gpu_backends', { preference: 'auto' });
+        if (platform === 'macos') {
+            return info?.metal ? [{ label: 'Metal', detail: '系統支援' }] : [];
+        }
+        const rows: HardwareInfo[] = [];
+        if (info?.cuda) {
+            rows.push({
+                label: info.cuda.gpu_name,
+                detail: `NVIDIA 驅動程式 ${info.cuda.driver_version}`,
+            });
+        }
+        if (info?.vulkan) rows.push({ label: 'Vulkan', detail: '已安裝載入程式' });
+        return rows;
+    },
+
     /**
      * Check the current setup status
      */
@@ -85,7 +116,8 @@ export const setupService = {
         return status.requirements
             .filter(r => {
                 const isMissing = !isInstalled(r.status);
-                return isMissing && (includeOptional || !r.is_optional);
+                // OS version and disk space are checks, never install targets.
+                return r.category !== 'System' && isMissing && (includeOptional || !r.is_optional);
             })
             .map(r => r.id);
     }

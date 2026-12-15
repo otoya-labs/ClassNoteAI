@@ -13,6 +13,7 @@
  * changes don't surprise users who never logged out.
  */
 
+import { authService } from '../../services/authService';
 import type { AIContext } from './useAIHistory';
 
 interface ParsedRoute {
@@ -35,11 +36,30 @@ export interface LastReviewState {
     courseId: string;
 }
 
-const STORE_KEY = 'h18-last-review-context-v1';
+function lastReviewKey() {
+    return 'h18-last-review-context-v1:' + authService.getUserIdSegment();
+}
+
+// getLecture/getCourse look up a row by ID. Check both the relationship and
+// the account before retrieving indexed text, raw subtitles, or chat history.
+export async function requireAIContextAccess(ctx: AIContext, owner: string) {
+    const { storageService } = await import('../../services/storageService');
+    const denied = '找不到這堂課，或目前帳號無法存取。請重新選擇課堂。';
+    const lecture = ctx.kind === 'lecture' && ctx.lectureId
+        ? await storageService.getLecture(ctx.lectureId) : null;
+    if (ctx.kind === 'lecture' && (!lecture || lecture.is_deleted || lecture.id !== ctx.lectureId ||
+        (ctx.courseId && lecture.course_id !== ctx.courseId))) throw new Error(denied);
+    const courseId = lecture?.course_id ?? ctx.courseId;
+    if (!courseId) throw new Error(denied);
+    const course = await storageService.getCourse(courseId);
+    if (!course || course.id !== courseId || course.is_deleted || course.user_id !== owner ||
+        authService.getUserIdSegment() !== owner) throw new Error(denied);
+    return { lecture, course };
+}
 
 export function storeLastReview(state: LastReviewState): void {
     try {
-        localStorage.setItem(STORE_KEY, JSON.stringify(state));
+        localStorage.setItem(lastReviewKey(), JSON.stringify(state));
     } catch {
         /* quota / unavailable — best effort, fallback derivation still works
            in-memory until next reload */
@@ -48,7 +68,7 @@ export function storeLastReview(state: LastReviewState): void {
 
 export function loadLastReview(): LastReviewState | undefined {
     try {
-        const raw = localStorage.getItem(STORE_KEY);
+        const raw = localStorage.getItem(lastReviewKey());
         if (!raw) return undefined;
         const parsed = JSON.parse(raw);
         if (

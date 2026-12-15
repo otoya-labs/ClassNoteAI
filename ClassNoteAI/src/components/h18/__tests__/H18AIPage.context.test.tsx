@@ -16,6 +16,8 @@ import type { AIContext } from '../useAIHistory';
 
 const sendMock = vi.fn();
 
+vi.mock('../../../utils/platform', () => ({ isMac: () => false }));
+
 vi.mock('../useAIHistory', () => ({
     useAIHistory: () => ({
         msgs: [],
@@ -66,6 +68,24 @@ describe('H18AIPage · cp75.30 aiContext propagation', () => {
 
         expect(sendMock).toHaveBeenCalledTimes(1);
         expect(sendMock).toHaveBeenCalledWith('hello', ctx);
+    });
+
+    it('displays the active conversation as a summary, without an inert button', () => {
+        render(<H18AIPage onBack={() => {}} />);
+        expect(screen.getByText('目前對話')).toBeInTheDocument();
+        expect(screen.getByText('新對話').closest('button')).toBeNull();
+    });
+
+    it('shows Enter on Windows and defers sending until IME composition finishes', () => {
+        render(<H18AIPage onBack={() => {}} />);
+        expect(screen.getByText('Enter')).toBeInTheDocument();
+        const input = screen.getByPlaceholderText('問 AI 任何問題…');
+        fireEvent.change(input, { target: { value: '主鍵' } });
+        fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+        fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+        expect(sendMock).not.toHaveBeenCalled();
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(sendMock).toHaveBeenCalledOnce();
     });
 
     it('passes undefined ctx to send when aiContext prop is omitted (global mode)', () => {

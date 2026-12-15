@@ -14,8 +14,12 @@ describe('consentService', () => {
   });
 
   it('persists acknowledgement into app_settings', async () => {
+    const existing = {
+      experimental: { parakeetVariant: 'fp32', asrBackend: 'cpu' },
+      integrations: { canvas: { calendar_rss: 'https://canvas.example.edu/test.ics' } },
+    };
     vi.mocked(invoke).mockImplementation((command: string) => {
-      if (command === 'get_setting') return Promise.resolve(null);
+      if (command === 'get_setting') return Promise.resolve(JSON.stringify(existing));
       return Promise.resolve(null);
     });
 
@@ -30,6 +34,7 @@ describe('consentService', () => {
     const payload = saveCall?.[1] as { key: string; value: string };
     expect(payload.key).toBe('app_settings');
     expect(JSON.parse(payload.value)).toMatchObject({
+      ...existing,
       recording: {
         consentAcknowledgedAt: at,
         consentReminderVersion: CONSENT_REMINDER_VERSION,

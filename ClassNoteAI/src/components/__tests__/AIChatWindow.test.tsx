@@ -15,7 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, act } from '@testing-library/react';
 
 // AIChatPanel is the heavy guts; stub it so we test the wrapper's
 // own contracts (URL parsing, body style override) in isolation.
@@ -71,6 +71,17 @@ describe('AIChatWindow', () => {
         const panel = screen.getByTestId('ai-chat-panel-stub');
         expect(panel.getAttribute('data-lecture-id')).toBe('lec-XYZ');
         expect(panel.getAttribute('data-display-mode')).toBe('detached');
+    });
+
+    it('discards detached lecture state when the primary account changes', () => {
+        render(<AIChatWindow />);
+        act(() => {
+            window.dispatchEvent(new StorageEvent('storage', {
+                key: 'classnote_current_user', oldValue: '{"username":"alice"}', newValue: '{"username":"bob"}',
+            }));
+        });
+        expect(screen.queryByTestId('ai-chat-panel-stub')).toBeNull();
+        expect(screen.getByRole('alert')).toHaveTextContent('帳號已變更');
     });
 
     it('overrides body min-width to 0 on mount (alpha.7 detached-window scroll fix)', () => {

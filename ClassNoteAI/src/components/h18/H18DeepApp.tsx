@@ -1,29 +1,10 @@
-/**
- * H18DeepApp · v0.7.0 Phase 6.1 chrome shell
- *
- * 對應 docs/design/h18-deep/h18-app.jsx (H18DeepApp + H18Layout +
- * H18MainContent dispatcher)。
- *
- * P6.1 範圍：上 chrome (TopBar + Rail) 跟 router state machine。
- * 各 nav target 還沒整片重寫的部分先 fall back 到 legacy view，
- * 等 P6.2 ~ P6.7 一片片換。
- *
- * fallback / placeholder 對照表：
- *   home              → Inbox/Calendar placeholder（P6.2 接）
- *   notes             → 知識庫 placeholder（P6.9）
- *   ai                → AIPage placeholder（P6.6）
- *   profile           → Profile placeholder + 入口（legacy SettingsView /
- *                       ProfileView 暫時透過 placeholder 入口開）
- *   course:id         → legacy CourseDetailView
- *   recording:id      → legacy NotesView (mode 內部 auto-detect)
- *   review:id:lecId   → legacy NotesView
- *   add (overlay)     → legacy CourseCreationDialog
- *   search (overlay)  → 文字 stub（P6.8 真做）
- */
-
+/** Main window routes, course selection and shared recording / tutor controls. */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { applyTheme, getSystemTheme } from '../../utils/theme';
+import { applyTheme, getSystemTheme, watchSystemTheme } from '../../utils/theme';
 import { storageService } from '../../services/storageService';
+import { authService } from '../../services/authService';
+import { useAppSettings } from './useAppSettings';
+import type { AIContext } from './useAIHistory';
 import {
     loadCanvasCache,
     subscribeCanvasCache,
@@ -78,7 +59,8 @@ export interface H18DeepAppProps {
 export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
     const [activeNav, setActiveNav] = useState<H18ActiveNav>('home');
     const [overlayNav, setOverlayNav] = useState<H18OverlayNav>(null);
-    const [theme, setTheme] = useState<'light' | 'dark'>('light');
+    const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+        document.documentElement.classList.contains('dark') ? 'dark' : 'light');
     const [courses, setCourses] = useState<Course[]>([]);
     /** Course shown in HomeLayout's Preview pane. Independent from
      *  activeNav — you can stay on home and inspect course X. */
@@ -107,79 +89,17 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         applyTheme(theme);
     }, [theme]);
 
+    const { settings, update } = useAppSettings();
+    const themeMode = settings?.appearance?.themeMode ?? settings?.theme;
     useEffect(() => {
-        let cancelled = false;
-        let osMediaQuery: MediaQueryList | null = null;
-        let osChangeHandler: ((e: MediaQueryListEvent) => void) | null = null;
-        const detachOsListener = () => {
-            if (osMediaQuery && osChangeHandler) {
-                try {
-                    osMediaQuery.removeEventListener('change', osChangeHandler);
-                } catch {
-                    /* swallow */
-                }
-            }
-            osMediaQuery = null;
-            osChangeHandler = null;
-        };
-
-        const loadTheme = async () => {
-            try {
-                const settings = await storageService.getAppSettings();
-                if (cancelled) return;
-
-                // cp75: prefer the v0.7 `appearance.themeMode` ('system' /
-                // 'light' / 'dark') over the legacy `theme` field. Until
-                // this fix the boot path read only `settings.theme`, so
-                // PAppearance writing `appearance.themeMode = 'system'`
-                // had no runtime effect.
-                const mode = settings?.appearance?.themeMode;
-                detachOsListener();
-
-                if (mode === 'system') {
-                    const apply = () => setTheme(getSystemTheme());
-                    apply();
-                    if (typeof window !== 'undefined' && window.matchMedia) {
-                        osMediaQuery = window.matchMedia(
-                            '(prefers-color-scheme: dark)',
-                        );
-                        osChangeHandler = () => apply();
-                        try {
-                            osMediaQuery.addEventListener('change', osChangeHandler);
-                        } catch {
-                            /* legacy browsers — skip */
-                        }
-                    }
-                    return;
-                }
-                if (mode === 'light' || mode === 'dark') {
-                    setTheme(mode);
-                    return;
-                }
-                // Fall back to legacy `theme` field for users who never
-                // touched the new "follow system" toggle.
-                if (settings?.theme) {
-                    setTheme(settings.theme as 'light' | 'dark');
-                } else {
-                    setTheme(getSystemTheme());
-                }
-            } catch (err) {
-                console.warn('[H18DeepApp] theme load failed:', err);
-                if (!cancelled) setTheme(getSystemTheme());
-            }
-        };
-        loadTheme();
-        const onSettingsChange = () => loadTheme();
-        window.addEventListener('classnote-settings-changed', onSettingsChange);
-        return () => {
-            cancelled = true;
-            detachOsListener();
-            window.removeEventListener(
-                'classnote-settings-changed',
-                onSettingsChange,
-            );
-        };
-    }, []);
+        if (themeMode === 'light' || themeMode === 'dark') {
+            setTheme(themeMode);
+            return;
+        }
+        if (!settings) return;
+        setTheme(getSystemTheme());
+        return watchSystemTheme(setTheme);
+    }, [themeMode, settings]);
 
     // ─── courses load (rail chips) ──────────────────────────────────
     const reloadCourses = useCallback(async () => {
@@ -187,7 +107,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             const list = await storageService.listCourses();
             setCourses(list);
             // first-time: pick the first course as preview default
-            setSelectedCourseId((cur) => cur || list[0]?.id || null);
+            setSelectedCourseId((cur) => list.some(course => course.id === cur) ? cur : list[0]?.id ?? null);
         } catch (err) {
             console.warn('[H18DeepApp] listCourses failed:', err);
             setCourses([]);
@@ -331,18 +251,13 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
 
 
     // ─── theme toggle (persist) ─────────────────────────────────────
-    const toggleTheme = useCallback(async () => {
-        const next: 'light' | 'dark' = theme === 'light' ? 'dark' : 'light';
-        setTheme(next);
-        try {
-            const settings = await storageService.getAppSettings();
-            if (settings) {
-                await storageService.saveAppSettings({ ...settings, theme: next });
-            }
-        } catch (err) {
-            console.warn('[H18DeepApp] theme persist failed:', err);
-        }
-    }, [theme]);
+    const toggleTheme = useCallback(() => {
+        const next = theme === 'light' ? 'dark' : 'light';
+        return update({
+            theme: next,
+            appearance: { ...settings?.appearance, themeMode: next },
+        });
+    }, [theme, settings?.appearance, update]);
 
     // ─── nav handler ────────────────────────────────────────────────
     const handleNav = useCallback((target: H18ActiveNav | 'add') => {
@@ -355,6 +270,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         // the course they were last looking at.
         if (typeof target === 'string') {
             if (target.startsWith('course:')) setSelectedCourseId(target.slice('course:'.length));
+            else if (target.startsWith('course-edit:')) setSelectedCourseId(target.slice('course-edit:'.length));
             else if (target.startsWith('review:')) setSelectedCourseId(target.slice('review:'.length).split(':')[0]);
             else if (target.startsWith('recording:')) setSelectedCourseId(target.slice('recording:'.length));
         }
@@ -613,7 +529,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             }
             if (!inEditor && keymapService.matchesEvent('toggleAiDock', e)) {
                 e.preventDefault();
-                setAiDockOpen((v) => !v);
+                if (activeNav !== 'ai') setAiDockOpen((v) => !v);
                 return;
             }
             if (!inEditor && keymapService.matchesEvent('newCourse', e)) {
@@ -641,7 +557,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [toggleTheme, overlayNav, isCourseDialogOpen, aiDockOpen]);
+    }, [toggleTheme, overlayNav, isCourseDialogOpen, aiDockOpen, activeNav]);
 
     // ─── S3b-2 · global contextmenu listener ─────────────────────────
     // Per PLAN §3b (F6): on text inputs we render H18TextContextMenu;
@@ -709,6 +625,45 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         }
     }, [parsed]);
 
+    // Remember the source route together with the scope. An explicit global
+    // dock must remain global even if a lecture was opened earlier today.
+    const [tutorPage, setTutorPage] = useState<{ from: H18ActiveNav; scope: AIContext }>();
+    const currentContext: AIContext = parsed.kind === 'recording'
+        ? activeRecLecture?.courseId === parsed.courseId
+            ? { kind: 'lecture', ...activeRecLecture }
+            : { kind: 'course', courseId: parsed.courseId }
+        : deriveAIContextForPage(parsed, lastReview) ?? { kind: 'global' };
+    const scope = parsed.kind === 'ai' && tutorPage ? tutorPage.scope : currentContext;
+    const courseTitle = courses.find(c => c.id === scope.courseId)?.title;
+    const [lectureLabel, setLectureLabel] = useState<{ id: string; title: string }>();
+    useEffect(() => {
+        const id = scope.lectureId;
+        if (!id || !courseTitle) return;
+        let cancelled = false;
+        void storageService.getLecture(id).then(lecture => {
+            if (!cancelled && lecture && !lecture.is_deleted && lecture.course_id === scope.courseId) {
+                setLectureLabel({ id, title: lecture.title });
+            }
+        }).catch(() => { /* keep the course label if the lecture is unavailable */ });
+        return () => { cancelled = true; };
+    }, [scope.lectureId, scope.courseId, courseTitle]);
+    const tutorContext: AIContext = {
+        ...scope,
+        label: scope.kind === 'lecture'
+            ? [courseTitle, lectureLabel?.id === scope.lectureId ? lectureLabel?.title : undefined]
+                .filter(Boolean).join(' · ')
+            : courseTitle,
+    };
+    const openTutor = (explicit?: AIContext) => {
+        if (activeNav === 'ai') return;
+        // Only the general rail/search entry may resume a previous lecture.
+        const resume = currentContext.kind === 'global' && courses.some(c => c.id === lastReview?.courseId)
+            ? deriveAIContextForPage({ kind: 'ai' }, lastReview) : undefined;
+        setTutorPage({ from: activeNav, scope: explicit ?? resume ?? currentContext });
+        setAiDockOpen(false);
+        handleNav('ai');
+    };
+
     // ─── inbox aggregation for TopBar count + Rail per-course badge ──
     // We re-run useAggregatedCanvasInbox here (H18Inbox uses it too —
     // both share the canvasCache so the second hook is essentially free).
@@ -746,29 +701,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [inboxItems, inboxStateTick]);
 
-    // Read HomeLayout variant from AppSettings.appearance.layout;
-    // settings is loaded async, default to 'A' until it arrives.
-    const [homeVariant, setHomeVariant] = useState<'A' | 'B' | 'C'>('A');
-    useEffect(() => {
-        let cancelled = false;
-        const sync = async () => {
-            try {
-                const settings = await storageService.getAppSettings();
-                if (cancelled) return;
-                const v = settings?.appearance?.layout;
-                if (v === 'A' || v === 'B' || v === 'C') setHomeVariant(v);
-            } catch {
-                /* swallow */
-            }
-        };
-        sync();
-        const onChange = () => sync();
-        window.addEventListener('classnote-settings-changed', onChange);
-        return () => {
-            cancelled = true;
-            window.removeEventListener('classnote-settings-changed', onChange);
-        };
-    }, []);
+    const homeVariant = settings?.appearance?.layout ?? 'A';
 
     // ─── main content dispatch ──────────────────────────────────────
     const selectedCourse = courses.find((c) => c.id === selectedCourseId) ?? null;
@@ -780,10 +713,11 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     <HomeLayout
                         courses={courses}
                         selectedCourse={selectedCourse}
-                        effectiveTheme={theme}
                         variant={homeVariant}
                         onPickCourse={(id) => setSelectedCourseId(id)}
-                        onOpenCourse={(id) => setActiveNav(`course:${id}`)}
+                        onOpenCourse={(id) => handleNav(`course:${id}`)}
+                        onEditCourse={(id) => handleNav(`course-edit:${id}`)}
+                        onAskCourse={(courseId) => openTutor({ kind: 'course', courseId })}
                         onOpenLecture={(courseId, lectureId) =>
                             setActiveNav(`review:${courseId}:${lectureId}`)
                         }
@@ -805,8 +739,8 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             case 'ai':
                 return (
                     <H18AIPage
-                        onBack={() => setActiveNav('home')}
-                        aiContext={deriveAIContextForPage(parsed, lastReview)}
+                        onBack={() => handleNav(tutorPage?.from ?? 'home')}
+                        aiContext={tutorContext}
                     />
                 );
             case 'profile':
@@ -899,14 +833,14 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             <div className={s.layout}>
                 <H18Rail
                     activeNav={activeNav}
-                    onNav={handleNav}
+                    onNav={(target) => target === 'ai' ? openTutor() : handleNav(target)}
                     courses={courses}
                     virtualCourses={virtualCourses}
                     onPickVirtualCourse={(canvasCourseId, fullTitle) => {
                         setAddCoursePrefill({ title: fullTitle, canvasCourseId });
                         setIsCourseDialogOpen(true);
                     }}
-                    avatarInitial="U"
+                    avatarInitial={Array.from(authService.getUser()?.username.trim() ?? '')[0]?.toUpperCase() || 'U'}
                     onCourseAction={handleCourseAction}
                     urgentByCourseId={urgentByCourse}
                 />
@@ -926,39 +860,8 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             <H18AIDock
                 open={aiDockOpen}
                 onClose={() => setAiDockOpen(false)}
-                onExpand={() => {
-                    setAiDockOpen(false);
-                    setActiveNav('ai');
-                }}
-                contextHint={
-                    parsed.kind === 'course'
-                        ? courses.find((c) => c.id === parsed.courseId)?.title
-                        : parsed.kind === 'review' || parsed.kind === 'recording'
-                          ? courses.find((c) => c.id === parsed.courseId)?.title
-                          : undefined
-                }
-                aiContext={
-                    parsed.kind === 'review'
-                        ? {
-                              kind: 'lecture',
-                              lectureId: parsed.lectureId,
-                              courseId: parsed.courseId,
-                              label:
-                                  courses.find((c) => c.id === parsed.courseId)
-                                      ?.title || undefined,
-                          }
-                        : parsed.kind === 'course' ||
-                            parsed.kind === 'course-edit'
-                          ? {
-                                kind: 'course',
-                                courseId: parsed.courseId,
-                                label:
-                                    courses.find(
-                                        (c) => c.id === parsed.courseId,
-                                    )?.title || undefined,
-                            }
-                          : { kind: 'global' }
-                }
+                onExpand={() => openTutor(currentContext)}
+                aiContext={tutorContext}
             />
 
             <SearchOverlay
@@ -979,7 +882,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                             setIsCourseDialogOpen(true);
                             break;
                         case 'open-ai':
-                            setActiveNav('ai');
+                            openTutor();
                             break;
                         case 'open-settings':
                             setActiveNav('profile');
@@ -1053,7 +956,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                         setIsCourseDialogOpen(false);
                         setAddCoursePrefill(undefined);
                         await reloadCourses();
-                        setActiveNav(`course:${newCourseId}`);
+                        handleNav(`course:${newCourseId}`);
                         return newCourseId;
                     } catch (err) {
                         console.error('[H18DeepApp] create course failed:', err);

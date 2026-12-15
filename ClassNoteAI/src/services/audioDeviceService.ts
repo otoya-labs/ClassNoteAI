@@ -9,6 +9,7 @@
 
 import { storageService } from './storageService';
 import {
+  isMediaError,
   mediaPermissionService,
   type MicrophonePermissionState,
 } from './mediaPermissionService';
@@ -177,10 +178,11 @@ class AudioDeviceService {
     } catch (error) {
       const normalizedError = mediaPermissionService.normalizeMicrophoneError(error);
       if (
-        error instanceof Error &&
+        isMediaError(error) &&
         (error.name === 'NotAllowedError' || error.name === 'SecurityError')
       ) {
         this.permissionState = 'denied';
+        this.emitSnapshot();
       }
       throw normalizedError;
     } finally {
@@ -379,6 +381,7 @@ class AudioDeviceService {
       await storageService.saveAppSettings({
         ...settings,
         audio: {
+          ...settings.audio,
           sample_rate: settings.audio?.sample_rate ?? 16000,
           chunk_duration: settings.audio?.chunk_duration ?? 2,
           device_id: nextDeviceId,

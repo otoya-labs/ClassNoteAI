@@ -37,12 +37,21 @@ describe('translateForRetrieval (cross-lingual query normalisation)', () => {
         expect(args.messages[0].content).toContain('English');
         expect(args.messages[1]).toEqual({
             role: 'user',
-            content: '啟發式評估法有哪些原則？',
+            content: expect.stringContaining('啟發式評估法有哪些原則？'),
         });
         // Translation should be deterministic — temperature must be 0 so the
         // same query maps to the same English string across calls (and so
         // downstream embedding caches are actually useful).
         expect(args.temperature).toBe(0);
+    });
+
+    it('does not search for a Chinese answer instead of an English query', async () => {
+        const question = '兩個學生都叫什麼？請用繁體中文一句話回答。';
+        mockComplete.mockResolvedValueOnce({ content: '兩個學生都叫小明。' });
+        expect(await translateForRetrieval(question)).toBe(question);
+        expect(mockComplete.mock.calls[0][0].messages[1].content).toContain(
+            question + '\n\nEnglish translation of the text above:',
+        );
     });
 
     it('strips leading/trailing whitespace on the returned translation', async () => {

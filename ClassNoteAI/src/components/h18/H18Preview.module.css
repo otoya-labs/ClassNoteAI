@@ -49,15 +49,6 @@
     text-overflow: ellipsis;
 }
 
-.headIcons {
-    margin-left: auto;
-    color: var(--h18-text-faint);
-    font-size: 13px;
-    display: flex;
-    gap: 10px;
-    flex-shrink: 0;
-}
-
 .body {
     padding: 18px;
     overflow: auto;
@@ -507,31 +498,8 @@ a.todoRow {
     font-family: inherit;
 }
 
-.btnGhost:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-}
-
-.foot {
-    padding: 7px 16px;
-    border-top: 1px solid var(--h18-border);
-    font-size: 10px;
-    color: var(--h18-text-faint);
-    letter-spacing: 0.04em;
-    display: flex;
-    gap: 14px;
-    font-family: var(--h18-font-mono);
+.btnGhost:hover {
     background: var(--h18-surface2);
-    flex-shrink: 0;
-}
-
-.kbd {
-    color: var(--h18-text-mid);
-    font-weight: 700;
-}
-
-.themeMode {
-    margin-left: auto;
 }
 
 /* fully empty (no course selected) */
