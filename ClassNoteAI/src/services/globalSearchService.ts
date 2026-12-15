@@ -8,12 +8,15 @@
  * extraction 沒做） — 留白。
  *
  * Index 在第一次 `search()` 時懶建構，之後監聽
- * `classnote-courses-changed` 事件重建。
+ * 課程、課堂、個人筆記與帳號變更以重建索引。
  */
 
 import MiniSearch from 'minisearch';
 import type { SearchResult } from 'minisearch';
 import { storageService } from './storageService';
+import { authService } from './authService';
+import { loadUserNotes } from '../components/h18/userNotesStore';
+import { calendarDate } from '../utils/calendarDate';
 
 export type SearchItemKind = 'COURSE' | 'NOTE' | 'ACTION';
 
@@ -68,16 +71,22 @@ class GlobalSearchService {
     private items: SearchItem[] = [];
     private built = false;
     private buildingPromise: Promise<void> | null = null;
+    private generation = 0;
 
     constructor() {
         if (typeof window !== 'undefined') {
-            window.addEventListener('classnote-courses-changed', () => {
-                this.invalidate();
-            });
+            const invalidate = () => this.invalidate();
+            window.addEventListener('classnote-courses-changed', invalidate);
+            window.addEventListener('classnote-search-changed', invalidate);
+            window.addEventListener('classnote-h18-user-notes-changed', invalidate);
+            authService.subscribe(invalidate);
         }
     }
 
     invalidate() {
+        this.generation++;
+        this.items = [];
+        this.mini.removeAll();
         this.built = false;
         this.buildingPromise = null;
     }
@@ -86,12 +95,14 @@ class GlobalSearchService {
         if (this.built) return;
         if (this.buildingPromise) return this.buildingPromise;
 
+        const generation = this.generation;
         this.buildingPromise = (async () => {
             try {
                 const [allCourses, allLectures] = await Promise.all([
                     storageService.listCourses().catch(() => []),
                     storageService.listLectures().catch(() => []),
                 ]);
+                if (generation !== this.generation) return;
 
                 // cp75.23 — Finding 8.1: filter out soft-deleted courses
                 // before indexing, and propagate the filter to lectures so
@@ -146,7 +157,8 @@ class GlobalSearchService {
                         label: lec.title,
                         sub: [
                             c.title,
-                            lec.duration > 0 ? `${Math.round(lec.duration / 60)}m` : null,
+                            lec.duration <= 0 ? null : lec.duration < 60
+                                ? `${lec.duration}s` : `${Math.round(lec.duration / 60)}m`,
                             shortDate(lec.date),
                         ]
                             .filter(Boolean)
@@ -154,6 +166,7 @@ class GlobalSearchService {
                         indexText: [
                             lec.title,
                             lec.keywords,
+                            loadUserNotes(lec.id),
                             c.title,
                             c.keywords,
                         ]
@@ -216,7 +229,7 @@ class GlobalSearchService {
                 console.error('[globalSearchService] build failed:', err);
                 this.built = true; // avoid hot loop
             } finally {
-                this.buildingPromise = null;
+                if (generation === this.generation) this.buildingPromise = null;
             }
         })();
 
@@ -239,7 +252,18 @@ class GlobalSearchService {
         const hits: (SearchResult & SearchItem)[] = this.mini.search(q) as (
             SearchResult & SearchItem
         )[];
-        return hits.slice(0, 24).map((h) => ({
+        // MiniSearch splits on whitespace. A phrase in the middle of a
+        // Chinese sentence may have neither a word boundary nor a prefix.
+        const ids = new Set(hits.map(h => h.id));
+        const matches: SearchItem[] = [...hits];
+        if (matches.length < 24 && /\p{Script=Han}/u.test(q)) {
+            const lower = q.toLowerCase();
+            for (const item of this.items) {
+                if (!ids.has(item.id) && item.indexText.toLowerCase().includes(lower)) matches.push(item);
+                if (matches.length === 24) break;
+            }
+        }
+        return matches.slice(0, 24).map((h) => ({
             id: h.id,
             kind: h.kind,
             group: h.group,
@@ -257,7 +281,7 @@ class GlobalSearchService {
 function shortDate(iso?: string): string {
     if (!iso) return '';
     try {
-        const d = new Date(iso);
+        const d = calendarDate(iso);
         return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
     } catch {
         return '';

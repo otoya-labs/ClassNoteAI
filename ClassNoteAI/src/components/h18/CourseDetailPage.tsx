@@ -20,10 +20,11 @@
  *  - 加權平均成績 — 沒 grade 欄位
  */
 
+import { calendarDate, calendarDayKey, scheduleDatePrefix } from '../../utils/calendarDate';
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../../services/authService';
-import { storageService } from '../../services/storageService';
+import { getCourseSyllabusState, storageService } from '../../services/storageService';
 import { toastService } from '../../services/toastService';
 import type { Course, Lecture } from '../../types';
 import { courseColor } from './courseColor';
@@ -48,7 +49,7 @@ const GRADING_COLORS = ['#3451b2', '#1f7a4f', '#9e3a24', '#6a3da0', '#1d6477'];
 function shortDateLabel(iso?: string): string {
     if (!iso) return '';
     try {
-        const d = new Date(iso);
+        const d = calendarDate(iso);
         const now = new Date();
         const days = Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
         if (days <= 0) return '今天';
@@ -93,14 +94,7 @@ function parsePercent(p?: string): number {
  *   "Lecture 1"                 → "Lecture 1" (unchanged when no prefix)
  */
 function stripScheduleDatePrefix(text: string): string {
-    let cleaned = text;
-    // Day-of-week (English / Chinese)
-    cleaned = cleaned
-        .replace(/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|s)?\s*/i, '')
-        .replace(/^(?:週|周|星期)[一二三四五六日天]\s*/, '');
-    // Date prefix: optional `(`, M/D, optional `)`, optional separator
-    cleaned = cleaned.replace(/^\(?\s*\d{1,2}[\/\-]\d{1,2}\s*\)?\s*[:：\-—]?\s*/, '');
-    return cleaned.trim() || text;
+    return text.replace(scheduleDatePrefix, '').trim() || text;
 }
 
 export default function CourseDetailPage({
@@ -133,6 +127,14 @@ export default function CourseDetailPage({
 
     useEffect(() => {
         let cancelled = false;
+        // The initial save opens this page while the syllabus is still
+        // generating. Reload when the result is persisted for this course.
+        const onCourseUpdated = (event: Event) => {
+            if ((event as CustomEvent<{ courseId: string }>).detail?.courseId === courseId) {
+                setRefreshTick(tick => tick + 1);
+            }
+        };
+        window.addEventListener('classnote-course-updated', onCourseUpdated);
         setLoading(true);
         Promise.all([
             storageService.getCourse(courseId),
@@ -156,6 +158,7 @@ export default function CourseDetailPage({
             });
         return () => {
             cancelled = true;
+            window.removeEventListener('classnote-course-updated', onCourseUpdated);
         };
     }, [courseId, refreshTick]);
 
@@ -236,8 +239,8 @@ export default function CourseDetailPage({
     const sortedLectures = useMemo(
         () =>
             [...lectures].sort((a, b) => {
-                const da = new Date(a.date).getTime();
-                const db = new Date(b.date).getTime();
+                const da = calendarDate(a.date).getTime();
+                const db = calendarDate(b.date).getTime();
                 return db - da;
             }),
         [lectures],
@@ -248,6 +251,8 @@ export default function CourseDetailPage({
     const inProgress = sortedLectures.find((l) => l.status === 'recording') ?? null;
 
     const schedule = course?.syllabus_info?.schedule || [];
+    const syllabusState = getCourseSyllabusState(course?.syllabus_info);
+    const generating = syllabusState === 'generating';
     const grading = course?.syllabus_info?.grading || [];
     const instructor = course?.syllabus_info?.instructor;
     const tas = course?.syllabus_info?.teaching_assistants;
@@ -266,11 +271,11 @@ export default function CourseDetailPage({
      * 顯示，UX 才不會誤導。
      *
      * Date 來源（依優先順序）：
-     *   1. entry 字串前 30 chars 內的 MM/DD pattern（容錯多格式：
+     *   1. entry 字串開頭的 MM/DD pattern（容錯多格式：
      *      `(04/15) topic` / `Mon 04/15: topic` / `04/15 - topic`）
      *   2. 沒 match 時，從 course.start_date + 上課 weekdays + index 推算
      *      (e.g. start 3/30 + 週一/三 + L7 → 推算 4/20)
-     *   3. 都不行就 null（顯示「日期未明」走 ordinal fallback）
+     *   3. 都不行就 null（顯示「日期未定」）
      */
     const today0 = useMemo(() => {
         const d = new Date();
@@ -281,7 +286,7 @@ export default function CourseDetailPage({
     const yearHint = useMemo(() => {
         const sd = course?.syllabus_info?.start_date;
         if (sd) {
-            const d = new Date(sd);
+            const d = calendarDate(sd);
             if (!isNaN(d.getTime())) return d.getFullYear();
         }
         return today0.getFullYear();
@@ -292,7 +297,7 @@ export default function CourseDetailPage({
         const sd = course?.syllabus_info?.start_date;
         const time = course?.syllabus_info?.time || '';
         if (!sd || !time) return null;
-        const start = new Date(sd);
+        const start = calendarDate(sd);
         if (isNaN(start.getTime())) return null;
         // ISO weekday: Mon=1..Sun=7
         const weekdays = new Set<number>();
@@ -344,19 +349,19 @@ export default function CourseDetailPage({
     };
 
     /**
-     * Parse MM/DD from the first 30 chars of an entry. Tolerates formats
+     * Parse MM/DD from the start of an entry. Tolerates formats
      * we've seen in real AI output: `(MM/DD) ...`, `Mon MM/DD: ...`,
      * `MM/DD - ...`. Rejects month/day out of range to dodge false
      * positives like "Chapter 4/5".
      */
     const parseDateFromText = (text: string): Date | null => {
-        const head = text.slice(0, 30);
-        const m = head.match(/\b(\d{1,2})[\/\-](\d{1,2})\b/);
+        const m = text.match(scheduleDatePrefix);
         if (!m) return null;
-        const month = parseInt(m[1], 10) - 1;
-        const day = parseInt(m[2], 10);
+        const month = parseInt(m[2], 10) - 1;
+        const day = parseInt(m[3], 10);
         if (month < 0 || month > 11 || day < 1 || day > 31) return null;
-        return new Date(yearHint, month, day);
+        const candidate = new Date(m[1] ? Number(m[1]) : yearHint, month, day);
+        return candidate.getMonth() === month ? candidate : null;
     };
 
     interface ScheduleSlot {
@@ -404,9 +409,9 @@ export default function CourseDetailPage({
      */
     const handleOpenPastSlot = async (slot: ScheduleSlot) => {
         const slotIso = slot.date ? slot.date.toISOString() : new Date().toISOString();
-        const slotDayKey = slotIso.slice(0, 10); // YYYY-MM-DD
+        const slotDayKey = calendarDayKey(slotIso);
         const existing = sortedLectures.find(
-            (l) => l.date && l.date.slice(0, 10) === slotDayKey,
+            (l) => l.date && calendarDayKey(l.date) === slotDayKey,
         );
         if (existing) {
             onSelectLecture(existing.id);
@@ -476,7 +481,7 @@ export default function CourseDetailPage({
                             <span className={s.crumbExtra}>
                                 {[
                                     instructor,
-                                    schedule.length > 0 ? `${schedule.length} 週` : null,
+                                    schedule.length > 0 ? `${schedule.length} 堂` : null,
                                 ]
                                     .filter(Boolean)
                                     .join(' · ')}
@@ -538,7 +543,7 @@ export default function CourseDetailPage({
                                     ? `錄音中 · ${shortDateLabel(inProgress.date)}`
                                     : course.syllabus_info?.time
                                       ? course.syllabus_info.time
-                                      : '時間未設定'}
+                                      : generating ? '正在整理上課時間…' : '時間未設定'}
                             </div>
                         </div>
                         <button
@@ -559,7 +564,7 @@ export default function CourseDetailPage({
                 <div className={`${s.section} ${s.sectionLast}`}>
                     <div className={s.lecturesHead}>
                         <div className={s.sectionEyebrow}>
-                            完整課綱 · {Math.max(schedule.length, sortedLectures.length)} 項
+                            完整課綱 · {generating && !schedule.length ? '整理中…' : `${Math.max(schedule.length, sortedLectures.length)} 項`}
                         </div>
                         <div className={s.lecturesSub}>
                             {completedCount} 已完成
@@ -730,7 +735,7 @@ export default function CourseDetailPage({
                                                     </>
                                                 ) : (
                                                     <span className={s.dateColRel}>
-                                                        第 {Math.ceil(slot.index / 2)} 週
+                                                        日期未定
                                                     </span>
                                                 )}
                                             </span>
@@ -743,7 +748,11 @@ export default function CourseDetailPage({
 
                     {sortedLectures.length === 0 && schedule.length === 0 && (
                         <div className={s.emptyLectures}>
-                            還沒有課堂跟課綱 — 新增第一堂課，或在課程編輯填入課綱大綱。
+                            {generating
+                                ? '正在整理課綱，完成後會自動顯示。'
+                                : syllabusState === 'failed'
+                                  ? '課綱整理失敗。可在課程編輯頁重新生成或手動填寫。'
+                                  : '可新增第一堂課，或在課程編輯頁填寫課綱。'}
                         </div>
                     )}
                 </div>

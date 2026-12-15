@@ -562,7 +562,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // ──────────────────────────────────────────────────────────────
         try {
             await withStopTimeout(
-                transcriptionService.stop(),
+                transcriptionService.stop({ keepSubtitleBridge: true }),
                 'transcriptionService.stop',
             );
         } catch (err) {
@@ -573,6 +573,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // not fatal — keep going
         }
         try {
+            // Stopping from pause must release the final queued sentence.
+            // Keep receiving translation_ready until it has been processed.
+            translationPipeline.resume();
             await withStopTimeout(
                 translationPipeline.awaitDrain(),
                 'translationPipeline.awaitDrain',
@@ -583,6 +586,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 err,
             );
             // not fatal
+        } finally {
+            transcriptionService.detachSubtitleBridge();
         }
 
         // ──────────────────────────────────────────────────────────────

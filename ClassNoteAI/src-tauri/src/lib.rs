@@ -770,7 +770,7 @@ struct GemmaVariantStatus {
     variant: String, // "4b" | "12b" | "27b"
     label: &'static str,
     filename: &'static str,
-    url: &'static str,
+    url: Option<&'static str>,
     present: bool,
     expected_size: u64,
 }
@@ -792,6 +792,7 @@ fn get_gemma_status(app: tauri::AppHandle) -> Result<GemmaStatus, String> {
             present: translation::gemma_model::is_present_for(*v),
             expected_size: v.expected_size(),
         })
+        .filter(|v| v.present || v.url.is_some())
         .collect();
     Ok(GemmaStatus {
         binary_path: translation::gemma_sidecar::locate_binary(resource_dir.as_ref())
@@ -799,7 +800,7 @@ fn get_gemma_status(app: tauri::AppHandle) -> Result<GemmaStatus, String> {
         model_path: translation::gemma_model::target_path()?
             .to_string_lossy()
             .to_string(),
-        model_present: translation::gemma_model::is_present(),
+        model_present: variants.iter().any(|v| v.present),
         model_size_bytes: translation::gemma_model::EXPECTED_SIZE,
         model_url: translation::gemma_model::MODEL_URL.to_string(),
         sidecar_running: translation::gemma_sidecar::is_running(),
@@ -836,12 +837,12 @@ async fn download_gemma_model(
         Some(s) => translation::gemma_model::Variant::from_str(s)
             .ok_or_else(|| format!("unknown gemma variant: {s} (expected 4b|12b|27b)"))?,
     };
-    let config = translation::gemma_model::download_config_for(v)?;
-
-    // Fast path: already complete.
     if translation::gemma_model::is_present_for(v) {
-        return Ok(config.output_path.to_string_lossy().to_string());
+        return Ok(translation::gemma_model::target_path_for(v)?
+            .to_string_lossy()
+            .to_string());
     }
+    let config = translation::gemma_model::download_config_for(v)?;
 
     // Mirror the Whisper progress callback shape so the front-end can reuse
     // the same DownloadProgress type. Emits at most ~2x/s based on the
@@ -902,13 +903,7 @@ async fn download_gemma_model(
         .await
         .map_err(|e| format!("Gemma 模型下載失敗: {e}"))?;
 
-    // cp75.13 — post-download integrity check. The HTTP-layer guards in
-    // `whisper::download::download_model` (cp75.12) catch 4xx/5xx, but a
-    // legit 200 with the wrong body (HF redirect index page, partial
-    // CDN truncation, etc.) still writes garbage to disk. For 12B / 27B
-    // we use a wide ±5% expected-size band; verify the downloaded file
-    // actually sits in that band, otherwise delete it and bubble the
-    // error up so the UI can react instead of falsely declaring success.
+    // Reject truncated files and HTML error responses, even after HTTP 200.
     if !translation::gemma_model::is_present_for(v) {
         let actual = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let expected = v.expected_size();
@@ -923,7 +918,7 @@ async fn download_gemma_model(
             v.label(),
             actual,
             expected,
-            v.url(),
+            config.url,
         ));
     }
 
@@ -3182,40 +3177,8 @@ pub fn run() {
                 }
             });
 
-            // Auto-spawn the TranslateGemma sidecar if its model file is
-            // already on disk. We don't trigger a 2.5 GB model download
-            // implicitly at startup — that has to be a deliberate user
-            // action via the Settings UI. But if the model is present
-            // (already downloaded), starting the sidecar is free and
-            // matches the user's expectation that "translation works
-            // when I start the app".
-            let app_for_gemma = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                use tauri::Manager as _;
-                if !translation::gemma_model::is_present() {
-                    println!(
-                        "[startup] TranslateGemma model not yet downloaded — \
-                         skipping sidecar auto-start (visit 設定 → 翻譯 to download)"
-                    );
-                    return;
-                }
-                let model_path = match translation::gemma_model::target_path() {
-                    Ok(p) => p.to_string_lossy().to_string(),
-                    Err(e) => {
-                        eprintln!("[startup] gemma model_path error: {e}");
-                        return;
-                    }
-                };
-                let resource_dir = app_for_gemma.path().resource_dir().ok();
-                let result = translation::gemma_sidecar::ensure_running(
-                    &model_path,
-                    translation::gemma_sidecar::DEFAULT_PORT,
-                    resource_dir,
-                )
-                .await;
-                println!("[startup] TranslateGemma sidecar bring-up: {result:?}");
-            });
-
+            // App.tsx starts TranslateGemma after login with the user's
+            // selected model and port. Do not race it with default settings.
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

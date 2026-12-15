@@ -2,7 +2,7 @@
  * High-level LLM tasks used across the app: summarisation, syllabus
  * extraction, keyword extraction, Q&A chat. Everything routes through
  * `resolveActiveProvider()` so the user's configured provider
- * (GitHub Models PAT or ChatGPT subscription OAuth in v0.5.2) transparently
+ * (GitHub Models, ChatGPT subscription or local OpenAI-compatible service) transparently
  * powers all of them.
  *
  * Replaces the pre-v0.5.0 taskService + ClassNoteServer round-trip.
@@ -14,6 +14,7 @@ import type { LLMMessage } from './types';
 import { LLMError } from './types';
 import { usageTracker, type UsageTask } from './usageTracker';
 import type { Section, QARecord, ActionItem } from '../../types';
+import { scheduleDatePrefix } from '../../utils/calendarDate';
 
 /**
  * Record token usage from a provider response so the UI can render
@@ -96,7 +97,7 @@ async function activeProviderAndModel(
   const provider = await resolveActiveProvider(await readPreferredProviderId());
   if (!provider) {
     throw new LLMError(
-      '尚未設定雲端 AI 提供商，請到「個人頁 → 雲端 AI 助理」設一個。',
+      '尚未設定 AI，請到「個人頁 → 雲端 AI 助理」選擇本機或雲端模型。',
       'auth'
     );
   }
@@ -291,16 +292,24 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
+// Apply the same evidence rule before and after combining long lectures.
+const SUMMARY_GROUNDING =
+  'Closely paraphrase only facts explicitly stated in the supplied material. Do not add textbook definitions. ' +
+  'Keep the exact names, IDs and values given by the lecturer. Never invent missing numbers, IDs, names, course codes, ' +
+  'records, formulas or code. Titles, timestamps and section labels are not example data. ' +
+  'Include a worked example only if the source supplies its actual values. Otherwise omit examples ' +
+  'and example headings, keeping qualitative observations in the key concepts.';
+
 function buildSummarizeSystemPrompt(language: 'zh' | 'en'): string {
   const languageLine =
     language === 'zh'
-      ? '以繁體中文輸出。使用 Markdown（# 標題、項目符號、程式碼區塊）。'
-      : 'Respond in English. Use Markdown (# headings, bullet points, code fences).';
+      ? '以繁體中文輸出。使用 Markdown 標題和項目符號。'
+      : 'Respond in English. Use Markdown headings and bullet points.';
   return (
-    `You are a teaching assistant that produces high-quality study notes ` +
-    `from a lecture transcript. ${languageLine}\n` +
-    `Sections to include: overview, key concepts, worked examples, questions ` +
-    `to review. Skip fluff.`
+    `Condense the lecture into study notes. ${languageLine}\n` +
+    `Give a brief overview, key concepts and review questions answerable from the material alone. ` +
+    `Include assignments only when stated. Skip empty sections.\n` +
+    SUMMARY_GROUNDING
   );
 }
 
@@ -495,8 +504,8 @@ export async function* summarizeStream(
         content:
           `You are producing a compact study-note section from part of a lecture ` +
           `transcript. Output markdown only — no preamble, no framing like "In this ` +
-          `section...". Focus on: key concepts, formulas / definitions if present, ` +
-          `and one example if the passage gives one. ${params.language === 'zh' ? '以繁體中文。' : 'In English.'}`,
+          `section...". Focus on key concepts and definitions. ${SUMMARY_GROUNDING} ` +
+          `${params.language === 'zh' ? '以繁體中文。' : 'In English.'}`,
       },
       {
         role: 'user',
@@ -659,8 +668,7 @@ export async function* summarizeStream(
     content:
       `Combine these ${sections.length} per-section notes into one coherent study ` +
       `note for the full lecture${params.title ? ` "${params.title}"` : ''}. ` +
-      `De-duplicate, impose a consistent section structure (overview, key concepts, ` +
-      `examples, review questions), and keep every concrete detail. Do NOT mention ` +
+      `De-duplicate and preserve the supplied facts without filling in gaps. Do NOT mention ` +
       `that the input was split into sections.\n\n` +
       sectionSummaries.map((s, i) => `--- Section ${i + 1} ---\n${s}`).join('\n\n'),
   });
@@ -1453,7 +1461,7 @@ JSON 欄位定義：
 
 通則（最重要）：
 - 不要瞎猜、不要無中生有 — 大綱沒明說的東西**永遠別填**，欄位省略即可。
-- email / OH 抽不到就不要填。
+- 沒有明確標註教師或助教的諮詢時間（office hours）就省略對應欄位，絕對不要把上課時間當成諮詢時間。沒寫 email 也請省略。
 ${
   isMerge
     ? `\n本次為「補缺模式」，下面是已經存在的欄位：
@@ -1491,7 +1499,7 @@ About schedule (IMPORTANT):
 
 General rules (MOST IMPORTANT):
 - Don't guess. If the syllabus doesn't explicitly state something, OMIT the field. Never invent.
-- Don't fill emails / OH that aren't written.
+- Omit email and office hours unless explicitly labeled for the instructor or TA. Class meeting times are never office hours.
 ${
   isMerge
     ? `\nThis is a MERGE pass. Existing fields:
@@ -1520,7 +1528,38 @@ Rules:
   });
   trackUsage(provider!.descriptor.id, model, 'syllabus', res.usage);
   try {
-    const parsed = JSON.parse(res.content) as SyllabusInfo;
+    // Some compatible models wrap structured replies in a Markdown block.
+    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(res.content.trim());
+    const parsed = JSON.parse(fenced?.[1] ?? res.content) as SyllabusInfo;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    // Models sometimes add example calendar dates to an undated Week 1 /
+    // Week 2 list. Do this before merging so existing user dates survive.
+    const source = description ?? '';
+    const hasDates = /(?:^|[^\d:])\d{1,2}[./-]\d{1,2}(?![\d:])|\d{1,2}\s*月\s*\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(source);
+    if (!hasDates) {
+      delete parsed.start_date;
+      delete parsed.end_date;
+    }
+    if (Array.isArray(parsed.schedule)) {
+      parsed.schedule = parsed.schedule
+        .filter(entry => typeof entry === 'string')
+        .map(entry => hasDates ? entry : entry.replace(scheduleDatePrefix, '').trim())
+        .filter(Boolean);
+    } else {
+      delete parsed.schedule;
+    }
+    // Some models repeat class meeting times under office hours, even
+    // when the source only mentions a lecture. Remove only matching times
+    // before merging, so a user's existing fields always take precedence.
+    if (typeof parsed.time === 'string' && !/office\s*hours?|\bOH\b|諮詢|答疑|晤談|面談|辦公時間/i.test(description ?? '')) {
+      const times = parsed.time.match(/\b\d{1,2}:\d{2}\b/g);
+      if (times && times.length >= 2) {
+        for (const field of ['instructor_office_hours', 'ta_office_hours', 'office_hours'] as const) {
+          const value = parsed[field];
+          if (typeof value === 'string' && times.every((time) => value.includes(time))) delete parsed[field];
+        }
+      }
+    }
     return normaliseSyllabus(parsed, existing as SyllabusInfo | undefined);
   } catch {
     return {};

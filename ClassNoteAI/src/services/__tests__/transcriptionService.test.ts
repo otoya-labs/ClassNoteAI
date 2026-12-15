@@ -25,6 +25,8 @@ vi.mock('../streaming/asrPipeline', () => ({
 }));
 
 import { transcriptionService } from '../transcriptionService';
+import { subtitleStream } from '../streaming/subtitleStream';
+import { subtitleService } from '../subtitleService';
 import type { AudioChunk } from '../audioRecorder';
 
 function fakeChunk(samples: number[] = [1, 2, 3]): AudioChunk {
@@ -47,6 +49,26 @@ afterEach(async () => {
 });
 
 describe('transcriptionService.start / stop', () => {
+  it('receives a translation after the final ASR flush and detaches after drain', async () => {
+    const update = vi.spyOn(subtitleService, 'updateSegment').mockImplementation(() => {});
+    const result = {
+      kind: 'translation_ready', id: 'last', sessionId: 'lecture', textZh: '最後一句',
+      provider: 'gemma', latencyMs: 250,
+    } as const;
+    try {
+      await transcriptionService.start();
+      await transcriptionService.stop({ keepSubtitleBridge: true });
+      subtitleStream.emit(result);
+      expect(update).toHaveBeenCalledWith('last', expect.objectContaining({ roughTranslation: '最後一句' }));
+      transcriptionService.detachSubtitleBridge();
+      subtitleStream.emit(result);
+      expect(update).toHaveBeenCalledTimes(1);
+    } finally {
+      transcriptionService.detachSubtitleBridge();
+      update.mockRestore();
+    }
+  });
+
   it('start() calls asrPipeline.start once; idempotent on repeat', async () => {
     await transcriptionService.start();
     await transcriptionService.start();

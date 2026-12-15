@@ -805,7 +805,30 @@
     font-size: 13px;
     line-height: 1.7;
     color: var(--h18-text);
-    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-x: auto;
+}
+
+.summaryBox :is(h1, h2, h3, h4) {
+    margin: 1em 0 .35em;
+    font-weight: 700;
+    line-height: 1.45;
+}
+
+.summaryBox h1 { font-size: 1.25em; }
+.summaryBox h2 { font-size: 1.1em; }
+.summaryBox :is(p, ul, ol, pre, table) { margin: .55em 0; }
+.summaryBox :is(ul, ol) { padding-inline-start: 1.45em; }
+.summaryBox ul { list-style: disc; }
+.summaryBox ol { list-style: decimal; }
+.summaryBox > :first-child { margin-top: 0; }
+.summaryBox > :last-child { margin-bottom: 0; }
+.summaryBox pre { overflow-x: auto; }
+.summaryBox table { width: 100%; border-collapse: collapse; }
+.summaryBox :is(th, td) {
+    border: 1px solid var(--h18-border);
+    padding: 4px 6px;
+    text-align: start;
 }
 
 .qaRow {

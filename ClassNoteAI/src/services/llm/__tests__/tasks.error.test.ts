@@ -161,6 +161,20 @@ afterEach(() => {
     vi.useRealTimers();
 });
 
+it('keeps example data optional in single-pass notes, section notes and the final summary', async () => {
+    mockStream.mockImplementation(() => makeReducerStream('Two students share the name Alex.'));
+    for (const content of ['Two students share the name Alex.', makeSixSectionTranscript()]) {
+        await collectEvents(summarizeStream({ content, language: 'en' }));
+    }
+    expect(mockStream.mock.calls.length).toBeGreaterThan(2);
+    for (const [request] of mockStream.mock.calls) {
+        const [system, user] = request.messages;
+        expect(system.content).toContain('Never invent missing numbers, IDs');
+        expect(system.content).toContain('only if the source supplies its actual values');
+        expect(user.content).not.toContain('key concepts, examples, review questions');
+    }
+});
+
 // ─── W7  Per-section partial-failure ─────────────────────────────────
 //
 // cp75.16 — map phase now uses provider.stream (was provider.complete),

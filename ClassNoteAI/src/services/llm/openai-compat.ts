@@ -41,6 +41,8 @@ export interface OpenAICompatConfig {
   endpoint: string;
   headers: Record<string, string>;
   providerId: string;
+  /** Set to zero to keep requests on a validated loopback endpoint. */
+  maxRedirections?: number;
   /** Some providers (Gemini) rename/strip fields; lets us rewrite the body at the edge. */
   transformBody?: (body: Record<string, unknown>, request: LLMRequest) => Record<string, unknown>;
 }
@@ -105,6 +107,7 @@ export async function completeOpenAICompatible(
   const res = await fetch(config.endpoint, {
     method: 'POST',
     headers: config.headers,
+    maxRedirections: config.maxRedirections,
     body: JSON.stringify(body),
     signal: request.signal,
   });
@@ -141,6 +144,7 @@ export async function* streamOpenAICompatible(
   const res = await fetch(config.endpoint, {
     method: 'POST',
     headers: config.headers,
+    maxRedirections: config.maxRedirections,
     body: JSON.stringify(body),
     signal: request.signal,
   });
@@ -201,6 +205,7 @@ export async function smokeTestOpenAICompatible(
     const res = await fetch(config.endpoint, {
       method: 'POST',
       headers: config.headers,
+      maxRedirections: config.maxRedirections,
       body: JSON.stringify(body),
     });
     if (res.ok) return { ok: true, message: `Authenticated against ${config.endpoint}` };

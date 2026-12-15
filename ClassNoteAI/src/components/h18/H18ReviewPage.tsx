@@ -38,6 +38,7 @@ import type {
     ActionItem,
 } from '../../types';
 import { courseColor } from './courseColor';
+import { calendarDayKey } from '../../utils/calendarDate';
 import { groupSubsBySections } from './groupSubsBySections';
 import H18AudioPlayer from './H18AudioPlayer';
 import H18RecordingPage from './H18RecordingPage';
@@ -92,13 +93,7 @@ function fmtSavedTime(ts: number): string {
 }
 
 function shortDate(iso?: string): string {
-    if (!iso) return '';
-    try {
-        const d = new Date(iso);
-        return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
-    } catch {
-        return '';
-    }
+    return iso ? calendarDayKey(iso).replace(/-/g, '/') : '';
 }
 
 // Para + groupSubsBySections extracted to ./groupSubsBySections (cp75.28).
@@ -745,7 +740,9 @@ export default function H18ReviewPage({
                         {[
                             shortDate(lecture.date),
                             lecture.duration > 0
-                                ? `${Math.round(lecture.duration / 60)} 分鐘`
+                                ? lecture.duration < 60
+                                    ? `${lecture.duration} 秒`
+                                    : `${Math.round(lecture.duration / 60)} 分鐘`
                                 : null,
                             subs.length > 0 ? `${subs.length} 句字幕` : null,
                             note?.summary ? '已摘要' : null,

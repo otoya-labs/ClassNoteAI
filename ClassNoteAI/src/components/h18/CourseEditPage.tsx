@@ -19,6 +19,7 @@
  * (broadcast classnote-course-updated)，本頁監聽事件 reload。
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
     storageService,
@@ -302,8 +303,8 @@ export default function CourseEditPage({
     const canAutoGenLectures = !!(startDate && endDate && time.trim());
     const autoGenLectures = () => {
         if (!canAutoGenLectures) return;
-        const start = new Date(startDate);
-        const end = new Date(endDate);
+        const start = calendarDate(startDate);
+        const end = calendarDate(endDate);
         if (isNaN(start.getTime()) || isNaN(end.getTime()) || end < start) return;
         const weekdays = parseWeekdaysFromTime(time);
         if (weekdays.size === 0) return;
@@ -353,6 +354,7 @@ export default function CourseEditPage({
             if (picked) setReimportPdf(picked);
         } catch (err) {
             console.warn('[CourseEditPage] selectPDFFile failed:', err);
+            setError((err as Error)?.message || '無法讀取課綱 PDF');
         }
     };
 
@@ -369,6 +371,11 @@ export default function CourseEditPage({
             const next: Course = {
                 ...original,
                 description: trimmed,
+                syllabus_info: {
+                    ...original.syllabus_info,
+                    _classnote_source: 'description',
+                    _classnote_raw_description: trimmed,
+                } as SyllabusInfo,
                 updated_at: new Date().toISOString(),
             };
             await storageService.saveCourseWithSyllabus(next, {
@@ -420,6 +427,7 @@ export default function CourseEditPage({
             // H18DeepApp.tsx URL-agent path used at course creation).
             const now = new Date().toISOString();
             const stampedSyllabus = {
+                ...original.syllabus_info,
                 ...reimportAgent.syllabus,
                 _classnote_status: 'ready',
                 _classnote_source: 'description',
@@ -446,6 +454,10 @@ export default function CourseEditPage({
 
     const handleSave = async () => {
         if (!original) return;
+        if (startDate && endDate && endDate < startDate) {
+            setError('結束日期不可早於開始日期');
+            return;
+        }
         setSaving(true);
         setError(null);
         try {
@@ -677,15 +689,17 @@ export default function CourseEditPage({
                     eyebrow="RE-IMPORT"
                 >
                     <div className={s.reimportHint}>
-                        從新來源蓋掉現有 syllabus。三種模式跟新增課程時相同 —
-                        貼新文字 / 換新 PDF / 改抓另一個課程網址。
+                        貼新文字或上傳 PDF，讓 AI 補齊課綱空白欄位。從網址匯入會更新解析出的欄位。
                     </div>
                     <div className={s.reimportSrcRow}>
                         {REIMPORT_OPTS.map((o) => (
                             <button
                                 key={o.k}
                                 type="button"
-                                onClick={() => setReimportMode(o.k)}
+                                onClick={() => {
+                                    if (o.k !== 'url') setReimportAgent(null);
+                                    setReimportMode(o.k);
+                                }}
                                 disabled={reimporting}
                                 className={`${s.reimportSrcBtn} ${reimportMode === o.k ? s.reimportSrcBtnActive : ''}`}
                             >
@@ -736,7 +750,7 @@ export default function CourseEditPage({
                                         ? '已選新 PDF — 點擊更換'
                                         : '點擊選擇新 PDF 檔案'}
                                 </div>
-                                <div className={s.fileDropHint}>PDF · 最多 20 MB</div>
+                                <div className={s.fileDropHint}>PDF · 最多 50 MB</div>
                             </button>
                             {reimportPdf && (
                                 <div className={s.fileSelectedRow}>
@@ -1062,10 +1076,6 @@ export default function CourseEditPage({
                         <span style={{ color: 'var(--h18-text-mid)' }}>
                             行事曆（作業到期 / 考試日期）是 Canvas 帳號全域的，請到
                             「個人頁 → 整合」設定一條共用的 Calendar feed。
-                        </span>
-                        <br />
-                        <span style={{ color: 'var(--h18-accent)', fontWeight: 700 }}>
-                            ※ 抓取功能 v0.7.x 後接 (Phase 2)；目前先存 URL。
                         </span>
                     </p>
                     <Field

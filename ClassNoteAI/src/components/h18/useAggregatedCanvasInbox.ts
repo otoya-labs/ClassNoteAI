@@ -13,6 +13,7 @@
  *  - 老師強調的字幕段落 (尚未實作)
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useEffect, useMemo, useState } from 'react';
 import type { Course } from '../../types';
 import {
@@ -79,7 +80,7 @@ export function useAggregatedCanvasInbox(
     const calendarUrl = settings?.integrations?.canvas?.calendar_rss?.trim();
 
     // Identity key for the courses list — stable string, used for effect deps.
-    const coursesSignature = courses.map((c) => c.id).join(',');
+    const coursesSignature = JSON.stringify(courses.map(c => [c.id, c.syllabus_info?.canvas_announcements_rss]));
 
     // Local re-render counter, bumped on cache changes.
     const [bump, setBump] = useState(0);
@@ -107,6 +108,8 @@ export function useAggregatedCanvasInbox(
     // canvasCacheService applies its own 60s throttle so re-mount won't hammer.
     useEffect(() => {
         let cancelled = false;
+        setFetchingCount(0);
+        setErrors([]);
         const tasks: Promise<void>[] = [];
 
         if (calendarUrl) {
@@ -171,14 +174,14 @@ export function useAggregatedCanvasInbox(
         const calCache = loadCanvasCache<{ events: CanvasCalendarEvent[] }>(
             'calendar:global',
         );
-        if (calCache?.data?.events) {
+        if (calendarUrl && calCache?.data?.events) {
             for (const ev of calCache.data.events) {
                 if (!ev.canvasCourseId) continue;
                 const course = courses.find(
                     (c) => c.canvas_course_id === ev.canvasCourseId,
                 );
                 if (!course) continue;
-                const t = new Date(ev.startAt).getTime();
+                const t = calendarDate(ev.startAt).getTime();
                 if (isNaN(t)) continue;
                 // skip very old, drop > horizon
                 if (t < yesterday) continue;
@@ -207,7 +210,7 @@ export function useAggregatedCanvasInbox(
                     title: ev.title,
                     detail: ev.description.slice(0, 80) || undefined,
                     rawEvent: ev,
-                    when: new Date(ev.startAt),
+                    when: calendarDate(ev.startAt),
                     group,
                     urgent,
                 });
@@ -216,6 +219,7 @@ export function useAggregatedCanvasInbox(
 
         // ─── Announcements ──────────────────────────────────────
         for (const c of courses) {
+            if (!c.syllabus_info?.canvas_announcements_rss?.trim()) continue;
             const annCache = loadCanvasCache<{ announcements: CanvasAnnouncement[] }>(
                 `announcements:${c.id}`,
             );
@@ -262,7 +266,7 @@ export function useAggregatedCanvasInbox(
         return all;
         // bump triggers re-evaluation when caches update
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [courses, bump, horizonDays]);
+    }, [courses, bump, horizonDays, calendarUrl]);
 
     return {
         items,

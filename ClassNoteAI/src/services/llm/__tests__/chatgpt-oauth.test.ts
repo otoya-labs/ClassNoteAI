@@ -1,6 +1,14 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { fetch } from '@tauri-apps/plugin-http';
+import { setMockInvokeResult } from '../../../test/setup';
 import { keyStore } from '../keyStore';
 import { ChatGPTOAuthProvider } from '../providers/chatgpt-oauth';
+
+vi.mock('../pkce', () => ({
+    randomVerifier: () => 'test-verifier',
+    randomState: () => 'test-state',
+    sha256Challenge: async () => 'test-challenge',
+}));
 
 /**
  * Tests for the parts of ChatGPTOAuthProvider that DON'T involve
@@ -24,6 +32,17 @@ describe('ChatGPTOAuthProvider (credential surface)', () => {
     });
 
     it('isConfigured is false without stored access token', async () => {
+        expect(await provider.isConfigured()).toBe(false);
+    });
+
+    it('does not save a token returned after the user cancels OAuth', async () => {
+        setMockInvokeResult('oauth_bind_port', 12000);
+        setMockInvokeResult('oauth_wait_for_code', { code: 'test-code', state: 'test-state' });
+        vi.mocked(fetch).mockImplementationOnce(async () => {
+            await provider.cancelSignIn();
+            return Response.json({ access_token: 'late-token' });
+        });
+        await expect(provider.signIn()).rejects.toThrow('OAuth sign-in cancelled');
         expect(await provider.isConfigured()).toBe(false);
     });
 

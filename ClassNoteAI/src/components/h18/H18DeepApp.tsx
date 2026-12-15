@@ -29,6 +29,7 @@ import {
     subscribeCanvasCache,
 } from '../../services/canvasCacheService';
 import type { Course } from '../../types';
+import { calendarDayKey } from '../../utils/calendarDate';
 import {
     parseNav,
     type H18ActiveNav,
@@ -56,7 +57,7 @@ import H18ReviewPage from './H18ReviewPage';
 import H18AIDock from './H18AIDock';
 import H18AIPage from './H18AIPage';
 import ProfilePage from './ProfilePage';
-import NotesEditorComingSoon from './NotesEditorComingSoon';
+import NotesLibrary from './NotesLibrary';
 import DraggableAIFab from './DraggableAIFab';
 import SearchOverlay, { type SearchAction } from './SearchOverlay';
 import { H18TextContextMenu } from './H18TextContextMenu';
@@ -444,10 +445,10 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     );
                 const targetDate = opts?.scheduledDate ?? new Date();
                 const targetIso = targetDate.toISOString();
-                const targetDayKey = targetIso.slice(0, 10);
+                const targetDayKey = calendarDayKey(targetDate);
                 const sameDay = existingList.find((l) => {
                     if (!l.date) return false;
-                    return l.date.slice(0, 10) === targetDayKey;
+                    return calendarDayKey(l.date) === targetDayKey;
                 });
                 if (sameDay) {
                     const choice = await confirmService.choose({
@@ -792,7 +793,15 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     />
                 );
             case 'notes':
-                return <NotesEditorComingSoon onBack={() => setActiveNav('home')} />;
+                return (
+                    <NotesLibrary
+                        courses={courses}
+                        onBack={() => setActiveNav('home')}
+                        onOpenLecture={(courseId, lectureId) =>
+                            setActiveNav(`review:${courseId}:${lectureId}`)
+                        }
+                    />
+                );
             case 'ai':
                 return (
                     <H18AIPage
@@ -1048,6 +1057,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                         return newCourseId;
                     } catch (err) {
                         console.error('[H18DeepApp] create course failed:', err);
+                        toastService.error('無法建立課程', err instanceof Error ? err.message : String(err));
                     }
                 }}
             />

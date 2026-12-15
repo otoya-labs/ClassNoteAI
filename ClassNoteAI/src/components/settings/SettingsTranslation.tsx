@@ -15,6 +15,7 @@ import { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AppSettings } from "../../types";
+import { DEFAULT_GEMMA_ENDPOINT, gemmaLaunchArgs } from "../../services/gemmaSidecar";
 import { getBuildFeatures, type BuildFeatures } from "../../services/buildFeaturesService";
 import { Card, SegmentedControl } from "./shared";
 
@@ -35,7 +36,7 @@ interface DownloadProgress {
   eta_seconds: number | null;
 }
 
-type SidecarBringUp = "already_running" | "spawned" | "timeout" | "binary_not_found" | "spawn_error";
+type SidecarBringUp = "already_running" | "spawned" | "timeout" | "binary_not_found" | "spawn_error" | "port_in_use";
 
 function fmtGB(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
@@ -144,16 +145,18 @@ export default function SettingsTranslation({ settings, setSettings }: Props) {
   }, [status?.model_size_bytes, refreshStatus]);
 
   const handleStartSidecar = useCallback(async () => {
-    if (!status?.model_present) return;
+    const args = gemmaLaunchArgs(status, settings.translation);
+    if (!args) {
+      setSidecarMessage("請確認本機模型、翻譯程式與本機連接埠。");
+      return;
+    }
     setSidecarAction("starting");
     setSidecarMessage(null);
     try {
-      const result = await invoke<SidecarBringUp>("start_gemma_sidecar", {
-        modelPath: status.model_path,
-        port: null,
-      });
+      const result = await invoke<SidecarBringUp>("start_gemma_sidecar", args);
       const messages: Record<SidecarBringUp, string> = {
         already_running: "sidecar 已在執行",
+        port_in_use: "連接埠已被其他程式使用，請更換連接埠。",
         spawned: "sidecar 已啟動",
         timeout: "/health 在 30 秒內沒回應 — 看看 GPU 是不是滿了",
         binary_not_found: "找不到 llama-server 二進位（既不在 bundle、dev path 也不在 PATH）",
@@ -167,7 +170,7 @@ export default function SettingsTranslation({ settings, setSettings }: Props) {
     } finally {
       setSidecarAction("idle");
     }
-  }, [status?.model_present, status?.model_path, refreshStatus]);
+  }, [status, settings.translation, refreshStatus]);
 
   const handleStopSidecar = useCallback(async () => {
     setSidecarAction("stopping");
@@ -412,7 +415,7 @@ export default function SettingsTranslation({ settings, setSettings }: Props) {
                   </summary>
                   <div className="mt-2 space-y-2">
                     <label className="block text-xs font-medium">
-                      llama-server 端點（選填，預設 http://127.0.0.1:8080）
+                      llama-server 端點（選填，預設 {DEFAULT_GEMMA_ENDPOINT}）
                     </label>
                     <input
                       type="text"
@@ -426,7 +429,7 @@ export default function SettingsTranslation({ settings, setSettings }: Props) {
                           },
                         })
                       }
-                      placeholder="http://127.0.0.1:8080"
+                      placeholder={DEFAULT_GEMMA_ENDPOINT}
                       className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 font-mono text-xs"
                     />
                   </div>

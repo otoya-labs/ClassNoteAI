@@ -73,8 +73,14 @@ class UsageTracker {
   // long sessions.
   private static readonly RETENTION_MS = 24 * 60 * 60 * 1000;
 
-  constructor() {
-    this.loadFromStorage();
+  private loadedKey?: string;
+
+  private ensureCurrentUser() {
+    const key = getStorageKey();
+    if (this.loadedKey === key) return;
+    this.loadedKey = key;
+    this.events = [];
+    this.loadFromStorage(key);
   }
 
   /**
@@ -83,10 +89,10 @@ class UsageTracker {
    * Any parse error clears the slate — the tracker is a telemetry
    * convenience, not source-of-truth billing.
    */
-  private loadFromStorage() {
+  private loadFromStorage(key: string) {
     if (typeof localStorage === 'undefined') return;
     try {
-      const raw = localStorage.getItem(getStorageKey());
+      const raw = localStorage.getItem(key);
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
@@ -119,6 +125,7 @@ class UsageTracker {
   }
 
   record(e: Omit<UsageEvent, 'at'>): UsageEvent {
+    this.ensureCurrentUser();
     const event: UsageEvent = { ...e, at: Date.now() };
     this.events.push(event);
     this.prune();
@@ -135,6 +142,7 @@ class UsageTracker {
 
   /** Wipe all persisted events. Used by Settings → "重置用量" button. */
   clear() {
+    this.ensureCurrentUser();
     this.events = [];
     this.persist();
     for (const l of this.listeners) {
@@ -149,6 +157,8 @@ class UsageTracker {
   /** Most-recent event of a given task, useful for per-call inline
    *  display right after `await llmTask(...)` resolves. */
   latest(task?: UsageTask): UsageEvent | null {
+    this.ensureCurrentUser();
+    this.prune();
     for (let i = this.events.length - 1; i >= 0; i--) {
       const e = this.events[i];
       if (!task || e.task === task) return e;
@@ -159,6 +169,8 @@ class UsageTracker {
   /** All events since the given ms timestamp. Defaults to everything
    *  still in the retention window. */
   since(ms: number = 0): UsageEvent[] {
+    this.ensureCurrentUser();
+    this.prune();
     if (ms <= 0) return this.events.slice();
     return this.events.filter((e) => e.at >= ms);
   }

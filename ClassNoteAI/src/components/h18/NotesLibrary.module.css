@@ -1,0 +1,63 @@
+.page {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 32px max(28px, (100% - 840px) / 2);
+    color: var(--h18-text-mid);
+    background: var(--h18-bg);
+}
+.page h1 {
+    font: 600 30px var(--h18-font-serif);
+    color: var(--h18-text);
+}
+.toolbar {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    font-size: 13px;
+    margin-bottom: 18px;
+}
+.toolbar input {
+    flex: 1;
+    min-width: 0;
+    background: var(--h18-surface);
+    border: 1px solid var(--h18-border);
+    color: var(--h18-text);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font: inherit;
+}
+.back, .row {
+    background: none;
+    border: 0;
+    color: inherit;
+    cursor: pointer;
+    padding: 0;
+}
+.back:hover { color: var(--h18-accent); }
+.row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    width: 100%;
+    border-top: 1px solid var(--h18-border);
+    padding: 18px 10px;
+    text-align: left;
+    font-size: 14px;
+}
+.row:hover { background: var(--h18-row-hover); }
+.row strong { color: var(--h18-text); font-size: 17px; }
+.row span, .row strong {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.row span:first-child { font-size: 12px; }
+.row i {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+}
