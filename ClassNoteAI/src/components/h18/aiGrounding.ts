@@ -46,17 +46,34 @@ export function stripMarkers(text: string) {
 /** Numbers refer to this answer's prompt only. Never inherit a prior reference. */
 export function resolveCitations(answer: string, sources: Source[], personal: boolean) {
     const references = new Map<number, Citation>();
-    const unanswered = /資料不足|無法(?:確認|判斷|得知|確定|回答)|(?:沒有|未)(?:提及|提供|說明)/.test(answer) ||
-        /insufficient (?:information|evidence|data)|cannot (?:confirm|determine|answer)|not (?:mentioned|provided|contain)/i.test(answer);
-    const text = answer.replace(sourceMarker, (_, raw: string) => {
-        const number = Number(raw);
-        const source = sources[number - 1];
-        if (!source || unanswered) return '';
-        // Bound history size and avoid copying personal notes to a second store.
-        const excerpt = personal ? undefined : source.text.length > 640 ? source.text.slice(0, 640) + '…' : source.text;
-        references.set(number, { number, label: source.label, excerpt });
-        return '[來源 ' + number + ']';
-    }).trim();
+    const uncertain = (part: string) => /資料不足|無法(?:確認|判斷|得知|確定|回答)|(?:沒有|未)(?:提及|提供|說明)/.test(part) ||
+        /insufficient (?:information|evidence|data)|cannot (?:confirm|determine|answer)|not (?:mentioned|provided|contain)/i.test(part);
+    // A missing detail at the end of a comparison should not erase the
+    // references in earlier sentences. Markers after punctuation belong
+    // to the preceding claim, even if separated by a line break.
+    let unanswered = true;
+    let canCite = false;
+    const text = answer.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s)/).map(part => {
+        let start = 0;
+        const readClaim = (claim: string) => {
+            if (!/[\p{L}\p{N}]/u.test(claim)) return;
+            canCite = !uncertain(claim);
+            if (canCite) unanswered = false;
+        };
+        const sentence = part.replace(sourceMarker, (marker, raw: string, offset: number) => {
+            readClaim(part.slice(start, offset));
+            start = offset + marker.length;
+            const number = Number(raw);
+            const source = sources[number - 1];
+            if (!source || !canCite) return '';
+            // Bound history size and avoid copying personal notes to a second store.
+            const excerpt = personal ? undefined : source.text.length > 640 ? source.text.slice(0, 640) + '…' : source.text;
+            references.set(number, { number, label: source.label, excerpt });
+            return '[來源 ' + number + ']';
+        });
+        readClaim(part.slice(start));
+        return sentence;
+    }).join('').trim();
     return { text, citations: [...references.values()], unanswered };
 }
 
