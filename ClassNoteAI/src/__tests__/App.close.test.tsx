@@ -1,19 +1,5 @@
-/**
- * App close-request flow — Phase 7 Sprint 1 S1.10.
- *
- * Covers the V4 流程 (PHASE-7-PLAN §8.3):
- *   - idle / stopped → 不 preventDefault, 直接放行
- *   - recording / paused → confirmService.ask + preventDefault
- *   - confirm cancel → mustFinalizeSync 不執行, window 不關
- *   - confirm OK → mustFinalizeSync → toast.success → window.close
- *
- * We don't mount the full App (login / setup / boot 太貴 + 帶一堆 unrelated
- * mocks)；改測 export 出來的 handleCloseRequest pure function。它收一個
- * deps bag 把 confirmService / toast / recordingSessionService / window 都
- * 注入進去，所以 mocking 就是 vi.fn() 一把。
- */
-
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+/** Shared custom-button and native close lifecycle. */
+import { describe, it, expect, vi } from 'vitest';
 
 // pdfjs-dist references browser-only globals (DOMMatrix) at module load.
 // App.tsx → ragService → pdfToImageService transitively imports it, so
@@ -25,223 +11,121 @@ vi.mock('pdfjs-dist', () => ({
     })),
 }));
 
-import { handleCloseRequest, type CloseRequestDeps } from '../App';
+import { createCloseRequestHandler, isPriorSession } from '../App';
 import type { RecordingSessionState } from '../services/recordingSessionService';
 
-// ─── Helpers ────────────────────────────────────────────────────────────
-
-function makeState(patch: Partial<RecordingSessionState> = {}): RecordingSessionState {
-    return {
-        status: 'idle',
-        lectureId: undefined,
-        courseId: undefined,
-        segments: [],
-        currentText: '',
-        elapsed: 0,
-        stopPhase: undefined,
-        sessionStartMs: undefined,
-        error: undefined,
-        ...patch,
+function fixture(status: RecordingSessionState['status']) {
+    const state: RecordingSessionState = {
+        status, lectureId: 'lecture-1', elapsed: 125, segments: [], currentText: '',
     };
+    const ask = vi.fn(async () => true);
+    const warning = vi.fn();
+    const destroy = vi.fn(async () => undefined);
+    const mustFinalizeSync = vi.fn(async () => {
+        state.status = 'stopped';
+        state.stopPhase = 'done';
+        return true;
+    });
+    const request = createCloseRequestHandler({
+        recordingSession: { getState: () => ({ ...state }), mustFinalizeSync },
+        confirm: { ask }, toast: { warning }, win: { destroy },
+    });
+    const event = { preventDefault: vi.fn() };
+    return { state, ask, warning, destroy, mustFinalizeSync, request, event };
 }
 
-interface DepsState {
-    state: RecordingSessionState;
-    confirmAnswer: boolean;
-    finalizeResult: boolean;
-}
-
-function makeDeps(initial: DepsState): {
-    deps: CloseRequestDeps;
-    spies: {
-        getState: ReturnType<typeof vi.fn>;
-        mustFinalizeSync: ReturnType<typeof vi.fn>;
-        confirmAsk: ReturnType<typeof vi.fn>;
-        toastSuccess: ReturnType<typeof vi.fn>;
-        toastWarning: ReturnType<typeof vi.fn>;
-        windowClose: ReturnType<typeof vi.fn>;
-        sleep: ReturnType<typeof vi.fn>;
-    };
-} {
-    const getState = vi.fn(() => initial.state);
-    const mustFinalizeSync = vi.fn(async () => initial.finalizeResult);
-    const confirmAsk = vi.fn(async () => initial.confirmAnswer);
-    const toastSuccess = vi.fn();
-    const toastWarning = vi.fn();
-    const windowClose = vi.fn(async () => undefined);
-    // Sleep is injected so tests don't actually wait 600ms.
-    const sleep = vi.fn(async (_ms: number) => undefined);
-
-    return {
-        deps: {
-            recordingSession: {
-                getState,
-                mustFinalizeSync,
-            },
-            confirm: { ask: confirmAsk },
-            toast: { success: toastSuccess, warning: toastWarning },
-            win: { close: windowClose },
-            sleep,
-        },
-        spies: {
-            getState,
-            mustFinalizeSync,
-            confirmAsk,
-            toastSuccess,
-            toastWarning,
-            windowClose,
-            sleep,
-        },
-    };
-}
-
-// ─── Tests ──────────────────────────────────────────────────────────────
-
-describe('handleCloseRequest — V4 close flow', () => {
-    beforeEach(() => {
-        vi.clearAllMocks();
+describe('close requests', () => {
+    it.each(['idle', 'stopped'] as const)('closes %s from the title bar without prompting', async status => {
+        const f = fixture(status);
+        await f.request();
+        expect(f.destroy).toHaveBeenCalledTimes(1);
+        expect(f.ask).not.toHaveBeenCalled();
+        expect(f.mustFinalizeSync).not.toHaveBeenCalled();
     });
 
-    it('idle 狀態 → 不 preventDefault, 不 confirm, 不 finalize', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({ status: 'idle' }),
-            confirmAnswer: false,
-            finalizeResult: true,
+    it('handles a native close exactly once', async () => {
+        const f = fixture('idle');
+        await f.request(f.event);
+        expect(f.event.preventDefault).toHaveBeenCalledTimes(1);
+        expect(f.destroy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['recording', 'paused'] as const)('can cancel closing while %s', async status => {
+        const f = fixture(status);
+        f.ask.mockResolvedValueOnce(false);
+        await f.request(f.event);
+        expect(f.event.preventDefault).toHaveBeenCalledTimes(1);
+        expect(f.ask).toHaveBeenCalledWith(expect.objectContaining({
+            title: '正在錄音', message: expect.stringContaining('2 分鐘'), variant: 'danger',
+        }));
+        expect(f.mustFinalizeSync).not.toHaveBeenCalled();
+        expect(f.destroy).not.toHaveBeenCalled();
+        await f.request();
+        expect(f.destroy).toHaveBeenCalledTimes(1);
+    });
+
+    it('deduplicates native and custom requests through prompt and save', async () => {
+        const f = fixture('recording');
+        let saved!: () => void;
+        f.mustFinalizeSync.mockImplementationOnce(() => new Promise(resolve => {
+            saved = () => {
+                f.state.status = 'stopped';
+                f.state.stopPhase = 'done';
+                resolve(true);
+            };
+        }));
+        const first = f.request();
+        await f.request(f.event);
+        expect(f.event.preventDefault).toHaveBeenCalledTimes(1);
+        expect(f.ask).toHaveBeenCalledTimes(1);
+        expect(f.mustFinalizeSync).toHaveBeenCalledTimes(1);
+        await f.request();
+        expect(f.destroy).not.toHaveBeenCalled();
+        saved();
+        await first;
+        expect(f.destroy).toHaveBeenCalledTimes(1);
+    });
+
+    it('protects an ordinary stop in progress', async () => {
+        const f = fixture('stopping');
+        await f.request(f.event);
+        expect(f.event.preventDefault).toHaveBeenCalledTimes(1);
+        expect(f.destroy).not.toHaveBeenCalled();
+        expect(f.mustFinalizeSync).not.toHaveBeenCalled();
+        expect(f.warning).toHaveBeenCalled();
+    });
+
+    it('does not close on save failure and requires explicit confirmation to leave', async () => {
+        const f = fixture('recording');
+        f.mustFinalizeSync.mockImplementationOnce(async () => {
+            f.state.status = 'stopped';
+            f.state.stopPhase = 'failed';
+            return false;
         });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).not.toHaveBeenCalled();
-        expect(spies.confirmAsk).not.toHaveBeenCalled();
-        expect(spies.mustFinalizeSync).not.toHaveBeenCalled();
-        expect(spies.windowClose).not.toHaveBeenCalled();
+        await f.request(f.event);
+        expect(f.warning).toHaveBeenCalled();
+        expect(f.destroy).not.toHaveBeenCalled();
+        f.ask.mockResolvedValueOnce(false);
+        await f.request();
+        expect(f.destroy).not.toHaveBeenCalled();
+        await f.request();
+        expect(f.destroy).toHaveBeenCalledTimes(1);
     });
 
-    it('stopped 狀態 → 也不 preventDefault, 直接放行', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({ status: 'stopped' }),
-            confirmAnswer: false,
-            finalizeResult: true,
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).not.toHaveBeenCalled();
-        expect(spies.confirmAsk).not.toHaveBeenCalled();
-        expect(spies.mustFinalizeSync).not.toHaveBeenCalled();
+    it('does not stop a different session started while the dialog was open', async () => {
+        const f = fixture('recording');
+        const pending = f.request();
+        f.state.lectureId = 'lecture-2';
+        await pending;
+        expect(f.mustFinalizeSync).not.toHaveBeenCalled();
+        expect(f.destroy).not.toHaveBeenCalled();
     });
+});
 
-    it('recording 狀態 → confirmService.ask 被呼叫 + event.preventDefault 被呼叫', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({
-                status: 'recording',
-                lectureId: 'lec-1',
-                courseId: 'course-1',
-                elapsed: 125, // ~2 min
-            }),
-            confirmAnswer: false, // cancel — keeps test focused on prompt
-            finalizeResult: true,
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).toHaveBeenCalledTimes(1);
-        expect(spies.confirmAsk).toHaveBeenCalledTimes(1);
-        // Title / message 應該包含分鐘數 (2 min)
-        const askPayload = spies.confirmAsk.mock.calls[0][0];
-        expect(askPayload.title).toContain('正在錄音');
-        expect(askPayload.message).toMatch(/2\s*分鐘/);
-        expect(askPayload.variant).toBe('danger');
-    });
-
-    it('paused 狀態 → 跟 recording 一樣會 confirm + preventDefault', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({
-                status: 'paused',
-                lectureId: 'lec-1',
-                courseId: 'course-1',
-                elapsed: 60,
-            }),
-            confirmAnswer: false,
-            finalizeResult: true,
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).toHaveBeenCalledTimes(1);
-        expect(spies.confirmAsk).toHaveBeenCalledTimes(1);
-    });
-
-    it('confirm cancel → mustFinalizeSync 不被呼叫, window 不 close', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({
-                status: 'recording',
-                lectureId: 'lec-1',
-                courseId: 'course-1',
-                elapsed: 30,
-            }),
-            confirmAnswer: false,
-            finalizeResult: true,
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).toHaveBeenCalled();
-        expect(spies.confirmAsk).toHaveBeenCalled();
-        expect(spies.mustFinalizeSync).not.toHaveBeenCalled();
-        expect(spies.toastSuccess).not.toHaveBeenCalled();
-        expect(spies.windowClose).not.toHaveBeenCalled();
-    });
-
-    it('confirm OK → mustFinalizeSync 被呼叫 → toast.success 被呼叫 → window.close 被呼叫', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({
-                status: 'recording',
-                lectureId: 'lec-1',
-                courseId: 'course-1',
-                elapsed: 180,
-            }),
-            confirmAnswer: true,
-            finalizeResult: true,
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(event.preventDefault).toHaveBeenCalledTimes(1);
-        expect(spies.confirmAsk).toHaveBeenCalledTimes(1);
-        expect(spies.mustFinalizeSync).toHaveBeenCalledTimes(1);
-        expect(spies.toastSuccess).toHaveBeenCalledTimes(1);
-        expect(spies.toastWarning).not.toHaveBeenCalled();
-        expect(spies.windowClose).toHaveBeenCalledTimes(1);
-        // 順序：先 toast 後 close (sleep 在中間)
-        expect(spies.sleep).toHaveBeenCalled();
-    });
-
-    it('confirm OK 但 finalize 失敗 → toast.warning, 仍然 close', async () => {
-        const { deps, spies } = makeDeps({
-            state: makeState({
-                status: 'recording',
-                lectureId: 'lec-1',
-                courseId: 'course-1',
-                elapsed: 90,
-            }),
-            confirmAnswer: true,
-            finalizeResult: false, // finalize 失敗
-        });
-        const event = { preventDefault: vi.fn() };
-
-        await handleCloseRequest(event, deps);
-
-        expect(spies.mustFinalizeSync).toHaveBeenCalledTimes(1);
-        expect(spies.toastSuccess).not.toHaveBeenCalled();
-        expect(spies.toastWarning).toHaveBeenCalledTimes(1);
-        // 還是要關 — 使用者已經點 OK 了，不關他會懵
-        expect(spies.windowClose).toHaveBeenCalledTimes(1);
-    });
+it('recovery skips live sessions and lectures created while booting', () => {
+    const { state } = fixture('recording');
+    const boot = Date.parse('2026-05-01T12:00:00Z');
+    expect(isPriorSession({ id: 'lecture-1' }, state, boot)).toBe(false);
+    expect(isPriorSession({ id: 'new', createdAt: '2026-05-01T12:00:01Z' }, state, boot)).toBe(false);
+    expect(isPriorSession({ id: 'old', createdAt: '2026-05-01T11:59:59Z' }, state, boot)).toBe(true);
 });

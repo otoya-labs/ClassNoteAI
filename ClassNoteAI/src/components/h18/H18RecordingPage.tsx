@@ -105,6 +105,7 @@ export default function H18RecordingPage({
         return idx >= 0 ? idx : 0;
     }, [session.stopPhase]);
     const finishedDone = session.stopPhase === 'done';
+    const finishFailed = session.stopPhase === 'failed';
 
     // Load lecture + course meta
     useEffect(() => {
@@ -522,7 +523,7 @@ export default function H18RecordingPage({
                                 {fmtElapsed(session.elapsed)} · {session.segments.length} 句字幕
                             </div>
                         </div>
-                        <div className={s.finishSteps}>
+                        {!finishFailed && <div className={s.finishSteps}>
                             {FINISH_STEPS.map((step, i) => {
                                 // When the whole pipeline is finished
                                 // (stopPhase === 'done'), every step gets
@@ -552,20 +553,22 @@ export default function H18RecordingPage({
                                     </div>
                                 );
                             })}
-                        </div>
+                        </div>}
                         <div className={s.finishFoot}>
                             <span className={s.finishHint}>
-                                {finishedDone
+                                {finishFailed
+                                    ? '儲存失敗，請檢查錄音和字幕。'
+                                    : finishedDone
                                     ? '可以回到課程了。'
                                     : '處理中…請稍候。'}
                             </span>
                             <button
                                 type="button"
                                 onClick={handleFinishDone}
-                                disabled={!finishedDone}
+                                disabled={!finishedDone && !finishFailed}
                                 className={s.finishBtn}
                             >
-                                {finishedDone ? '完成 →' : '處理中…'}
+                                {finishFailed ? '回到課程' : finishedDone ? '完成 →' : '處理中…'}
                             </button>
                         </div>
                     </div>

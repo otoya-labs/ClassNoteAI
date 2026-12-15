@@ -7,17 +7,8 @@
  * commands through this service; they MUST NOT poke at the underlying
  * `AudioRecorder` / `transcriptionService` directly.
  *
- * This Sprint 1 commit ships the following surface only:
- *   - state machine (idle → recording → paused → stopping → stopped)
- *   - subscribe / getState / reset (TEST-ONLY)
- *   - DOM event dispatch on every transition (RECORDING_CHANGE_EVENT)
- *   - visibilitychange + MediaStreamTrack.onended detection
- *   - recordingDeviceMonitor (mic device label change → toast)
- *   - mustFinalizeSync() best-effort drain for app close
- *
- * The full 6-step stop pipeline (transcribe → segment → index →
- * summary → done) is Sprint 2 work (S2.3); for now stop() is a
- * minimum-viable shim that flips status and lets callers move on.
+ * Both Stop and Save & Close persist the WAV, subtitles and lecture row.
+ * Only an explicit Stop launches background summarization and indexing.
  *
  * Why a singleton (not a hook):
  *   - useRecordingSession used to own the AudioRecorder instance via a
@@ -110,6 +101,9 @@ const ELAPSED_TICK_MS = 250;
  * save instead of trapping the user on "processing final transcription".
  */
 const STOP_FINALIZE_STEP_TIMEOUT_MS = 10_000;
+// A long recording may need considerably longer to wrap the PCM as WAV.
+// A stalled IPC must still leave the user with a warning and an exit path.
+const SAVE_TIMEOUT_MS = 120_000;
 
 async function withStopTimeout<T>(
     promise: Promise<T>,
@@ -213,6 +207,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 );
             }
             return this.startInProgress;
+        }
+
+        if (this.state.status === 'stopping') {
+            throw new Error('錄音仍在儲存中，請稍後再開始。');
         }
 
         // Already actively recording? Match-or-reject.
@@ -470,6 +468,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     }
 
     async stop(): Promise<void> {
+        await this.finishRecording(false);
+    }
+
+    private async finishRecording(exiting: boolean): Promise<void> {
         if (
             this.state.status !== 'recording' &&
             this.state.status !== 'paused'
@@ -506,13 +508,21 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 error: 'no active lecture',
             });
             this.dispatch('stop');
-            await this.emitFinalStopToast(/* segmentSaved */ false);
+            if (!exiting) await this.emitFinalStopToast(/* segmentSaved */ false);
             return;
         }
 
         // Stop the elapsed-timer regardless of which step we end up on.
         this.stopElapsedTimer();
         this.setState({ status: 'stopping', stopPhase: 'transcribe' });
+
+        // Freeze the audio before draining ASR or wrapping PCM. Otherwise
+        // the microphone can still enqueue audio while the final write runs.
+        try {
+            await this.recorder?.stop();
+        } catch (err) {
+            console.warn('[recordingSession.stop] recorder.stop failed:', err);
+        }
 
         // W17 · track step-by-step persistence outcomes so the final
         // coalesced toast at the bottom of stop() can describe what
@@ -565,29 +575,20 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // service does (recordingRecoveryService.recover) so the
             // app's audio-path conventions stay consistent.
             const { invoke } = await import('@tauri-apps/api/core');
-            const audioDir = await invoke<string>('get_audio_dir');
+            const audioDir = await withStopTimeout(
+                invoke<string>('get_audio_dir'), 'get_audio_dir', SAVE_TIMEOUT_MS,
+            );
             const sep =
                 typeof navigator !== 'undefined' &&
                 navigator.userAgent.includes('Windows')
                     ? '\\'
                     : '/';
             const finalPath = `${audioDir}${sep}lecture_${lectureId}_${Date.now()}.wav`;
-            const written = await this.recorder?.finalizeToDisk(finalPath);
-            // finalizeToDisk returns null when persistence wasn't enabled
-            // (test paths, mostly). Still treat it as "non-fatal but no
-            // audio saved" — the JS-side WAV fallback is gone after the
-            // recorder was destroyed. Down-stream lecture row simply
-            // won't have audio_path, the rest of the pipeline still runs.
-            finalAudioPath = written ?? null;
-            // Also stop the recorder's audio graph if it's still running.
-            try {
-                await this.recorder?.stop();
-            } catch (err) {
-                console.warn(
-                    '[recordingSession.stop] recorder.stop after finalize failed:',
-                    err,
-                );
-            }
+            if (!this.recorder) throw new Error('missing audio recorder');
+            finalAudioPath = await withStopTimeout(
+                this.recorder.finalizeToDisk(finalPath), 'finalizeToDisk', SAVE_TIMEOUT_MS,
+            );
+            if (!finalAudioPath) throw new Error('no WAV file was saved');
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 2 (segment) failed:',
@@ -603,7 +604,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                         : 'audio finalize failed',
             });
             this.dispatch('stop');
-            await this.emitFinalStopToast(segmentSaved);
+            if (!exiting) await this.emitFinalStopToast(segmentSaved);
             return;
         }
 
@@ -660,7 +661,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 };
             });
 
-            await storage.saveSubtitles(subtitles);
+            await withStopTimeout(
+                storage.saveSubtitles(subtitles), 'saveSubtitles', SAVE_TIMEOUT_MS,
+            );
             segmentSaved = true;
 
             // N4 · keep global search index in sync. The service builds
@@ -695,56 +698,13 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                         : 'subtitles save failed',
             });
             this.dispatch('stop');
-            await this.emitFinalStopToast(segmentSaved);
+            if (!exiting) await this.emitFinalStopToast(segmentSaved);
             return;
         }
 
         // ──────────────────────────────────────────────────────────────
-        // Step 4 · summary — kick off background task. We do NOT await
-        // — stop() should return to the user in seconds, not the 30-60s
-        // a long lecture's reduce phase takes.
-        // ──────────────────────────────────────────────────────────────
-        this.setState({ stopPhase: 'summary' });
-        try {
-            const summaryTaskId = taskTrackerService.start({
-                kind: 'summarize',
-                label: '生成課堂摘要',
-                lectureId,
-            });
-            // Fire-and-forget. runBackgroundSummary handles its own
-            // tracker complete/fail bookkeeping.
-            void this.runBackgroundSummary(summaryTaskId, lectureId);
-        } catch (err) {
-            console.warn(
-                '[recordingSession.stop] step 4 (summary kick-off) failed:',
-                err,
-            );
-            // not fatal — review page can manually retry from the regen
-            // button.
-        }
-
-        // ──────────────────────────────────────────────────────────────
-        // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
-        // pattern as step 4.
-        // ──────────────────────────────────────────────────────────────
-        try {
-            const indexTaskId = taskTrackerService.start({
-                kind: 'index',
-                label: '建立 RAG 索引',
-                lectureId,
-            });
-            void this.runBackgroundIndex(indexTaskId, lectureId);
-        } catch (err) {
-            console.warn(
-                '[recordingSession.stop] step 5 (index kick-off) failed:',
-                err,
-            );
-            // not fatal — RAG retrieval will fall back to BM25 only.
-        }
-
-        // ──────────────────────────────────────────────────────────────
-        // Step 6 · done — flip the lecture row to 'completed', wire in
-        // the audio_path we got from step 2, dispatch the event.
+        // Save the lecture before running background tasks. The summary
+        // reads the duration from SQLite to assign chapter timestamps.
         // ──────────────────────────────────────────────────────────────
         // cp75.28 — also stamp the recorded duration. Pre cp75.28 this
         // was a hardcoded `0` (and in the existing-row branch, simply
@@ -780,21 +740,23 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
         try {
             const storage = await this.storage();
-            const lecture = await storage.getLecture(lectureId);
+            const lecture = await withStopTimeout(
+                storage.getLecture(lectureId), 'getLecture', SAVE_TIMEOUT_MS,
+            );
             if (lecture) {
-                await storage.saveLecture({
+                await withStopTimeout(storage.saveLecture({
                     ...lecture,
                     duration: recordedDurationSec,
                     status: 'completed',
-                    audio_path: finalAudioPath ?? lecture.audio_path,
+                    audio_path: finalAudioPath,
                     updated_at: new Date().toISOString(),
-                });
+                }), 'saveLecture', SAVE_TIMEOUT_MS);
             } else {
                 // No row yet — happens in tests that never created one.
                 // Do a minimal upsert with the canonical shape. Cast
                 // because Lecture type requires fields we don't have
                 // here; the Rust side rejects truly invalid rows.
-                await storage.saveLecture({
+                await withStopTimeout(storage.saveLecture({
                     id: lectureId,
                     course_id: courseId,
                     title: '',
@@ -804,21 +766,73 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     audio_path: finalAudioPath ?? undefined,
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString(),
-                } as unknown as Parameters<typeof storage.saveLecture>[0]);
+                } as unknown as Parameters<typeof storage.saveLecture>[0]), 'saveLecture', SAVE_TIMEOUT_MS);
             }
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 6 (lecture status) failed:',
                 err,
             );
-            // not fatal — we still flip our own state to stopped/done
-            // and dispatch so the UI advances to review.
+            this.cleanupListeners();
+            this.setState({
+                status: 'stopped',
+                stopPhase: 'failed',
+                error: err instanceof Error ? `lecture save failed: ${err.message}` : 'lecture save failed',
+            });
+            this.dispatch('stop');
+            if (!exiting) await this.emitFinalStopToast(segmentSaved);
+            return;
+        }
+
+        if (!exiting) {
+            // ──────────────────────────────────────────────────────────────
+            // Step 4 · summary — kick off background task. We do NOT await
+            // — stop() should return to the user in seconds, not the 30-60s
+            // a long lecture's reduce phase takes.
+            // ──────────────────────────────────────────────────────────────
+            this.setState({ stopPhase: 'summary' });
+            try {
+                const summaryTaskId = taskTrackerService.start({
+                    kind: 'summarize',
+                    label: '生成課堂摘要',
+                    lectureId,
+                });
+                // Fire-and-forget. runBackgroundSummary handles its own
+                // tracker complete/fail bookkeeping.
+                void this.runBackgroundSummary(summaryTaskId, lectureId);
+            } catch (err) {
+                console.warn(
+                    '[recordingSession.stop] step 4 (summary kick-off) failed:',
+                    err,
+                );
+                // not fatal — review page can manually retry from the regen
+                // button.
+            }
+
+            // ──────────────────────────────────────────────────────────────
+            // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
+            // pattern as step 4.
+            // ──────────────────────────────────────────────────────────────
+            try {
+                const indexTaskId = taskTrackerService.start({
+                    kind: 'index',
+                    label: '建立 RAG 索引',
+                    lectureId,
+                });
+                void this.runBackgroundIndex(indexTaskId, lectureId);
+            } catch (err) {
+                console.warn(
+                    '[recordingSession.stop] step 5 (index kick-off) failed:',
+                    err,
+                );
+                // not fatal — RAG retrieval will fall back to BM25 only.
+            }
         }
 
         this.cleanupListeners();
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
-        await this.emitFinalStopToast(segmentSaved);
+        if (!exiting) await this.emitFinalStopToast(segmentSaved);
     }
 
     /**
@@ -1366,77 +1380,16 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // would surprise tests that subscribe during beforeAll.
     }
 
-    /**
-     * App-close path (V4). Best-effort sync drain:
-     *   1. transcriptionService.stop() — flushes the in-flight ASR sentence
-     *   2. recorder.flushPersistenceNow() — drain pending PCM chunks to disk
-     *   3. saveSubtitles() — persist whatever the live segment buffer holds
-     *   4. saveLecture(status='completed') — flip the lecture row
-     * Returns true on overall success; false lets the caller (App-level
-     * onCloseRequested) decide whether to cancel the close.
-     */
+    /** A successful close requires the same durable data as Stop. In
+     *  particular, a PCM flush alone must never mark a lecture completed. */
     async mustFinalizeSync(): Promise<boolean> {
-        const lectureId = this.state.lectureId;
-        const status = this.state.status;
-        if (status === 'idle' || status === 'stopped') return true;
-        if (!lectureId) return true;
-
-        try {
-            // 1. ASR drain
-            try {
-                await withStopTimeout(
-                    transcriptionService.stop(),
-                    'mustFinalizeSync transcriptionService.stop',
-                );
-            } catch (err) {
-                console.warn('[recordingSessionService] mustFinalizeSync: stop ASR failed:', err);
-            }
-
-            // 2. Persist any pending PCM
-            try {
-                await this.recorder?.flushPersistenceNow?.();
-            } catch (err) {
-                console.warn('[recordingSessionService] mustFinalizeSync: flush PCM failed:', err);
-            }
-
-            // 3. Persist subtitles. Build minimal Subtitle rows from the
-            // live segment buffer. `s.startMs` is already session-relative
-            // ms (see attachSubtitleSubscriber); divide by 1000 to land on
-            // the V12 spec format of relative-seconds-float (S2.11).
-            const storage = await this.storage();
-            const segments = this.state.segments;
-            if (segments.length > 0) {
-                const subtitleRows = segments.map((s) => ({
-                    id: s.id,
-                    lecture_id: lectureId,
-                    timestamp: Math.max(0, s.startMs / 1000),
-                    text_en: s.textEn || '',
-                    text_zh: s.textZh,
-                    type: 'rough' as const,
-                    created_at: new Date(s.startMs).toISOString(),
-                }));
-                await storage.saveSubtitles(subtitleRows);
-            }
-
-            // 4. Flip lecture status. 'failed' enum is Sprint 2 (S2.10)
-            // — for now we stay within `'completed'`.
-            const lecture = await storage.getLecture(lectureId);
-            if (lecture) {
-                await storage.saveLecture({
-                    ...lecture,
-                    status: 'completed',
-                    updated_at: new Date().toISOString(),
-                });
-            }
-
-            // Note: summary + index intentionally NOT run here. They
-            // get queued into pending_actions in S2.9 — this method's
-            // job is purely to keep the user's data alive across close.
-            return true;
-        } catch (err) {
-            console.error('[recordingSessionService] mustFinalizeSync failed:', err);
-            return false;
-        }
+        const { status, stopPhase, lectureId } = this.getState();
+        if (status === 'idle') return true;
+        if (status === 'stopped') return stopPhase !== 'failed';
+        if (status === 'stopping') return false;
+        await this.finishRecording(true);
+        return this.state.lectureId === lectureId &&
+            this.state.status === 'stopped' && this.state.stopPhase === 'done';
     }
 
     // ─── Internals ──────────────────────────────────────────────────────
