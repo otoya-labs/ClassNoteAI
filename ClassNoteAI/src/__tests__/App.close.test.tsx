@@ -26,15 +26,29 @@ function fixture(status: RecordingSessionState['status']) {
         state.stopPhase = 'done';
         return true;
     });
+    const installingUpdate = { current: false };
     const request = createCloseRequestHandler({
+        installingUpdate,
         recordingSession: { getState: () => ({ ...state }), mustFinalizeSync },
         confirm: { ask }, toast: { warning }, win: { destroy },
     });
     const event = { preventDefault: vi.fn() };
-    return { state, ask, warning, destroy, mustFinalizeSync, request, event };
+    return { installingUpdate, state, ask, warning, destroy, mustFinalizeSync, request, event };
 }
 
 describe('close requests', () => {
+    it('prevents native and title-bar close during update installation', async () => {
+        const f = fixture('idle');
+        f.installingUpdate.current = true;
+        await f.request(f.event);
+        await f.request();
+        expect(f.event.preventDefault).toHaveBeenCalled();
+        expect(f.destroy).not.toHaveBeenCalled();
+        f.installingUpdate.current = false;
+        await f.request();
+        expect(f.destroy).toHaveBeenCalledOnce();
+    });
+
     it.each(['idle', 'stopped'] as const)('closes %s from the title bar without prompting', async status => {
         const f = fixture(status);
         await f.request();

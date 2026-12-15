@@ -1,0 +1,31 @@
+name: Windows stable updater smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: scripts/updater-smoke
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the isolated updater with the application's locked dependencies
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          Copy-Item -LiteralPath ../../ClassNoteAI/src-tauri/Cargo.lock -Destination Cargo.lock
+          cargo build
+      - name: Install signed 0.7.1 and exercise the production stable updater
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        run: ./smoke.ps1

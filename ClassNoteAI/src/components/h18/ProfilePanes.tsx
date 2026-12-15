@@ -55,6 +55,8 @@ import {
 import { comboFromEvent } from '../../utils/kbd';
 import { getPlatform } from '../../utils/platform';
 import { formatBytes } from '../../types/setup';
+import type { UpdateInfo } from '../../services/updateService';
+import { updateDownloadUrl, useUpdatePrompt } from './UpdatePrompt';
 import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
@@ -2871,11 +2873,12 @@ export function PIntegrations() {
 export function PAbout() {
     const { settings, update } = useAppSettings();
     const updates = settings?.updates;
+    const promptUpdate = useUpdatePrompt();
     const [version, setVersion] = useState<string>('—');
     const [systemInfo, setSystemInfo] = useState<string>('—');
     const [updateState, setUpdateState] = useState<{
         kind: 'idle' | 'checking' | 'available' | 'latest' | 'error';
-        version?: string;
+        result?: UpdateInfo;
         message?: string;
     }>({ kind: 'idle' });
 
@@ -2898,6 +2901,7 @@ export function PAbout() {
     }, []);
 
     const handleCheckUpdate = async () => {
+        promptUpdate();
         setUpdateState({ kind: 'checking' });
         try {
             const { updateService } = await import('../../services/updateService');
@@ -2905,8 +2909,9 @@ export function PAbout() {
             if (result.available) {
                 setUpdateState({
                     kind: 'available',
-                    version: result.version,
+                    result,
                 });
+                promptUpdate(result);
             } else {
                 setUpdateState({ kind: 'latest' });
             }
@@ -3014,22 +3019,16 @@ export function PAbout() {
             </div>
 
             {/* Update status banner — only render when we have a result */}
-            {updateState.kind === 'available' && (
+            {updateState.kind === 'available' && updateState.result && (
                 <div className={s.aboutUpdateBanner}>
                     <span className={s.aboutUpdateBannerIcon}>✦</span>
                     <span className={s.aboutUpdateBannerLabel}>
-                        NEW v{updateState.version}
+                        NEW v{updateState.result.version}
                     </span>
                     <span>有新版本可下載</span>
                     <div className={s.aboutUpdateBannerSpacer} />
-                    <PBtn
-                        primary
-                        onClick={() => handleOpenGitHub(
-                            updateState.version
-                                ? `${REPOSITORY_URL}/releases/tag/v${encodeURIComponent(updateState.version)}`
-                                : `${REPOSITORY_URL}/releases`,
-                        )}
-                    >
+                    <PBtn primary onClick={() => promptUpdate(updateState.result)}>安裝更新</PBtn>
+                    <PBtn onClick={() => handleOpenGitHub(updateDownloadUrl(updateState.result?.version))}>
                         前往下載頁
                     </PBtn>
                 </div>
@@ -3058,20 +3057,32 @@ export function PAbout() {
 
             <PHead>更新</PHead>
             <PRow
+                label="啟動時檢查更新"
+                hint="發現新版本會先詢問，確認後才下載並安裝。"
+                right={
+                    <PToggle
+                        label="啟動時檢查更新"
+                        on={updates?.autoCheck !== false}
+                        onChange={(autoCheck) => update({ updates: { ...updates, autoCheck } })}
+                    />
+                }
+            />
+            <PRow
                 label="更新通道"
                 hint="Beta 包含測試版，Alpha 另含早期測試版。切換後下次「檢查更新」會用新通道。"
                 right={
                     <PSelect
                         value={updates?.channel || 'stable'}
                         options={['stable', 'beta', 'alpha']}
-                        onChange={(v) =>
-                            update({
+                        onChange={(v) => {
+                            setUpdateState({ kind: 'idle' });
+                            void update({
                                 updates: {
                                     ...(updates || {}),
                                     channel: v as 'stable' | 'beta' | 'alpha',
                                 },
-                            })
-                        }
+                            });
+                        }}
                     />
                 }
             />

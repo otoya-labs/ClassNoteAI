@@ -34,11 +34,16 @@ on:
         type: string
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
 
 jobs:
   merge:
+    # Both platform jobs notify us. Only one run may publish a given tag.
+    concurrency:
+      group: merge-update-${{ inputs.tag || github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     # Proceed when:
     # (a) triggered by a successful release workflow on a tag ref, OR
     # (b) manually dispatched by a maintainer against a specific tag.
@@ -78,6 +83,10 @@ jobs:
           TAG: ${{ steps.ctx.outputs.tag }}
           PEER: ${{ steps.ctx.outputs.peer }}
         run: |
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false ]; then
+            echo "Release already published by the peer run."
+            exit 0
+          fi
           # Poll for the peer workflow's run on the same tag to complete.
           # Timeout after ~40 min (release bundles historically 15–20 min each,
           # but allow generous slack for cache misses + queue time).
@@ -104,6 +113,7 @@ jobs:
             sleep 60
           done
           echo "Peer did not complete within 40 minutes."
+          exit 1
 
       - name: Checkout default branch
         if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
@@ -204,6 +214,21 @@ jobs:
           fi
           echo "OK: latest.json has all required platforms."
 
+      - name: Verify signed installers before advertising them
+        if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ctx.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            --pattern "ClassNoteAI_${VERSION}_aarch64.app.tar.gz" \
+            --pattern "ClassNoteAI_${VERSION}_x64-setup.exe" \
+            --pattern "ClassNoteAI_${VERSION}_x64-cuda-setup.exe"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
+            | jq -e --arg dmg "ClassNoteAI_${VERSION}_aarch64.dmg" 'any(.assets[]; .name == $dmg and .size > 0)'
+          node scripts/verify-updater-signatures.cjs "$VERSION" all .
+
       - name: Open PR for manifest update
         if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
         id: manifest_pr
@@ -225,7 +250,7 @@ jobs:
           PR_BRANCH: updater-manifest/${{ steps.ctx.outputs.tag }}
         run: |
           if [ -n "$PR_URL" ]; then
-            gh pr merge --admin --squash "$PR_URL" || echo "Auto-merge failed. Merge manually: $PR_URL"
+            gh pr merge --squash "$PR_URL" || echo "Auto-merge failed. Merge manually: $PR_URL"
           else
             echo "No manifest PR was created. Branch: $PR_BRANCH"
           fi

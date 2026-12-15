@@ -1,5 +1,6 @@
-import { useMemo, useEffect, useState } from "react";
+import { useMemo, useEffect, useRef, useState } from "react";
 
+import { UpdateProvider } from "./components/h18/UpdatePrompt";
 import H18DeepApp from "./components/h18/H18DeepApp";
 import { FirstRunTitleBar } from "./components/WindowControls";
 import { applyTheme } from "./utils/theme";
@@ -51,6 +52,7 @@ export function isPriorSession(
  * calls fill these in with the real singletons; tests pass mocks.
  */
 export interface CloseRequestDeps {
+    installingUpdate?: { current: boolean };
     recordingSession: {
         getState: () => RecordingSessionState;
         mustFinalizeSync: () => Promise<boolean>;
@@ -76,7 +78,7 @@ export function createCloseRequestHandler(deps: CloseRequestDeps) {
         // Tauri would otherwise destroy the window after this handler returns,
         // even for a repeated request while the first one is still pending.
         event?.preventDefault();
-        if (pending) return;
+        if (pending || deps.installingUpdate?.current) return;
         pending = true;
         try {
             const state = deps.recordingSession.getState();
@@ -503,33 +505,9 @@ function SignedInApp({ user }: { user: User }) {
     return () => clearTimeout(t);
   }, [appState]);
 
-  // 啟動時靜默檢查更新
-  useEffect(() => {
-    const checkForUpdates = async () => {
-      if (appState !== 'ready') return;
-
-      try {
-        // 動態導入避免阻塞啟動
-        const { updateService } = await import('./services/updateService');
-        const result = await updateService.checkForUpdates();
-
-        if (result.available) {
-          console.log(`[App] 發現新版本: ${result.version}`);
-          // TODO: 可以在這裡顯示更新通知 Toast
-        }
-      } catch (error) {
-        // 靜默失敗，不影響應用使用
-        console.warn('[App] 檢查更新失敗:', error);
-      }
-    };
-
-    // 延遲檢查，確保應用已完全載入
-    const timer = setTimeout(checkForUpdates, 3000);
-    return () => clearTimeout(timer);
-
-  }, [appState]);
-
+  const installingUpdate = useRef(false);
   const requestClose = useMemo(() => createCloseRequestHandler({
+    installingUpdate,
     recordingSession: recordingSessionService,
     confirm: confirmService,
     toast: toastService,
@@ -579,7 +557,9 @@ function SignedInApp({ user }: { user: User }) {
 
   return (
     <ErrorBoundary>
-      <ReadyApp onRequestClose={() => void requestClose()} />
+      <UpdateProvider installing={installingUpdate}>
+        <ReadyApp onRequestClose={() => void requestClose()} />
+      </UpdateProvider>
       <RecoveryPromptModal
         sessions={recoverableSessions}
         onSessionResolved={(id) =>
