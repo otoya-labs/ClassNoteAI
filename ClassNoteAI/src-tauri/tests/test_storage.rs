@@ -75,11 +75,14 @@ fn test_delete_lecture_marks_it_soft_deleted_and_hides_from_listing() {
 
     db.delete_lecture(&lecture.id).unwrap();
 
-    let deleted = db.get_lecture(&lecture.id).unwrap().unwrap();
-    assert!(deleted.is_deleted);
-
+    assert!(db.get_lecture(&lecture.id).unwrap().is_none());
     let lectures = db.list_lectures(TEST_USER).unwrap();
     assert!(lectures.iter().all(|item| item.id != lecture.id));
+
+    db.restore_lecture(&lecture.id).unwrap();
+    let restored = db.get_lecture(&lecture.id).unwrap().unwrap();
+    assert!(!restored.is_deleted);
+    assert_eq!(restored.title, lecture.title);
 }
 
 #[test]
@@ -157,16 +160,17 @@ fn test_save_multiple_subtitles() {
 fn test_save_and_get_setting() {
     let (_temp_dir, db) = create_test_db();
 
-    db.save_setting("test_key", "test_value").unwrap();
-    let value = db.get_setting("test_key").unwrap().unwrap();
+    db.save_setting("test_key", "test_value", TEST_USER).unwrap();
+    let value = db.get_setting("test_key", TEST_USER).unwrap().unwrap();
 
     assert_eq!(value, "test_value");
+    assert_eq!(db.get_setting("test_key", "other_user").unwrap(), None);
 }
 
 #[test]
 fn test_get_nonexistent_setting() {
     let (_temp_dir, db) = create_test_db();
-    let value = db.get_setting("nonexistent_key").unwrap();
+    let value = db.get_setting("nonexistent_key", TEST_USER).unwrap();
 
     assert!(value.is_none());
 }
