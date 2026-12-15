@@ -25,6 +25,7 @@
  * should use the fine-translation pass.
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { translateRough } from '../translationService';
 import { subtitleStream } from './subtitleStream';
 
@@ -61,6 +62,7 @@ function isRetryable(error: unknown): boolean {
 class TranslationPipeline {
   private queue: TranslationJob[] = [];
   private processing = false;
+  private gemmaStatus?: { sessionId: string; checkedAt: number; missing: boolean };
 
   /**
    * cp75.25 P1-B: pause flag. When true, the drain loop refuses to
@@ -179,9 +181,7 @@ class TranslationPipeline {
   }
 
   /**
-   * Reset between recording sessions. No durable state to clear today
-   * (no rolling context yet) — kept for forward compatibility so callers
-   * don't have to start tracking a new lifecycle when context lands.
+   * Reset between recording sessions. Recheck the local model next time.
    *
    * cp75.25: also clears any pending pause state and drops queued (not
    * in-flight) jobs. Without the queue drop, a paused session whose
@@ -190,6 +190,7 @@ class TranslationPipeline {
    */
   reset(): void {
     this.queue = [];
+    this.gemmaStatus = undefined;
     if (this.paused) {
       this.paused = false;
       if (this.pauseGateResolver) {
@@ -264,6 +265,22 @@ class TranslationPipeline {
     }
   }
 
+  // The status command scans disk for model files. Reuse its result for
+  // bursts of sentences, but notice a download during a long recording.
+  private async defaultGemmaMissing(sessionId: string): Promise<boolean> {
+    const cached = this.gemmaStatus;
+    if (cached?.sessionId === sessionId && performance.now() - cached.checkedAt < 5_000) {
+      return cached.missing;
+    }
+    const status = await invoke<{ model_present: boolean; sidecar_running: boolean }>(
+      'get_gemma_status',
+    ).catch(() => null);
+    // Unknown status (e.g. an older backend) keeps the existing retry path.
+    const missing = status?.model_present === false && status.sidecar_running === false;
+    this.gemmaStatus = { sessionId, checkedAt: performance.now(), missing };
+    return missing;
+  }
+
   private async translateOne(job: TranslationJob): Promise<void> {
     const start = performance.now();
     const RETRY_DELAY_MS = 500;
@@ -276,15 +293,22 @@ class TranslationPipeline {
         const { storageService } = await import('../storageService');
         const settings = (await storageService.getAppSettings())?.translation;
         if (settings?.enabled === false) return;
+        const provider = settings?.provider ?? 'gemma';
+        const endpoint = settings?.gemma_endpoint?.trim() || undefined;
+        // Explicit endpoints can be independent llama-server instances.
+        // A missing optional local model should leave the original subtitle intact.
+        if (provider === 'gemma' && !endpoint && await this.defaultGemmaMissing(job.sessionId)) {
+          return;
+        }
         const src = settings?.source_language;
         const result = await translateRough(
           job.textEn,
           src && src !== 'auto' ? src : 'en',
           settings?.target_language || 'zh-TW',
           /* useCache */ true,
-          settings?.provider ?? 'gemma',
+          provider,
           settings?.google_api_key,
-          settings?.gemma_endpoint,
+          endpoint,
         );
         const latencyMs = performance.now() - start;
         const zh = (result.translated_text || '').trim();
@@ -302,7 +326,7 @@ class TranslationPipeline {
           id: job.id,
           sessionId: job.sessionId,
           textZh: zh,
-          provider: result.provider ?? settings?.provider ?? 'gemma',
+          provider: result.provider ?? provider,
           latencyMs,
         });
         return;
