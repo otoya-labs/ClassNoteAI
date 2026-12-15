@@ -95,6 +95,7 @@ export interface Lecture {
    * states without falsely flipping back to `'recording'` or claiming
    * `'completed'` when finalize fell over.
    *
+   *   - `draft`     — waiting for the user to start the microphone
    *   - `recording` — actively capturing (singleton owns mic + ASR)
    *   - `stopping`  — finalize 6-step pipeline in progress (sync drain
    *                   + audio finalize + subtitles save phase)
@@ -106,7 +107,7 @@ export interface Lecture {
    * Existing `'recording'` and `'completed'` checks stay valid; adding
    * to the union doesn't narrow them.
    */
-  status: "recording" | "stopping" | "completed" | "failed";
+  status: "draft" | "recording" | "stopping" | "completed" | "failed";
   created_at: string; // ISO 8601 - 必需字段
   updated_at: string; // ISO 8601 - 必需字段
   audio_path?: string;

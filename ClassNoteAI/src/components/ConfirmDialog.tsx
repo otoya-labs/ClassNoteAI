@@ -29,6 +29,8 @@ export default function ConfirmDialog() {
         e.preventDefault();
         confirmService.dismiss();
       } else if (e.key === 'Enter') {
+        // Let the browser activate a focused dialog button, including cancel.
+        if (e.target instanceof HTMLButtonElement && e.target.closest('[role="dialog"]')) return;
         e.preventDefault();
         confirmService.accept();
       }
@@ -72,6 +74,11 @@ export default function ConfirmDialog() {
           >
             {active.cancelLabel ?? '取消'}
           </button>
+          {active.alternativeLabel && (
+            <button type="button" className={s.btnCancel} onClick={() => confirmService.alternative()}>
+              {active.alternativeLabel}
+            </button>
+          )}
           <button
             type="button"
             className={`${s.btnConfirm} ${isDanger ? s.danger : ''}`}

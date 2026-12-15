@@ -25,22 +25,17 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(0);
-  const [scale, setScale] = useState(1.5);
+  const [fitScale, setFitScale] = useState(1);
+  const [manualScale, setManualScale] = useState<number | null>(null);
+  const scale = manualScale ?? fitScale;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const canvasRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const containerRef = useRef<HTMLDivElement>(null);
-  const observerRef = useRef<IntersectionObserver | null>(null);
+  const currentPageRef = useRef(1);
 
   useImperativeHandle(ref, () => ({
-    scrollToPage: (pageNumber: number) => {
-      const canvas = canvasRefs.current.get(pageNumber);
-      if (canvas) {
-        canvas.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        setCurrentPage(pageNumber);
-        onPageChange?.(pageNumber);
-      }
-    },
+    scrollToPage,
     getCurrentPage: () => currentPage,
   }));
 
@@ -48,39 +43,34 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
   useEffect(() => {
     if (!pdfDoc || loading) return;
 
-    const options = {
-      root: containerRef.current,
-      rootMargin: '0px',
-      threshold: 0.5 // 當頁面 50% 可見時觸發
-    };
-
-    const callback: IntersectionObserverCallback = (entries) => {
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          const pageNum = parseInt(entry.target.getAttribute('data-page-number') || '1');
-          setCurrentPage(pageNum);
-          onPageChange?.(pageNum);
+    // Observer callbacks contain only changed pages, in no particular
+    // order. Keep the other visible pages in the comparison.
+    const visible = new Map<number, number>();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const page = Number((entry.target as HTMLCanvasElement).dataset.pageNumber);
+        if (entry.isIntersecting && entry.intersectionRatio > 0) {
+          visible.set(page, entry.intersectionRatio);
+        } else {
+          visible.delete(page);
         }
-      });
-    };
-
-    observerRef.current = new IntersectionObserver(callback, options);
-
-    // 觀察所有 canvas 容器
-    canvasRefs.current.forEach((canvas, pageNum) => {
-      if (canvas) {
-        // 確保 canvas 有 data-page-number 屬性
-        canvas.setAttribute('data-page-number', pageNum.toString());
-        observerRef.current?.observe(canvas);
       }
+      let best = currentPageRef.current;
+      for (const [page, ratio] of visible) {
+        if (ratio > (visible.get(best) ?? 0)) best = page;
+      }
+      if (best !== currentPageRef.current) {
+        currentPageRef.current = best;
+        setCurrentPage(best);
+        onPageChange?.(best);
+      }
+    }, {
+      root: containerRef.current,
+      threshold: Array.from({ length: 21 }, (_, i) => i / 20),
     });
-
-    return () => {
-      if (observerRef.current) {
-        observerRef.current.disconnect();
-      }
-    };
-  }, [pdfDoc, loading, totalPages]); // 當 PDF 加載完成或頁數變化時重新設置
+    canvasRefs.current.forEach(canvas => observer.observe(canvas));
+    return () => observer.disconnect();
+  }, [pdfDoc, loading, totalPages, onPageChange]);
 
   // 加載 PDF 文檔
   useEffect(() => {
@@ -190,7 +180,9 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
         console.log("[PDFViewer] PDF 加載成功，頁數:", pdf.numPages);
         setPdfDoc(pdf);
         setTotalPages(pdf.numPages);
+        currentPageRef.current = 1;
         setCurrentPage(1);
+        setManualScale(null);
         onPageChange?.(1); // 初始加載時通知第一頁
 
         // 提取所有頁面的文字供 AI 使用 (帶頁碼標記)
@@ -232,113 +224,68 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
     };
   }, [filePath, pdfData]);
 
-  // 渲染所有頁面（連續滾動模式）
+  // Default to the available width. Manual zoom can extend beyond the
+  // viewport, so the displayed percentage and canvas size stay in sync.
   useEffect(() => {
-    if (!pdfDoc || totalPages === 0) return;
-
-    // 使用標記來追蹤渲染任務，避免重複渲染
-    let isRendering = false;
-    const renderTasks = new Map<number, Promise<void>>();
-
-    const renderPage = async (pageNum: number) => {
-      const canvas = canvasRefs.current.get(pageNum);
-      if (!canvas) {
-        console.warn(`[PDFViewer] Canvas for page ${pageNum} not found`);
-        return;
+    const container = containerRef.current;
+    if (!pdfDoc || loading || !container) return;
+    let cancelled = false;
+    let resize: ResizeObserver | undefined;
+    void pdfDoc.getPage(1).then(page => {
+      if (cancelled) return;
+      const pageWidth = page.getViewport({ scale: 1 }).width;
+      const measure = () => {
+        const style = getComputedStyle(container);
+        const width = container.clientWidth - (parseFloat(style.paddingLeft) || 0)
+          - (parseFloat(style.paddingRight) || 0);
+        if (width > 0 && pageWidth > 0) setFitScale(Math.min(width / pageWidth, 3));
+      };
+      measure();
+      if (typeof ResizeObserver !== 'undefined') {
+        resize = new ResizeObserver(measure);
+        resize.observe(container);
       }
-
-      // 如果已經有渲染任務在進行，等待它完成
-      if (renderTasks.has(pageNum)) {
-        await renderTasks.get(pageNum);
-        return;
-      }
-
-      const renderPromise = (async () => {
-        try {
-          const page = await pdfDoc.getPage(pageNum);
-          const context = canvas.getContext("2d");
-          if (!context) {
-            console.warn(`[PDFViewer] Cannot get context for page ${pageNum}`);
-            return;
-          }
-
-          // 清理 canvas
-          context.clearRect(0, 0, canvas.width, canvas.height);
-
-          const viewport = page.getViewport({ scale });
-          canvas.height = viewport.height;
-          canvas.width = viewport.width;
-
-          const renderContext = {
-            canvasContext: context,
-            viewport: viewport,
-            canvas: canvas,
-          };
-
-          await page.render(renderContext).promise;
-
-          // 渲染完成後，確保 IntersectionObserver 監聽此 canvas
-          if (observerRef.current) {
-            canvas.setAttribute('data-page-number', pageNum.toString());
-            observerRef.current.observe(canvas);
-          }
-        } catch (err) {
-          console.error(`[PDFViewer] 頁面 ${pageNum} 渲染失敗:`, err);
-          // 不設置全局錯誤，只記錄單個頁面的錯誤
-        } finally {
-          renderTasks.delete(pageNum);
-        }
-      })();
-
-      renderTasks.set(pageNum, renderPromise);
-      return renderPromise;
-    };
-
-    const renderAllPages = async () => {
-      if (isRendering) {
-        console.log("[PDFViewer] 渲染已進行中，跳過");
-        return;
-      }
-
-      isRendering = true;
-      try {
-        // 檢查所有 canvas 是否都已創建
-        const allCanvasesReady = Array.from({ length: totalPages }, (_, i) => i + 1)
-          .every(pageNum => canvasRefs.current.has(pageNum));
-
-        if (!allCanvasesReady) {
-          console.log("[PDFViewer] 等待所有 canvas 創建...");
-          setTimeout(() => {
-            isRendering = false;
-            renderAllPages();
-          }, 100);
-          return;
-        }
-
-        // 並行渲染所有頁面
-        const renderPromises = Array.from({ length: totalPages }, (_, i) => i + 1)
-          .map(pageNum => renderPage(pageNum));
-
-        await Promise.all(renderPromises);
-        console.log("[PDFViewer] 所有頁面渲染完成");
-      } catch (err) {
-        console.error("[PDFViewer] 渲染過程出錯:", err);
-      } finally {
-        isRendering = false;
-      }
-    };
-
-    // 等待 DOM 更新後再渲染
-    const timeoutId = setTimeout(() => {
-      renderAllPages();
-    }, 100);
-
+    }).catch(err => console.warn('[PDFViewer] 無法計算頁面寬度', err));
     return () => {
-      clearTimeout(timeoutId);
-      // 取消所有進行中的渲染任務
-      renderTasks.clear();
+      cancelled = true;
+      resize?.disconnect();
     };
-  }, [pdfDoc, totalPages, scale]);
+  }, [pdfDoc, loading]);
+
+  // Cancel obsolete renders before PDF.js reuses a canvas at a new scale.
+  useEffect(() => {
+    if (!pdfDoc || loading) return;
+    let cancelled = false;
+    const tasks = new Set<pdfjsLib.RenderTask>();
+    const renderPage = async (canvas: HTMLCanvasElement, pageNum: number) => {
+      let task: pdfjsLib.RenderTask | undefined;
+      try {
+        const page = await pdfDoc.getPage(pageNum);
+        if (cancelled) return;
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        const viewport = page.getViewport({ scale });
+        canvas.height = viewport.height;
+        canvas.width = viewport.width;
+        task = page.render({ canvasContext: context, viewport, canvas });
+        tasks.add(task);
+        await task.promise;
+      } catch (err) {
+        if (!cancelled) console.error(`[PDFViewer] 頁面 ${pageNum} 渲染失敗:`, err);
+      } finally {
+        if (task) tasks.delete(task);
+      }
+    };
+
+    const timeoutId = setTimeout(() => {
+      canvasRefs.current.forEach((canvas, pageNum) => void renderPage(canvas, pageNum));
+    }, 100);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeoutId);
+      tasks.forEach(task => task.cancel());
+    };
+  }, [pdfDoc, loading, scale]);
 
   // 上一頁
   const goToPreviousPage = () => {
@@ -357,34 +304,28 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
   };
 
   // 內部跳轉函數
-  const scrollToPage = (pageNumber: number) => {
+  function scrollToPage(pageNumber: number) {
     const canvas = canvasRefs.current.get(pageNumber);
     if (canvas) {
       canvas.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      currentPageRef.current = pageNumber;
       setCurrentPage(pageNumber);
       onPageChange?.(pageNumber);
     }
-  };
+  }
 
 
   // 縮放
   const zoomIn = () => {
-    setScale((prev) => Math.min(prev + 0.25, 3));
+    setManualScale(prev => Math.min((prev ?? fitScale) + 0.25, 3));
   };
 
   const zoomOut = () => {
-    setScale((prev) => Math.max(prev - 0.25, 0.5));
+    setManualScale(prev => Math.max((prev ?? fitScale) - 0.25, 0.1));
   };
 
   const fitToWidth = () => {
-    if (containerRef.current && pdfDoc) {
-      const containerWidth = containerRef.current.clientWidth - 64; // 減去 padding
-      pdfDoc.getPage(1).then((page) => {
-        const viewport = page.getViewport({ scale: 1 });
-        const newScale = containerWidth / viewport.width;
-        setScale(Math.min(newScale, 3));
-      });
-    }
+    setManualScale(null);
   };
 
   // 處理滾輪縮放
@@ -439,7 +380,7 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [currentPage, totalPages]);
+  }, [currentPage, totalPages, fitScale, pdfDoc, onPageChange]);
 
   if (!filePath && !pdfData) {
     return (
@@ -486,22 +427,23 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
 
   return (
     <div
-      ref={containerRef}
       className="flex flex-col h-full bg-gray-50 dark:bg-gray-900"
       style={{ pointerEvents: 'auto' }}
     >
       {/* PDF 內容區域 - 連續滾動 */}
       <div
-        className="flex-1 overflow-y-auto overflow-x-hidden p-4"
+        ref={containerRef}
+        className="flex-1 min-h-0 overflow-auto p-4"
         onWheel={handleWheel}
       >
-        <div className="flex flex-col items-center gap-4">
+        <div className="flex w-max min-w-full flex-col items-center gap-4">
           {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => (
             <div key={pageNum} className="flex justify-center">
               <canvas
                 ref={setCanvasRef(pageNum)}
+                data-page-number={pageNum}
                 className="shadow-lg bg-white dark:bg-gray-800"
-                style={{ maxWidth: "100%", display: "block" }}
+                style={{ maxWidth: "none", display: "block" }}
               />
             </div>
           ))}

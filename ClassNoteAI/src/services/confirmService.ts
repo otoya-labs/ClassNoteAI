@@ -25,9 +25,12 @@ export interface ConfirmRequest {
     variant?: ConfirmVariant;
 }
 
+type Choice = 'confirm' | 'alternative' | 'cancel';
+
 interface ActiveRequest extends ConfirmRequest {
     id: number;
-    resolve: (v: boolean) => void;
+    alternativeLabel?: string;
+    resolve: (choice: Choice) => void;
 }
 
 type Listener = (active: ActiveRequest | null) => void;
@@ -40,30 +43,40 @@ class ConfirmService {
     /** Opens a themed confirm dialog. Returns `true` if the user
      *  confirmed, `false` on cancel / Escape / backdrop-click. */
     ask(req: ConfirmRequest): Promise<boolean> {
-        return new Promise<boolean>((resolve) => {
-            // If a previous request is still pending (shouldn't happen
-            // in practice — callers await before firing another) we
-            // resolve the older one as false so no promise is leaked.
-            if (this.active) this.active.resolve(false);
+        return this.present(req).then(choice => choice === 'confirm');
+    }
+
+    /** Offer two explicit actions in addition to cancelling the dialog. */
+    choose(req: ConfirmRequest & { alternativeLabel: string }): Promise<Choice> {
+        return this.present(req);
+    }
+
+    private present(req: ConfirmRequest & { alternativeLabel?: string }): Promise<Choice> {
+        return new Promise((resolve) => {
+            this.active?.resolve('cancel');
             this.active = { ...req, id: this.nextId++, resolve };
             this.emit();
         });
     }
 
     accept() {
-        if (!this.active) return;
-        const r = this.active;
-        this.active = null;
-        this.emit();
-        r.resolve(true);
+        this.settle('confirm');
+    }
+
+    alternative() {
+        if (this.active?.alternativeLabel) this.settle('alternative');
     }
 
     dismiss() {
+        this.settle('cancel');
+    }
+
+    private settle(choice: Choice) {
         if (!this.active) return;
         const r = this.active;
         this.active = null;
         this.emit();
-        r.resolve(false);
+        r.resolve(choice);
     }
 
     current(): ActiveRequest | null {

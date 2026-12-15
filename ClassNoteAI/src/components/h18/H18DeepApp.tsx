@@ -450,14 +450,14 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     return l.date.slice(0, 10) === targetDayKey;
                 });
                 if (sameDay) {
-                    // Yes → open existing, No → create blank.
-                    const openExisting = await confirmService.ask({
+                    const choice = await confirmService.choose({
                         title: '已有一堂課',
-                        message: `課堂「${sameDay.title}」(${sameDay.status === 'completed' ? '已完成' : sameDay.status === 'recording' ? '錄音中' : '待錄音'}) 已存在。\n\n要開啟這堂繼續，還是另外新增一堂空白課堂？`,
+                        message: `當天已有「${sameDay.title}」。要開啟這堂課，還是另外新增一堂空白課堂？`,
                         confirmLabel: '開啟現有的',
-                        cancelLabel: '新增空白',
+                        alternativeLabel: '新增空白',
                     });
-                    if (openExisting) {
+                    if (choice === 'cancel') return;
+                    if (choice === 'confirm') {
                         setSelectedCourseId(courseId);
                         setActiveNav(`review:${courseId}:${sameDay.id}`);
                         return;
@@ -477,7 +477,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     // rail / quick-record falls through to `new Date()`.
                     date: targetIso,
                     duration: 0,
-                    status: 'recording',
+                    status: 'draft',
                     created_at: now,
                     updated_at: now,
                 });
