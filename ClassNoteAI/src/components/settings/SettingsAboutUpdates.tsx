@@ -166,13 +166,14 @@ export default function SettingsAboutUpdates({ appVersion }: Props) {
   };
 
   const handleDownloadUpdate = async () => {
+    if (!updateInfo) return;
     setIsDownloading(true);
     setUpdateError(null);
     try {
       const { updateService } = await import("../../services/updateService");
       await updateService.downloadAndInstall((progress) => {
         setDownloadProgress(progress.percentage);
-      });
+      }, updateInfo);
     } catch (error) {
       setUpdateError(error instanceof Error ? error.message : "下載更新失敗");
     } finally {
@@ -186,9 +187,7 @@ export default function SettingsAboutUpdates({ appVersion }: Props) {
     setUpdateError(null);
     try {
       const { updateService } = await import("../../services/updateService");
-      await updateService.downloadAndOpenDmg(updateInfo.version, (percentage) => {
-        setDownloadProgress(percentage);
-      });
+      await updateService.openReleasePage(updateInfo.version);
     } catch (error) {
       setUpdateError(error instanceof Error ? error.message : "手動下載失敗");
     } finally {
@@ -434,7 +433,7 @@ export default function SettingsAboutUpdates({ appVersion }: Props) {
                         ) : (
                           <>
                             <Download className="w-4 h-4" />
-                            下載 .dmg 並開啟（手動安裝）
+                            前往下載頁（手動安裝）
                           </>
                         )}
                       </button>

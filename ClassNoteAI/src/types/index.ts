@@ -427,9 +427,11 @@ export interface AppSettings {
    */
   updates?: {
     channel?: 'stable' | 'beta' | 'alpha';
-    /** Auto-download new versions in background (default true on first run). */
+    /** Check at startup by default. */
+    autoCheck?: boolean;
+    /** A previous opt-out also prevents unattended installation. */
     autoDownload?: boolean;
-    /** Install downloaded update automatically on app close (default false). */
+    /** Apply signed updates on an idle startup after a cancelable countdown. */
     autoInstall?: boolean;
   };
   /**

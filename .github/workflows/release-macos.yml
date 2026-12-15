@@ -334,6 +334,10 @@ jobs:
           # Get current tag
           CURRENT_TAG=${GITHUB_REF#refs/tags/}
           echo "Current tag: $CURRENT_TAG"
+          if [ -f "../docs/releases/$CURRENT_TAG.md" ]; then
+            cp "../docs/releases/$CURRENT_TAG.md" release_body.txt
+            exit 0
+          fi
           
           # Find the previous tag that is an ancestor of the current tag
           # This works by finding the most recent tag reachable from the commit BEFORE the current tag

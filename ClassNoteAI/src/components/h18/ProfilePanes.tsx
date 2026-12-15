@@ -55,6 +55,8 @@ import {
 import { comboFromEvent } from '../../utils/kbd';
 import { getPlatform } from '../../utils/platform';
 import { formatBytes } from '../../types/setup';
+import type { UpdateInfo } from '../../services/updateService';
+import { autoInstallEnabled, rememberUpdatePreference, updateDownloadUrl, useUpdatePrompt } from './UpdatePrompt';
 import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
@@ -169,7 +171,9 @@ export function PToggle({
     on,
     onChange,
     label = '切換',
+    disabled = false,
 }: {
+    disabled?: boolean;
     on: boolean;
     label?: string;
     onChange?: (v: boolean) => void;
@@ -177,6 +181,7 @@ export function PToggle({
     return (
         <button
             type="button"
+            disabled={disabled}
             onClick={() => onChange?.(!on)}
             className={`${s.toggle} ${on ? s.toggleOn : ''}`}
             aria-pressed={on}
@@ -2871,11 +2876,17 @@ export function PIntegrations() {
 export function PAbout() {
     const { settings, update } = useAppSettings();
     const updates = settings?.updates;
+    const promptUpdate = useUpdatePrompt();
+    const setPreferences = (patch: { autoCheck?: boolean; autoInstall?: boolean; autoDownload?: boolean }) => {
+        const next = { ...updates, ...patch };
+        rememberUpdatePreference(next);
+        void update({ updates: next });
+    };
     const [version, setVersion] = useState<string>('—');
     const [systemInfo, setSystemInfo] = useState<string>('—');
     const [updateState, setUpdateState] = useState<{
         kind: 'idle' | 'checking' | 'available' | 'latest' | 'error';
-        version?: string;
+        result?: UpdateInfo;
         message?: string;
     }>({ kind: 'idle' });
 
@@ -2898,6 +2909,7 @@ export function PAbout() {
     }, []);
 
     const handleCheckUpdate = async () => {
+        promptUpdate();
         setUpdateState({ kind: 'checking' });
         try {
             const { updateService } = await import('../../services/updateService');
@@ -2905,8 +2917,9 @@ export function PAbout() {
             if (result.available) {
                 setUpdateState({
                     kind: 'available',
-                    version: result.version,
+                    result,
                 });
+                promptUpdate(result);
             } else {
                 setUpdateState({ kind: 'latest' });
             }
@@ -3014,22 +3027,16 @@ export function PAbout() {
             </div>
 
             {/* Update status banner — only render when we have a result */}
-            {updateState.kind === 'available' && (
+            {updateState.kind === 'available' && updateState.result && (
                 <div className={s.aboutUpdateBanner}>
                     <span className={s.aboutUpdateBannerIcon}>✦</span>
                     <span className={s.aboutUpdateBannerLabel}>
-                        NEW v{updateState.version}
+                        NEW v{updateState.result.version}
                     </span>
                     <span>有新版本可下載</span>
                     <div className={s.aboutUpdateBannerSpacer} />
-                    <PBtn
-                        primary
-                        onClick={() => handleOpenGitHub(
-                            updateState.version
-                                ? `${REPOSITORY_URL}/releases/tag/v${encodeURIComponent(updateState.version)}`
-                                : `${REPOSITORY_URL}/releases`,
-                        )}
-                    >
+                    <PBtn primary onClick={() => promptUpdate(updateState.result)}>安裝更新</PBtn>
+                    <PBtn onClick={() => handleOpenGitHub(updateDownloadUrl(updateState.result?.version))}>
                         前往下載頁
                     </PBtn>
                 </div>
@@ -3058,20 +3065,44 @@ export function PAbout() {
 
             <PHead>更新</PHead>
             <PRow
+                label="啟動時檢查更新"
+                hint="關閉後仍可使用上方的「檢查更新」。"
+                right={
+                    <PToggle
+                        label="啟動時檢查更新"
+                        on={updates?.autoCheck !== false}
+                        onChange={(autoCheck) => setPreferences({ autoCheck })}
+                    />
+                }
+            />
+            <PRow
+                label="啟動時自動安裝"
+                hint="開啟程式後若尚未操作，會倒數 10 秒再安裝並重新啟動。可選擇稍後再說。"
+                right={
+                    <PToggle
+                        label="啟動時自動安裝"
+                        disabled={updates?.autoCheck === false}
+                        on={autoInstallEnabled(updates)}
+                        onChange={(autoInstall) => setPreferences({ autoInstall, autoDownload: autoInstall })}
+                    />
+                }
+            />
+            <PRow
                 label="更新通道"
                 hint="Beta 包含測試版，Alpha 另含早期測試版。切換後下次「檢查更新」會用新通道。"
                 right={
                     <PSelect
                         value={updates?.channel || 'stable'}
                         options={['stable', 'beta', 'alpha']}
-                        onChange={(v) =>
-                            update({
+                        onChange={(v) => {
+                            setUpdateState({ kind: 'idle' });
+                            void update({
                                 updates: {
                                     ...(updates || {}),
                                     channel: v as 'stable' | 'beta' | 'alpha',
                                 },
-                            })
-                        }
+                            });
+                        }}
                     />
                 }
             />

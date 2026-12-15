@@ -33,7 +33,9 @@ ClassNote AI records English lectures on your computer. You can take notes while
 
 Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases/latest).
 
-**Upgrading from v0.6.0-alpha.7 through v0.7.1** — The repository move broke update checks on all three channels. Once a release includes the [updater fix](https://github.com/otoya-labs/ClassNoteAI/issues/206), download its installer from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases) and install it manually once. Reinstalling v0.7.1 will still use the old address.
+**Existing installations of v0.6.0-alpha.7 through v0.7.1** use a retired update address. The original v0.7.1 app also lacks a working install action. Those binaries cannot fetch a fix themselves. For affected installations, [the release page](https://github.com/otoya-labs/ClassNoteAI/releases) provides replacements. Save your work and choose the same Windows variant.
+
+From v0.7.2, ClassNoteAI checks for updates on startup. On an idle launch, a ten-second countdown precedes the automatic download, signature check, installation and restart. Choose **稍後再說** to defer. Interacting with the app cancels unattended installation for that launch. You can change this preference or check for updates under **個人頁 → 關於與更新**.
 
 | Platform | Asset |
 |---|---|
@@ -45,7 +47,7 @@ Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/r
 
 **If you downloaded v0.7.1**, the setup wizard installs older models. Open **個人頁 → 本地轉錄模型** and download **parakeet-int8** for live English captions. Use **結束 · 儲存** before closing the window. The fixes on `main` have not shipped in that installer.
 
-**On the development branch**, first-run setup checks for Nemotron and downloads the INT8 files (about 851 MiB) if neither variant is installed. A cloud AI account is optional.
+**From v0.7.2**, first-run setup checks for Nemotron and downloads the INT8 files (about 851 MiB) if neither variant is installed. A cloud AI account is optional.
 
 1. Create a local profile, add a course and create a lecture.
 2. Start recording and speak in English. Confirm that the timer and captions advance.
@@ -57,7 +59,7 @@ Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/r
 - Lecture data is stored locally by default.
 - Local transcription and indexing do not require uploading class audio.
 - In v0.7.1, subtitle translation can send transcript text to Google if local translation fails, even without an API key. For sensitive material, avoid that release.
-- On the development branch, automatic subtitle translation uses Google only when selected. You can turn it off under **個人頁 → 翻譯**. Cloud summaries and Q&A can send lecture content to your configured provider.
+- From v0.7.2, automatic subtitle translation uses Google only when selected. You can turn it off under **個人頁 → 翻譯**. Cloud summaries and Q&A can send lecture content to your configured provider.
 - There is no hidden telemetry pipeline for lecture content.
 
 ## Development
