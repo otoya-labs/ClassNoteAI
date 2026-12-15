@@ -74,6 +74,8 @@ let currentNote: Note | null = null;
 vi.mock('../../../services/storageService', () => ({
     storageService: {
         getLecture: vi.fn(async () => mockLecture(currentLectureStatus)),
+        saveLecture: vi.fn(async () => {}),
+        listCourses: vi.fn(async () => [mockCourse]),
         getCourse: vi.fn(async () => mockCourse),
         getSubtitles: vi.fn(async () => mockSubtitles),
         getNote: vi.fn(async () => currentNote),
@@ -186,6 +188,38 @@ function switchToSummaryTab() {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────
+
+it('preserves the local day and recording timestamp on title edits, then displays a selected date as local', async () => {
+    const original = {
+        ...mockLecture('completed'),
+        date: new Date(2026, 11, 15, 23, 30).toISOString(),
+    };
+    const renamed = { ...original, title: '改名後的課堂' };
+    vi.mocked(storageService.getLecture)
+        .mockResolvedValueOnce(original)
+        .mockResolvedValueOnce(renamed)
+        .mockResolvedValueOnce({ ...renamed, date: '2026-12-20' });
+    render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+    await flushAsync();
+    expect(screen.getByText(/2026\/12\/15/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '編輯課堂' }));
+    expect(screen.getByRole('button', { name: '2026-12-15' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('標題'), { target: { value: renamed.title } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存' }));
+    await flushAsync();
+    expect(storageService.saveLecture).toHaveBeenCalledWith(expect.objectContaining({
+        title: renamed.title, date: original.date,
+    }));
+    expect(screen.getByText(/2026\/12\/15/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '編輯課堂' }));
+    fireEvent.click(screen.getByRole('button', { name: '2026-12-15' }));
+    expect(screen.getByText('15')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByText('20'));
+    fireEvent.click(screen.getByRole('button', { name: '儲存' }));
+    await flushAsync();
+    expect(storageService.saveLecture).toHaveBeenLastCalledWith(expect.objectContaining({ date: '2026-12-20' }));
+    expect(screen.getByText(/2026\/12\/20/)).toBeInTheDocument();
+});
 
 describe('H18ReviewPage · local review without cloud AI', () => {
     beforeEach(() => {

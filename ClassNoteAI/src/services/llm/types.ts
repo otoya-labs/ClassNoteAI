@@ -80,7 +80,7 @@ export interface LLMStreamChunk {
 }
 
 /** How the provider authenticates. */
-export type LLMAuthType = 'pat' | 'apiKey' | 'oauth';
+export type LLMAuthType = 'pat' | 'apiKey' | 'oauth' | 'local';
 
 /** Describes one model the provider exposes. */
 export interface LLMModelInfo {

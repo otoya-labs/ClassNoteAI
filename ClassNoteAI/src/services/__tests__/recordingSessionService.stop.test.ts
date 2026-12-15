@@ -75,6 +75,7 @@ vi.mock('../audioRecorder', () => ({
 
 vi.mock('../transcriptionService', () => ({
     transcriptionService: {
+        detachSubtitleBridge: vi.fn(),
         setLectureId: vi.fn(),
         start: vi.fn(async () => undefined),
         stop: vi.fn(async () => undefined),
@@ -470,7 +471,8 @@ describe('stop() · 6-step pipeline', () => {
         const { transcriptionService } = await import('../transcriptionService');
         await recordingSessionService.start('c', 'lecture-1');
         await recordingSessionService.stop();
-        expect(transcriptionService.stop).toHaveBeenCalled();
+        expect(transcriptionService.stop).toHaveBeenCalledWith({ keepSubtitleBridge: true });
+        expect(transcriptionService.detachSubtitleBridge).toHaveBeenCalled();
         expect(awaitDrainCalls.length).toBeGreaterThanOrEqual(1);
     });
 

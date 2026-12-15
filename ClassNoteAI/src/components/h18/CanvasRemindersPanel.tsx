@@ -13,6 +13,7 @@
  * 這只是 per-course 視角。**跨課程** 的 aggregate (Inbox 的工作) 不在這支。
  */
 
+import { calendarDate } from '../../utils/calendarDate';
 import { useMemo } from 'react';
 import type { Course } from '../../types';
 import { useAppSettings } from './useAppSettings';
@@ -54,26 +55,27 @@ export default function CanvasRemindersPanel({
     const annFeed = useCanvasFeed(
         `announcements:${course.id}`,
         () => fetchAnnouncementsFeed(announcementsUrl!),
-        { disabled: !announcementsUrl },
+        { disabled: !announcementsUrl, source: announcementsUrl },
     );
     const calFeed = useCanvasFeed(
         `calendar:global`,
         () => fetchCalendarFeed(calendarUrlFromSettings!),
-        { disabled: !calendarUrlFromSettings },
+        { disabled: !calendarUrlFromSettings, source: calendarUrlFromSettings },
     );
 
     const upcomingEvents: CanvasCalendarEvent[] = useMemo(() => {
         if (!course.canvas_course_id || !calFeed.data) return [];
         const events = calFeed.data.events;
         const now = Date.now();
+        const today = new Date(now).setHours(0, 0, 0, 0);
         const horizonMs = 90 * 24 * 60 * 60 * 1000;
         return events
             .filter((e) => e.canvasCourseId === course.canvas_course_id)
             .filter((e) => {
-                const t = new Date(e.startAt).getTime();
-                return !isNaN(t) && t >= now - 60 * 60 * 1000 && t <= now + horizonMs;
+                const t = calendarDate(e.startAt).getTime();
+                return !isNaN(t) && t >= (e.isAllDay ? today : now - 60 * 60 * 1000) && t <= now + horizonMs;
             })
-            .sort((a, b) => new Date(a.startAt).getTime() - new Date(b.startAt).getTime())
+            .sort((a, b) => calendarDate(a.startAt).getTime() - calendarDate(b.startAt).getTime())
             .slice(0, 5);
     }, [calFeed.data, course.canvas_course_id]);
 
@@ -201,7 +203,7 @@ export default function CanvasRemindersPanel({
 /* ────────── helpers ────────── */
 
 function formatCalendarDue(ev: CanvasCalendarEvent): string {
-    const d = new Date(ev.startAt);
+    const d = calendarDate(ev.startAt);
     if (isNaN(d.getTime())) return '';
     const now = new Date();
     const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -221,7 +223,7 @@ function formatCalendarDue(ev: CanvasCalendarEvent): string {
 }
 
 function formatRelativeTime(iso: string): string {
-    const d = new Date(iso);
+    const d = calendarDate(iso);
     if (isNaN(d.getTime())) return '';
     const diffMs = Date.now() - d.getTime();
     const mins = Math.floor(diffMs / (1000 * 60));

@@ -18,6 +18,7 @@ import { fetch } from '@tauri-apps/plugin-http';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { keyStore } from '../keyStore';
+import { authService } from '../../authService';
 import { randomState, randomVerifier, sha256Challenge } from '../pkce';
 import { parseSSE } from '../sse';
 import {
@@ -117,6 +118,7 @@ function errorKindFromStatus(status: number, body?: string): LLMErrorKind {
 
 export class ChatGPTOAuthProvider implements LLMProvider {
   readonly descriptor = chatGPTOAuthDescriptor;
+  private signInAttempt = 0;
 
   async isConfigured(): Promise<boolean> {
     return keyStore.has(PROVIDER_ID, FIELD_ACCESS_TOKEN);
@@ -128,8 +130,16 @@ export class ChatGPTOAuthProvider implements LLMProvider {
    * needs to sign in).
    */
   async signIn(): Promise<OAuthTokens> {
+    const attempt = ++this.signInAttempt;
+    const userId = authService.getUserIdSegment();
+    const checkActive = () => {
+      if (attempt !== this.signInAttempt || authService.getUserIdSegment() !== userId) {
+        throw new LLMError('OAuth sign-in cancelled.', 'auth', PROVIDER_ID);
+      }
+    };
     const verifier = randomVerifier();
     const challenge = await sha256Challenge(verifier);
+    checkActive();
     const state = randomState();
 
     const port = await invoke<number>('oauth_bind_port', {
@@ -137,6 +147,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
       maxAttempts: CALLBACK_PORT_MAX_ATTEMPTS,
     });
     const redirectUri = redirectUriFor(port);
+    checkActive();
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: OAUTH_CLIENT_ID,
@@ -154,19 +165,23 @@ export class ChatGPTOAuthProvider implements LLMProvider {
     });
     const authUrl = `${OAUTH_AUTHORIZE}?${params.toString()}`;
     await openUrl(authUrl);
+    checkActive();
 
     const result = await invoke<OAuthCallback>('oauth_wait_for_code', {
       timeoutSecs: CALLBACK_TIMEOUT_SECS,
     });
+    checkActive();
     if (!result.code) throw new LLMError('OAuth callback missing `code`', 'auth', PROVIDER_ID);
     if (result.state !== state) throw new LLMError('OAuth state mismatch', 'auth', PROVIDER_ID);
 
     const tokens = await this.exchangeCodeForTokens(result.code, verifier, redirectUri);
+    checkActive();
     this.persistTokens(tokens);
     return tokens;
   }
 
   async signOut(): Promise<void> {
+    this.signInAttempt++;
     keyStore.clear(PROVIDER_ID, FIELD_ACCESS_TOKEN);
     keyStore.clear(PROVIDER_ID, FIELD_REFRESH_TOKEN);
     keyStore.clear(PROVIDER_ID, FIELD_EXPIRES_AT);
@@ -179,6 +194,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
    * a friendly message.
    */
   async cancelSignIn(): Promise<void> {
+    this.signInAttempt++;
     try {
       await invoke('oauth_cancel');
     } catch (err) {
@@ -350,7 +366,11 @@ export class ChatGPTOAuthProvider implements LLMProvider {
       return tokens.accessToken;
     }
 
+    const userId = authService.getUserIdSegment();
     const refreshed = await this.refresh(tokens.refreshToken);
+    if (userId !== authService.getUserIdSegment() || this.readTokens()?.refreshToken !== tokens.refreshToken) {
+      throw new LLMError('OAuth session changed.', 'auth', PROVIDER_ID);
+    }
     this.persistTokens(refreshed);
     return refreshed.accessToken;
   }

@@ -183,7 +183,7 @@ class TranscriptionService {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop({ keepSubtitleBridge = false } = {}): Promise<void> {
     if (this.startPromise) {
       try {
         await this.startPromise;
@@ -193,14 +193,17 @@ class TranscriptionService {
     }
     if (!this.active) return;
     this.active = false;
+    const unsubscribe = this.unsubscribe;
     try {
       await asrPipeline.stop();
     } finally {
-      if (this.unsubscribe) {
-        this.unsubscribe();
-        this.unsubscribe = null;
-      }
+      if (!keepSubtitleBridge && this.unsubscribe === unsubscribe) this.detachSubtitleBridge();
     }
+  }
+
+  detachSubtitleBridge(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
   }
 
   /**

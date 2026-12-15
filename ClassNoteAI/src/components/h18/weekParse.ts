@@ -11,6 +11,7 @@
  * anything we can't parse just yields zero events for that course
  * (the grid stays empty for that day, per "留白" rule — no error).
  */
+import { calendarDate } from '../../utils/calendarDate';
 import type { Course } from '../../types';
 
 export interface WeekEvent {
@@ -40,7 +41,7 @@ function parseDate(iso?: string): Date | null {
     const trimmed = iso.trim();
     if (!trimmed) return null;
     // Accept YYYY-MM-DD with optional time
-    const d = new Date(trimmed);
+    const d = calendarDate(trimmed);
     if (isNaN(d.getTime())) return null;
     return d;
 }
@@ -52,27 +53,8 @@ export interface WeekRange {
     weekEnd: Date;
 }
 
-/**
- * Returns true when the course is "active" during the displayed week.
- * - No start/end date → always active (legacy / no info)
- * - Has dates → active iff [start, end] overlaps [weekStart, weekEnd]
- */
-function isCourseActiveInWeek(course: Course, range?: WeekRange): boolean {
-    if (!range) return true;
-    const start = parseDate(course.syllabus_info?.start_date);
-    const end = parseDate(course.syllabus_info?.end_date);
-    if (!start && !end) return true; // no info → don't filter out
-    // Treat end-of-day for end_date so a course ending today still counts
-    const endDay = end ? new Date(end.getFullYear(), end.getMonth(), end.getDate(), 23, 59, 59, 999) : null;
-    if (start && start > range.weekEnd) return false; // hasn't started yet
-    if (endDay && endDay < range.weekStart) return false; // already ended
-    return true;
-}
-
 /** Extract events from one course's syllabus.time string. */
 function parseCourseTime(course: Course, range?: WeekRange): WeekEvent[] {
-    if (!isCourseActiveInWeek(course, range)) return [];
-
     const raw = course.syllabus_info?.time?.trim();
     if (!raw) return [];
 
@@ -100,7 +82,18 @@ function parseCourseTime(course: Course, range?: WeekRange): WeekEvent[] {
     }
     if (weekdays.size === 0) return [];
 
-    return Array.from(weekdays).map((wd) => ({
+    // A semester can start or end in the middle of the displayed week.
+    const first = parseDate(course.syllabus_info?.start_date);
+    const last = parseDate(course.syllabus_info?.end_date);
+    first?.setHours(0, 0, 0, 0);
+    last?.setHours(23, 59, 59, 999);
+    const meetings = Array.from(weekdays).filter(wd => {
+        if (!range) return true;
+        const day = new Date(range.weekStart);
+        day.setDate(day.getDate() + wd - 1);
+        return (!first || day >= first) && (!last || day <= last);
+    });
+    return meetings.map((wd) => ({
         courseId: course.id,
         courseTitle: course.title,
         weekday: wd as WeekEvent['weekday'],

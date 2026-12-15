@@ -7,7 +7,7 @@
  *     Shows an "unofficial channel" warning modal on first attempt.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle, XCircle, Loader2, Eye, EyeOff, ExternalLink, LogIn, LogOut } from 'lucide-react';
 import {
   getProvider,
@@ -17,6 +17,8 @@ import {
   LLMTestResult,
 } from '../services/llm';
 import type { ChatGPTOAuthProvider } from '../services/llm/providers/chatgpt-oauth';
+import LocalOpenAIForm from './LocalOpenAIForm';
+import { LOCAL_PROVIDER_ID, readLocalConnection } from '../services/llm/providers/local-openai';
 import UnofficialChannelWarning from './UnofficialChannelWarning';
 
 type ProviderState = {
@@ -90,7 +92,7 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
       return {
         descriptor: d,
         value: (field && keyStore.get(d.id, field)) || '',
-        saved: savedKey || savedOAuth,
+        saved: savedKey || savedOAuth || (d.id === LOCAL_PROVIDER_ID && !!readLocalConnection()),
         testing: false,
         signingIn: false,
         show: false,
@@ -114,16 +116,28 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
     const firstConfigured = all.find((d) => {
       const field = AUTH_FIELD_BY_PROVIDER[d.id];
       if (field && keyStore.has(d.id, field)) return true;
+      if (d.id === LOCAL_PROVIDER_ID && readLocalConnection()) return true;
       if (d.authType === 'oauth' && keyStore.has(d.id, 'accessToken')) return true;
       return false;
     });
     return firstConfigured?.id ?? all[0]?.id ?? '';
   });
   const [pendingOAuthProvider, setPendingOAuthProvider] = useState<string | null>(null);
+  const signingIn = useRef<ChatGPTOAuthProvider | null>(null);
+
+  useEffect(() => () => {
+    const pending = signingIn.current;
+    signingIn.current = null;
+    void pending?.cancelSignIn();
+  }, []);
 
   useEffect(() => {
-    setDefaultProviderId(selectedProviderId || null);
-  }, [selectedProviderId]);
+    // Opening a wizard card and going back must not change a saved default.
+    if (forceProviderId) return;
+    if (selectedProviderId !== LOCAL_PROVIDER_ID || readLocalConnection()) {
+      setDefaultProviderId(selectedProviderId || null);
+    }
+  }, [selectedProviderId, forceProviderId]);
 
   const updateState = (id: string, patch: Partial<ProviderState>) => {
     setStates((prev) => prev.map((s) => (s.descriptor.id === id ? { ...s, ...patch } : s)));
@@ -135,6 +149,11 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
     if (!field || !s) return;
     if (s.value.trim()) {
       keyStore.set(id, field, s.value.trim());
+      if (keyStore.get(id, field) !== s.value.trim()) {
+        updateState(id, { result: { ok: false, message: '無法儲存金鑰，請檢查本機儲存空間。' } });
+        return;
+      }
+      if (forceProviderId) setDefaultProviderId(id);
       updateState(id, { saved: true, result: undefined });
     } else {
       keyStore.clear(id, field);
@@ -172,7 +191,10 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
       if (typeof provider.signIn !== 'function') {
         throw new Error('Provider does not support OAuth sign-in');
       }
+      signingIn.current = provider;
       await provider.signIn();
+      if (signingIn.current !== provider) return;
+      if (forceProviderId) setDefaultProviderId(id);
       updateState(id, {
         signingIn: false,
         saved: true,
@@ -183,6 +205,8 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
         signingIn: false,
         result: { ok: false, message: String(err) },
       });
+    } finally {
+      signingIn.current = null;
     }
   };
 
@@ -248,7 +272,10 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
           </div>
         )}
 
-        {selected && (
+        {selected?.descriptor.id === LOCAL_PROVIDER_ID && (
+          <LocalOpenAIForm onChange={(saved) => updateState(LOCAL_PROVIDER_ID, { saved })} />
+        )}
+        {selected && selected.descriptor.id !== LOCAL_PROVIDER_ID && (
           <ProviderCard
             state={selected}
             help={HELP_LINKS[selected.descriptor.id]}

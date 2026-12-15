@@ -96,6 +96,7 @@ vi.mock('../../../services/toastService', () => ({
 
 // ─── imports (after mocks) ────────────────────────────────────────────
 import { PTranslate } from '../ProfilePanes';
+import { gemmaLaunchArgs, managedGemmaPort } from '../../../services/gemmaSidecar';
 
 interface GemmaSidecarStatus {
     binary_path: string | null;
@@ -129,6 +130,8 @@ function setupInvoke(opts: {
     status?: GemmaSidecarStatus | (() => GemmaSidecarStatus);
     statusError?: unknown;
     download?: () => Promise<string>;
+    startResult?: string;
+    ct2?: boolean;
 } = {}) {
     const statusFn = typeof opts.status === 'function'
         ? opts.status
@@ -141,6 +144,8 @@ function setupInvoke(opts: {
                 if (opts.statusError) throw opts.statusError;
                 return statusFn() as unknown as never;
             }
+            if (cmd === 'get_build_features') return { nmt_local: opts.ct2 ?? false } as never;
+            if (cmd === 'start_gemma_sidecar') return (opts.startResult ?? 'spawned') as never;
             if (cmd === 'download_gemma_model') {
                 return (await downloadFn()) as unknown as never;
             }
@@ -199,7 +204,78 @@ async function flush(times = 4) {
     }
 }
 
+describe('TranslateGemma launch and model selection', () => {
+    const files = (['4b', '12b', '27b'] as const).map(variant => ({
+        variant, label: variant.toUpperCase(), filename: `translategemma-${variant}.gguf`,
+        expected_size: 2_489_909_312, present: false, url: 'https://example.com/legacy-link',
+    }));
+    const status = { ...STATUS_MISSING, binary_path: 'llama-server.exe', variants: files };
+
+    it('offers a real download for the missing default 4B, even with legacy unavailable variant URLs', async () => {
+        const spy = setupInvoke({ status });
+        setupListen();
+        render(<PTranslate />);
+        await flush();
+        expect(screen.queryByText('translategemma-12b')).toBeNull();
+        expect(screen.queryByText('translategemma-27b')).toBeNull();
+        expect(screen.queryByText('使用中')).toBeNull();
+        expect(screen.getByRole('button', { name: '啟動' })).toBeDisabled();
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: '下載' })));
+        expect(spy).toHaveBeenCalledWith('download_gemma_model', { variant: '4b' });
+    });
+
+    it('uses an installed larger file and the explicitly saved local port, showing conflicts', async () => {
+        const spy = setupInvoke({
+            status: () => ({ ...status, variants: [files[0], { ...files[1], present: true, url: null }] }),
+            startResult: 'port_in_use',
+        });
+        render(<PTranslate />);
+        await flush();
+        expect(screen.getByText('translategemma-12b')).toBeInTheDocument();
+        expect(screen.getByText('已選擇')).toBeInTheDocument();
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: '啟動' })));
+        expect(spy).toHaveBeenCalledWith('start_gemma_sidecar', { modelPath: '/tmp/translategemma-12b.gguf', port: 8080 });
+        expect(screen.getByText(/連接埠已被其他程式使用/)).toBeInTheDocument();
+        expect(mockToast.success).not.toHaveBeenCalled();
+    });
+
+    it('selects the saved local GGUF and never starts a missing binary', () => {
+        const installed = { ...status, model_path: 'C:\\models\\default.gguf', variants: files.map(file => ({ ...file, present: true })) };
+        expect(gemmaLaunchArgs(installed, { gemma_variant: '27b' })).toEqual({
+            modelPath: 'C:\\models\\translategemma-27b.gguf', port: 17887,
+        });
+        expect(gemmaLaunchArgs(installed, { gemma_endpoint: 'http://localhost:62464/' })).toEqual({
+            modelPath: 'C:\\models\\translategemma-4b.gguf', port: 62464,
+        });
+        expect(gemmaLaunchArgs({ ...installed, binary_path: null })).toBeNull();
+        expect(gemmaLaunchArgs(status)).toBeNull();
+    });
+
+    it.each(['http://myhost:8080', 'https://localhost:9000', 'http://127.0.0.1:0',
+        'http://localhost:65536', 'http://localhost:1234/v1'])('does not launch a local service for %s', endpoint => {
+        expect(managedGemmaPort(endpoint)).toBeNull();
+    });
+});
+
 describe('PTranslate · S3g model download', () => {
+    it.each([false, true])('only offers CT2 in a supporting build (nmt_local=%s)', async ct2 => {
+        setupInvoke({ ct2 });
+        render(<PTranslate />);
+        await flush();
+        expect(!!screen.queryByRole('button', { name: '本地 CT2' })).toBe(ct2);
+        if (!ct2) expect(screen.getByText(/此版本未包含 CT2/)).toBeInTheDocument();
+    });
+
+    it('persists a single-language display mode independently of translation consent', async () => {
+        setupInvoke();
+        render(<PTranslate />);
+        await flush();
+        fireEvent.click(screen.getByRole('button', { name: '譯文' }));
+        expect(updateSettings).toHaveBeenCalledWith({
+            subtitle: expect.objectContaining({ display_mode: 'zh', font_size: 16 }),
+        });
+    });
+
     it('offers a translation opt-out without changing the chosen provider', async () => {
         setupInvoke();
         render(<PTranslate />);

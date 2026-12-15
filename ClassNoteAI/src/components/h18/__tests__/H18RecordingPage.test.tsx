@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { readFile } from '@tauri-apps/plugin-fs';
+import { makeAppSettings } from '../../../test/h18-fixtures';
 
 // ─── Module mocks (must be declared before importing component) ──
 const mockRecorderInstance = {
@@ -48,6 +49,7 @@ vi.mock('../../../services/audioRecorder', () => ({
 
 vi.mock('../../../services/transcriptionService', () => ({
     transcriptionService: {
+        detachSubtitleBridge: vi.fn(),
         setLectureId: vi.fn(),
         start: vi.fn(async () => undefined),
         stop: vi.fn(async () => undefined),
@@ -281,6 +283,28 @@ describe('H18RecordingPage — singleton state on mount', () => {
 });
 
 describe('H18RecordingPage — layout, materials and live captions', () => {
+    it.each(['en', 'zh', 'both', undefined] as const)(
+        'uses subtitle display mode %s and keeps untranslated speech visible',
+        async mode => {
+            const settings = makeAppSettings();
+            if (mode) settings.subtitle.display_mode = mode;
+            settings.subtitle.font_size = 20;
+            vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(mode ? settings : null);
+            recordingSessionService._setStateForTest({ status: 'recording', lectureId: 'L1', courseId: 'C1' });
+            subtitleService.addSegment({
+                id: 'a', roughText: 'English speech', displayText: 'English speech',
+                source: 'rough', startTime: 0, endTime: 100,
+            });
+            render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+            await flushAsync();
+            const source = screen.getByText('English speech');
+            if (mode) expect(source).toHaveStyle({ fontSize: '20px' });
+            act(() => subtitleService.updateSegment('a', { displayTranslation: '英語演說' }));
+            expect(screen.queryAllByText('English speech')).toHaveLength(mode === 'zh' ? 0 : 1);
+            expect(screen.queryAllByText('英語演說')).toHaveLength(mode === 'en' ? 0 : 1);
+        },
+    );
+
     it('uses subtitle focus on a blank first run and keeps notes and PDF import accessible', async () => {
         vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(null);
         render(<H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
