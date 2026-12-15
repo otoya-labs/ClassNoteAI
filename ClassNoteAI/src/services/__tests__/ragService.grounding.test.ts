@@ -175,7 +175,9 @@ it('does not cite examples as evidence for an exam date when no embeddings are a
 it('does not switch from a selected offline local provider to an available cloud service', async () => {
     keyStore.set('github-models', 'pat', 'fake-fixture-only');
     vi.mocked(http).mockRejectedValueOnce(new Error('offline'));
-    await expect(ragService.chat('Which exam date?', 'one')).rejects.toThrow('offline');
+    await expect(ragService.chat('Which exam date?', 'one')).rejects.toMatchObject({
+        kind: 'network', providerId: LOCAL_PROVIDER_ID, cause: expect.objectContaining({ message: 'offline' }),
+    });
     expect(vi.mocked(http).mock.calls.map(([url]) => url)).toEqual([local.endpoint + '/chat/completions']);
 });
 
