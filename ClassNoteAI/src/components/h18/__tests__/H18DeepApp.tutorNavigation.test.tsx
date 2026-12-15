@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { authService } from '../../../services/authService';
 import { storageService } from '../../../services/storageService';
+import * as platform from '../../../utils/platform';
 import H18DeepApp from '../H18DeepApp';
 
 vi.mock('../H18TopBar', () => ({
@@ -44,9 +45,12 @@ async function mount() {
 }
 
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
-const toggleDock = () => fireEvent.keyDown(window, { key: 'j', code: 'KeyJ', ctrlKey: true, metaKey: true });
+const toggleDock = () => fireEvent.keyDown(window, {
+    key: 'j', code: 'KeyJ', ctrlKey: platform.getPlatform() !== 'macos', metaKey: platform.getPlatform() === 'macos',
+});
 
-it('keeps the lecture, other course, and global dock distinct when expanding and returning', async () => {
+it.each(['macos', 'windows'] as const)('keeps lecture, course and global navigation distinct on %s', async os => {
+    vi.spyOn(platform, 'getPlatform').mockReturnValue(os);
     await mount();
     expect(screen.getByRole('button', { name: 'CS 101' }).textContent).toBe('101');
     expect(screen.getByRole('button', { name: 'CS 201' }).textContent).toBe('201');
