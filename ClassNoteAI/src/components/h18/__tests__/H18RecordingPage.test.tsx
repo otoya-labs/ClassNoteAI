@@ -324,13 +324,18 @@ describe('H18RecordingPage — layout, materials and live captions', () => {
         expect(storageService.saveLecture).toHaveBeenCalledWith(expect.objectContaining({
             id: 'L1', pdf_path: 'D:/Documents/lesson.pdf', duration: 72, audio_path: 'saved.wav',
         }));
+        const viewer = screen.getByText('PDF bytes 3');
         fireEvent.click(screen.getByRole('button', { name: '字幕專注' }));
         await flushAsync();
-        expect(screen.queryByText('PDF bytes 3')).toBeNull();
+        expect(viewer).not.toBeVisible();
+        expect(screen.getByText('PDF bytes 3')).toBe(viewer);
         expect(screen.getByRole('button', { name: 'lesson.pdf' })).toBeEnabled();
         expect(storageService.saveAppSettings).toHaveBeenCalledWith(expect.objectContaining({
             appearance: expect.objectContaining({ recordingLayout: 'B' }),
         }));
+        fireEvent.click(screen.getByRole('button', { name: '雙欄' }));
+        await flushAsync();
+        expect(viewer).toBeVisible();
     });
 
     it('does not save a lecture snapshot if a stop begins with the picker open', async () => {

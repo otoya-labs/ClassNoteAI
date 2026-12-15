@@ -343,6 +343,7 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
   // 處理鍵盤快捷鍵
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (containerRef.current?.closest('[hidden]')) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
