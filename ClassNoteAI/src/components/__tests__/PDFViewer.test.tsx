@@ -36,11 +36,13 @@ vi.mock('pdfjs-dist', () => ({
 }));
 
 let report: (entries: { target: HTMLCanvasElement; intersectionRatio: number; isIntersecting: boolean }[]) => void;
+const observed = new Set<Element>();
 beforeEach(() => {
+    observed.clear();
     vi.stubGlobal('IntersectionObserver', class {
         constructor(callback: typeof report) { report = callback; }
-        observe() {}
-        disconnect() {}
+        observe(target: Element) { observed.add(target); }
+        disconnect() { observed.clear(); }
     });
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
     vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(768);
@@ -63,6 +65,11 @@ describe('PDFViewer (smoke)', () => {
         );
         await screen.findByText('第 1 頁 / 共 2 頁');
         const [first, second] = Array.from(container.querySelectorAll('canvas'));
+        // React can paint the page count before its passive effect subscribes.
+        await waitFor(() => {
+            expect(observed.has(first)).toBe(true);
+            expect(observed.has(second)).toBe(true);
+        });
         act(() => report([
             { target: first, intersectionRatio: 1, isIntersecting: true },
             { target: second, intersectionRatio: 0.16, isIntersecting: true },
