@@ -70,7 +70,11 @@ import s from './H18DeepApp.module.css';
 
 // (Placeholder helper removed in P6.9 — every nav target now has a real component)
 
-export default function H18DeepApp() {
+export interface H18DeepAppProps {
+    onRequestClose?: () => void;
+}
+
+export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
     const [activeNav, setActiveNav] = useState<H18ActiveNav>('home');
     const [overlayNav, setOverlayNav] = useState<H18OverlayNav>(null);
     const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -249,16 +253,11 @@ export default function H18DeepApp() {
     }, [recomputeVirtual]);
 
     // ─── active recording detection (TopBar 中央 island) ─────────────
-    // S1.3 — subscribe to recordingSessionService instead of polling
-    // listLectures every 30 s. The singleton is the authoritative source
-    // while a session is live; we keep one slow safety-net DB probe
-    // (90 s) for recovery on launch / external writes / multi-tab edge
-    // cases — but it only fires while the singleton is idle so we don't
-    // fight the in-memory state.
+    // A database row can outlive a crash. App's recovery prompt owns those
+    // rows. Only the live recorder may display a running timer here.
     const [activeRecLecture, setActiveRecLecture] = useState<{
         lectureId: string;
         courseId: string;
-        startedAtMs: number;
     } | null>(null);
     const [recElapsedSec, setRecElapsedSec] = useState(0);
 
@@ -274,7 +273,6 @@ export default function H18DeepApp() {
             if (live && next.lectureId && next.courseId) {
                 const courseId = next.courseId;
                 const lectureId = next.lectureId;
-                const startedAtMs = next.sessionStartMs ?? Date.now();
                 setActiveRecLecture((cur) => {
                     if (
                         cur &&
@@ -283,7 +281,7 @@ export default function H18DeepApp() {
                     ) {
                         return cur;
                     }
-                    return { lectureId, courseId, startedAtMs };
+                    return { lectureId, courseId };
                 });
                 setRecElapsedSec(Math.max(0, Math.floor(next.elapsed)));
             } else {
@@ -297,65 +295,6 @@ export default function H18DeepApp() {
         const unsub = recordingSessionService.subscribe(apply);
         return unsub;
     }, []);
-
-    // Recovery probe — finds a lecture row left in status='recording'
-    // from a previous app session (e.g. crash). Runs once at mount, and
-    // then every 90 s as a safety-net while the singleton is idle.
-    useEffect(() => {
-        let cancelled = false;
-        const probe = async () => {
-            // Don't fight the singleton — if a session is live, the
-            // subscription above already owns activeRecLecture.
-            if (recordingSessionService.getState().status !== 'idle') return;
-            try {
-                const all = await storageService.listLectures();
-                const rec = all.find((l) => l.status === 'recording');
-                if (cancelled) return;
-                if (rec) {
-                    setActiveRecLecture((cur) => {
-                        if (cur && cur.lectureId === rec.id) return cur;
-                        return {
-                            lectureId: rec.id,
-                            courseId: rec.course_id,
-                            startedAtMs: new Date(
-                                rec.updated_at || rec.created_at,
-                            ).getTime(),
-                        };
-                    });
-                }
-            } catch {
-                /* swallow */
-            }
-        };
-        void probe();
-        const id = setInterval(probe, 90_000);
-        return () => {
-            cancelled = true;
-            clearInterval(id);
-        };
-    }, []);
-
-    // Wall-clock tick for the recovered-from-DB case only. The singleton
-    // pushes elapsed updates on its own; we just need this for the rare
-    // case where a stale 'recording' lecture exists in the DB but no
-    // singleton session is live.
-    useEffect(() => {
-        if (!activeRecLecture) return;
-        if (recordingSessionService.getState().status !== 'idle') return;
-        const tick = () => {
-            setRecElapsedSec(
-                Math.max(
-                    0,
-                    Math.floor(
-                        (Date.now() - activeRecLecture.startedAtMs) / 1000,
-                    ),
-                ),
-            );
-        };
-        tick();
-        const id = setInterval(tick, 1000);
-        return () => clearInterval(id);
-    }, [activeRecLecture]);
 
     // Compute "L#" — 1-based index of the active recording within its
     // course's lecture list (sorted by created_at ASC). Re-loads when
@@ -511,14 +450,14 @@ export default function H18DeepApp() {
                     return l.date.slice(0, 10) === targetDayKey;
                 });
                 if (sameDay) {
-                    // Yes → open existing, No → create blank.
-                    const openExisting = await confirmService.ask({
+                    const choice = await confirmService.choose({
                         title: '已有一堂課',
-                        message: `課堂「${sameDay.title}」(${sameDay.status === 'completed' ? '已完成' : sameDay.status === 'recording' ? '錄音中' : '待錄音'}) 已存在。\n\n要開啟這堂繼續，還是另外新增一堂空白課堂？`,
+                        message: `當天已有「${sameDay.title}」。要開啟這堂課，還是另外新增一堂空白課堂？`,
                         confirmLabel: '開啟現有的',
-                        cancelLabel: '新增空白',
+                        alternativeLabel: '新增空白',
                     });
-                    if (openExisting) {
+                    if (choice === 'cancel') return;
+                    if (choice === 'confirm') {
                         setSelectedCourseId(courseId);
                         setActiveNav(`review:${courseId}:${sameDay.id}`);
                         return;
@@ -538,7 +477,7 @@ export default function H18DeepApp() {
                     // rail / quick-record falls through to `new Date()`.
                     date: targetIso,
                     duration: 0,
-                    status: 'recording',
+                    status: 'draft',
                     created_at: now,
                     updated_at: now,
                 });
@@ -940,6 +879,7 @@ export default function H18DeepApp() {
         <div className={s.root}>
             <H18TopBar
                 showWindowControls
+                onRequestClose={onRequestClose}
                 onOpenSearch={() => setOverlayNav('search')}
                 effectiveTheme={theme}
                 onToggleTheme={() => void toggleTheme()}

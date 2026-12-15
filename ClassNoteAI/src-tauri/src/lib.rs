@@ -1474,13 +1474,81 @@ async fn update_lecture_status(
     Ok(())
 }
 
+fn newest_lecture_wav(
+    dir: &std::path::Path,
+    lecture_id: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let prefix = format!("lecture_{}_", lecture_id);
+    let mut newest = None;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) || !name.ends_with(".wav") {
+            continue;
+        }
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        if meta.is_file() {
+            let modified = meta.modified().map_err(|e| e.to_string())?;
+            if newest.as_ref().map_or(true, |(time, _)| modified > *time) {
+                newest = Some((modified, entry.path()));
+            }
+        }
+    }
+    Ok(newest.map(|(_, path)| path))
+}
+
+#[derive(serde::Serialize)]
+struct FinalizedWav {
+    path: String,
+    duration_seconds: f64,
+    bytes: u64,
+    sample_rate: u32,
+    channels: u16,
+}
+
+#[derive(serde::Serialize)]
+struct InterruptedLecture {
+    #[serde(flatten)]
+    lecture: storage::Lecture,
+    finalized_wav: Option<FinalizedWav>,
+}
+
+// A crash can leave a finished WAV after PCM removal but before the SQLite
+// commit. Read the header only. The user decides whether to attach the file.
+fn scan_finalized_wav(
+    dir: &std::path::Path,
+    lecture_id: &str,
+) -> Result<Option<FinalizedWav>, String> {
+    let Some(path) = newest_lecture_wav(dir, lecture_id)? else {
+        return Ok(None);
+    };
+    let wav = hound::WavReader::open(&path).map_err(|e| e.to_string())?;
+    let spec = wav.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 || wav.duration() == 0 {
+        return Err("錄音檔格式不完整，已保留原檔".into());
+    }
+    Ok(Some(FinalizedWav {
+        path: path.to_string_lossy().into_owned(),
+        duration_seconds: f64::from(wav.duration()) / f64::from(spec.sample_rate),
+        bytes: path.metadata().map_err(|e| e.to_string())?.len(),
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+    }))
+}
+
 /// List lectures still marked 'recording' — crash-recovery boot entry point.
 /// Returned rows should be cross-referenced with `find_orphaned_recordings`
 /// (the on-disk side) to decide whether audio is recoverable.
 #[tauri::command]
 async fn list_orphaned_recording_lectures(
     user_id: Option<String>,
-) -> Result<Vec<storage::Lecture>, String> {
+) -> Result<Vec<InterruptedLecture>, String> {
     let manager = storage::get_db_manager()
         .await
         .map_err(|e| format!("數據庫未初始化: {}", e))?;
@@ -1490,8 +1558,26 @@ async fn list_orphaned_recording_lectures(
         .map_err(|e| format!("數據庫連接失敗: {}", e))?;
 
     let user = user_id.unwrap_or_else(|| "default_user".to_string());
-    db.list_orphaned_recording_lectures(&user)
-        .map_err(|e| format!("查詢 orphan lectures 失敗: {}", e))
+    let rows = db
+        .list_orphaned_recording_lectures(&user)
+        .map_err(|e| format!("查詢中斷錄音失敗: {}", e))?;
+    let dir = paths::get_audio_dir().map_err(|e| e.to_string())?;
+    let pending = paths::get_in_progress_audio_dir().map_err(|e| e.to_string())?;
+    rows.into_iter()
+        .map(|lecture| {
+            // Never pick a previous attempt over the current recording.
+            let pcm = pending.join(format!("{}.pcm", lecture.id));
+            let finalized_wav = if pcm.try_exists().map_err(|e| e.to_string())? {
+                None
+            } else {
+                scan_finalized_wav(&dir, &lecture.id)?
+            };
+            Ok(InterruptedLecture {
+                lecture,
+                finalized_wav,
+            })
+        })
+        .collect()
 }
 
 /// 保存字幕
@@ -3480,6 +3566,10 @@ async fn try_recover_audio_path(lecture_id: String) -> Result<Option<String>, St
     let audio_dir = paths::get_audio_dir().map_err(|e| format!("Path Error: {}", e))?;
 
     if let Some(ref lecture) = lecture_opt {
+        // Automatic playback repair must never consume a pending recording.
+        if lecture.status == "recording" {
+            return Ok(None);
+        }
         if let Some(ref path) = lecture.audio_path {
             if stored_audio_path_is_usable(&audio_dir, path) {
                 return Ok(Some(path.clone()));
@@ -3495,38 +3585,7 @@ async fn try_recover_audio_path(lecture_id: String) -> Result<Option<String>, St
         return Ok(None);
     }
 
-    // Step 2: scan audio_dir for matching .wav files, pick the newest.
-    let mut recovered_path: Option<std::path::PathBuf> = None;
-    if audio_dir.exists() {
-        let prefix = format!("lecture_{}_", lecture_id);
-        let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&audio_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let name = match path.file_name().and_then(|n| n.to_str()) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                if !(name.starts_with(&prefix) && name.ends_with(".wav")) {
-                    continue;
-                }
-                // Prefer the newest re-recording over an older one. An
-                // older loop did `break` on the first match, so a user
-                // who re-recorded on the same lecture could silently end
-                // up playing the PREVIOUS attempt.
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                candidates.push((path, mtime));
-            }
-        }
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
-        recovered_path = candidates.into_iter().next().map(|(p, _)| p);
-    }
+    let mut recovered_path = newest_lecture_wav(&audio_dir, &lecture_id)?;
 
     // Step 3: if no .wav was found, check for an orphaned .pcm in the
     // in-progress dir and finalize it. The Stop-handler failure path
@@ -3567,10 +3626,10 @@ async fn try_recover_audio_path(lecture_id: String) -> Result<Option<String>, St
         println!("[Recovery] 找到丟失的音頻文件: {}", stored_path);
 
         if let Some(mut lecture) = db.get_lecture(&lecture_id).unwrap_or(None) {
-            lecture.audio_path = Some(stored_path.clone());
             if lecture.status == "recording" {
-                lecture.status = "completed".to_string();
+                return Ok(None);
             }
+            lecture.audio_path = Some(stored_path.clone());
             let user_id = if let Some(course) = db.get_course(&lecture.course_id).unwrap_or(None) {
                 course.user_id
             } else {
@@ -4145,6 +4204,33 @@ mod tests {
     use super::{resolve_stored_audio_path, stored_audio_path_is_usable, to_stored_audio_path};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn recovery_detects_finalized_audio_only_for_the_matching_lecture() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lecture_demo_100.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..24000 {
+            writer.write_sample(1_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert!(super::scan_finalized_wav(dir.path(), "dem")
+            .unwrap()
+            .is_none());
+        let found = super::scan_finalized_wav(dir.path(), "demo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.duration_seconds, 1.5);
+        assert_eq!(found.path, path.to_string_lossy());
+        fs::write(path, b"broken").unwrap();
+        assert!(super::scan_finalized_wav(dir.path(), "demo").is_err());
+    }
 
     #[test]
     fn stored_audio_path_is_usable_accepts_relative_paths_under_audio_dir() {

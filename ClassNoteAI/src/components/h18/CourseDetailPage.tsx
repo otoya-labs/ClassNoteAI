@@ -63,15 +63,17 @@ function shortDateLabel(iso?: string): string {
 
 function formatDuration(seconds?: number): string {
     if (!seconds || seconds < 1) return '—';
-    const m = Math.floor(seconds / 60);
-    return `${m}m`;
+    const whole = Math.round(seconds);
+    const m = Math.floor(whole / 60);
+    const s = whole % 60;
+    if (!m) return `${s}s`;
+    return s ? `${m}m ${s}s` : `${m}m`;
 }
 
 function totalRecorded(lectures: Lecture[]): string {
-    const totalMin = Math.floor(
-        lectures.reduce((acc, l) => acc + (l.duration || 0), 0) / 60,
-    );
-    if (totalMin < 60) return `${totalMin}m`;
+    const seconds = lectures.reduce((acc, l) => acc + (l.duration || 0), 0);
+    const totalMin = Math.floor(seconds / 60);
+    if (totalMin < 60) return seconds ? formatDuration(seconds) : '0s';
     return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
 }
 
@@ -241,6 +243,7 @@ export default function CourseDetailPage({
         [lectures],
     );
 
+    const drafts = sortedLectures.filter((l) => l.status === 'draft');
     const completedCount = sortedLectures.filter((l) => l.status === 'completed').length;
     const inProgress = sortedLectures.find((l) => l.status === 'recording') ?? null;
 
@@ -505,10 +508,6 @@ export default function CourseDetailPage({
                                 <b className={s.heroStatNum}>{progressPct}%</b> 進度
                             </div>
                         )}
-                        <div className={s.heroStat}>
-                            <b className={s.heroStatNum}>—</b>{' '}
-                            <span style={{ opacity: 0.6 }}>成績待接</span>
-                        </div>
                     </div>
                 </div>
 
@@ -571,7 +570,27 @@ export default function CourseDetailPage({
                         </div>
                     </div>
 
-                    {sortedLectures.length > 0 && (
+                    {drafts.length > 0 && (
+                        <>
+                            <div className={s.lecturesGroupHead}>待錄音 · {drafts.length}</div>
+                            <div className={s.lecturesGroup}>
+                                {drafts.map((lec) => (
+                                    <button
+                                        type="button"
+                                        key={lec.id}
+                                        className={s.lectureRow}
+                                        onClick={() => onSelectLecture(lec.id)}
+                                        onContextMenu={(e) => handleContextMenu(e, lec)}
+                                    >
+                                        <span className={s.lectureRowTitle}>{lec.title}</span>
+                                        <span className={s.lectureMeta}>{shortDateLabel(lec.date)} · 待錄音</span>
+                                    </button>
+                                ))}
+                            </div>
+                        </>
+                    )}
+
+                    {completedCount > 0 && (
                         <>
                             <div className={s.lecturesGroupHead}>
                                 ● 已完成 · {completedCount}

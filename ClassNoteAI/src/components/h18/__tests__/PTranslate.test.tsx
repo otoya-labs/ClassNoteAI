@@ -25,6 +25,7 @@ import * as tauriEvent from '@tauri-apps/api/event';
 
 // useAppSettings — return stable settings so PTranslate doesn't await
 // storageService.
+const updateSettings = vi.hoisted(() => vi.fn());
 vi.mock('../useAppSettings', () => ({
     useAppSettings: () => ({
         settings: {
@@ -44,7 +45,7 @@ vi.mock('../useAppSettings', () => ({
             },
         },
         loading: false,
-        update: vi.fn(),
+        update: updateSettings,
         reload: vi.fn(),
     }),
 }));
@@ -199,6 +200,17 @@ async function flush(times = 4) {
 }
 
 describe('PTranslate · S3g model download', () => {
+    it('offers a translation opt-out without changing the chosen provider', async () => {
+        setupInvoke();
+        render(<PTranslate />);
+        await flush();
+        expect(screen.getByText(/字幕文字會傳送至 Google/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '自動翻譯字幕' }));
+        expect(updateSettings).toHaveBeenCalledWith({
+            translation: expect.objectContaining({ enabled: false, provider: 'gemma' }),
+        });
+    });
+
     // cp75.10: legacy STATUS_* doesn't carry per-variant info → exercises
     // the legacy single-card fallback path. The card surfaces "下載" /
     // "切換" / "使用中" labels via ModelCard rather than the old

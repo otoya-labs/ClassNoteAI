@@ -55,7 +55,7 @@ pub fn get_translation_model_configs() -> Vec<ModelConfig> {
             name: "m2m100-418M-ct2-int8".to_string(),
             display_name: "M2M100 (多語言翻譯, int8)".to_string(),
             model_type: ModelType::Translation,
-            download_url: "https://github.com/sklonely/ClassNoteAI/releases/download/v0.1.2-models/m2m100-418M-ct2-int8.zip".to_string(),
+            download_url: super::M2M100_MODEL_URL.to_string(),
             expected_size_mb: 440,
             check_file: "model.bin".to_string(),
         },

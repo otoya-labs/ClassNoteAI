@@ -114,7 +114,7 @@ describe('buildGithubIssueUrl', () => {
     it('returns a valid github issues/new URL with the snippet body-encoded', () => {
         const url = buildGithubIssueUrl('error: something broke', '0.6.0-alpha.10');
         expect(url).toMatch(
-            /^https:\/\/github\.com\/sklonely\/ClassNoteAI\/issues\/new\?/,
+            /^https:\/\/github\.com\/otoya-labs\/ClassNoteAI\/issues\/new\?/,
         );
 
         const params = new URLSearchParams(url.split('?')[1]);

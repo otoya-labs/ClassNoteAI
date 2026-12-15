@@ -1,10 +1,5 @@
-/**
- * Requirements Detection Module
- *
- * Handles detection of all system and application requirements:
- * - System: Homebrew, CMake, FFmpeg
- * - Models: Whisper, CTranslate2 translation model
- */
+//! First-run checks for the OS, disk space and local models.
+use crate::asr::parakeet_model::{self, Variant};
 use crate::utils::command::no_window;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -14,7 +9,7 @@ use std::path::Path;
 pub enum RequirementCategory {
     /// System-level dependencies (Homebrew, CMake)
     System,
-    /// AI/ML models (Whisper, Translation)
+    /// Local speech recognition and embedding models
     Model,
     /// Runtime dependencies
     Runtime,
@@ -355,48 +350,9 @@ pub async fn check_all_requirements() -> Result<Vec<Requirement>, String> {
         install_source: None,
     });
 
-    // NOTE: Removed system dependencies (Homebrew, CMake, FFmpeg)
-    // These are only needed at development/compile time, not for end users.
-    // The app is self-contained after packaging - whisper-rs and ct2rs
-    // statically link their native dependencies.
-
-    // Model requirements - check multiple possible whisper models
-    // 使用統一路徑: {app_data}/models/whisper/
-    let whisper_dir = crate::paths::get_whisper_models_dir()?;
-    let whisper_status = check_whisper_model(&whisper_dir);
-    println!("[Setup] Whisper model status: {:?}", whisper_status);
-
-    requirements.push(Requirement {
-        id: "whisper_model".to_string(),
-        name: "Whisper 語音識別模型".to_string(),
-        description: "用於語音轉錄的 AI 模型".to_string(),
-        category: RequirementCategory::Model,
-        status: whisper_status,
-        is_optional: false,
-        install_size_mb: 150,
-        install_source: Some(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin".to_string(),
-        ),
-    });
-
-    // Translation model - M2M100 for multilingual translation
-    // 使用統一路徑: {app_data}/models/translation/
-    let translation_dir = crate::paths::get_translation_models_dir()?;
-    let translation_path = translation_dir.join("m2m100-418M-ct2-int8");
-    let translation_status =
-        check_model(&translation_path, &["model.bin", "shared_vocabulary.json"]);
-    println!("[Setup] Translation model status: {:?}", translation_status);
-
-    requirements.push(Requirement {
-        id: "translation_model".to_string(),
-        name: "M2M100 翻譯模型".to_string(),
-        description: "多語言翻譯模型 (CTranslate2 格式, ~440MB)".to_string(),
-        category: RequirementCategory::Model,
-        status: translation_status,
-        is_optional: false, // Required for translation feature
-        install_size_mb: 440,
-        install_source: Some("https://github.com/sklonely/ClassNoteAI/releases/download/v0.1.2-models/m2m100-418M-ct2-int8.zip".to_string()),
-    });
+    // Use the same file and size checks as asr_start_session. Existing
+    // FP32 installations already support recording without an INT8 download.
+    requirements.push(asr_requirement(parakeet_model::first_present()));
 
     // Embedding model - BAAI/bge-small-en-v1.5 (standard BERT, Candle-compatible).
     // v0.5.2: replaced nomic-embed-text-v1, which uses the NomicBert architecture
@@ -414,45 +370,58 @@ pub async fn check_all_requirements() -> Result<Vec<Requirement>, String> {
     requirements.push(Requirement {
         id: "embedding_model".to_string(),
         name: "BGE-small-en Embedding 模型".to_string(),
-        description: "文本嵌入模型，用於 RAG 檢索與 PDF 對齊 (~33MB，標準 BERT)".to_string(),
+        description: "用於 RAG 檢索與 PDF 對齊".to_string(),
         category: RequirementCategory::Model,
         status: embedding_status,
         is_optional: true, // Optional - PDF alignment feature
-        install_size_mb: 33,
+        install_size_mb: 128,
         install_source: Some("https://huggingface.co/BAAI/bge-small-en-v1.5".to_string()),
     });
 
     Ok(requirements)
 }
 
-/// Check if any Whisper model exists
-fn check_whisper_model(models_dir: &Path) -> RequirementStatus {
-    // List of possible whisper model files (check any of them)
-    let possible_models = [
-        "ggml-base.bin",
-        "ggml-small.bin",
-        "ggml-medium.bin",
-        "ggml-large.bin",
-        "ggml-tiny.bin",
-        "ggml-small-q5.bin",
-        "ggml-medium-q5.bin",
-    ];
+pub(super) const ASR_MODEL_ID: &str = "nemotron_model";
 
-    for model in &possible_models {
-        let model_path = models_dir.join(model);
-        if model_path.exists() {
-            println!("[Setup] Found Whisper model: {:?}", model_path);
-            return RequirementStatus::Installed;
-        }
+fn asr_requirement(installed: Option<Variant>) -> Requirement {
+    let variant = installed.unwrap_or(Variant::Int8);
+    Requirement {
+        id: ASR_MODEL_ID.to_string(),
+        name: format!("Nemotron 英語轉錄模型 ({})", variant.label().to_uppercase()),
+        description: "用於本機錄音及即時英文字幕".to_string(),
+        category: RequirementCategory::Model,
+        status: if installed.is_some() {
+            RequirementStatus::Installed
+        } else {
+            RequirementStatus::NotInstalled
+        },
+        is_optional: false,
+        install_size_mb: parakeet_model::total_size(variant).div_ceil(1024 * 1024),
+        install_source: Some(variant.base_url().to_string()),
     }
-
-    println!("[Setup] No Whisper model found in {:?}", models_dir);
-    RequirementStatus::NotInstalled
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_requires_int8_unless_a_complete_variant_exists() {
+        let missing = asr_requirement(None);
+        assert_eq!(missing.id, ASR_MODEL_ID);
+        assert!(!missing.is_optional);
+        assert!(matches!(missing.status, RequirementStatus::NotInstalled));
+        assert_eq!(
+            missing.install_source.as_deref(),
+            Some(Variant::Int8.base_url())
+        );
+        assert_eq!(missing.install_size_mb, 851);
+        for variant in Variant::all() {
+            let req = asr_requirement(Some(*variant));
+            assert!(matches!(req.status, RequirementStatus::Installed));
+            assert_eq!(req.install_source.as_deref(), Some(variant.base_url()));
+        }
+    }
 
     #[test]
     fn test_check_disk_space() {

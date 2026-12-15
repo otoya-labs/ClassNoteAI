@@ -19,13 +19,14 @@
  *  - 概念圖 list — 同上
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSanitize from 'rehype-sanitize';
 import { storageService } from '../../services/storageService';
+import { resolveActiveProvider } from '../../services/llm/registry';
 import { resolveOrRecoverAudioPath } from '../../services/audioPathService';
 import type {
     Course,
@@ -71,6 +72,12 @@ export interface H18ReviewPageProps {
 type Lang = 'zh' | 'en' | 'both';
 type Group = 'para' | 'sent';
 type Tab = 'notes' | 'summary' | 'qa';
+
+function openCloudSettings() {
+    window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
+        detail: { target: { kind: 'profile', tab: 'cloud' } },
+    }));
+}
 
 function fmtTime(sec: number): string {
     if (!isFinite(sec) || sec < 0) return '00:00';
@@ -122,11 +129,23 @@ export default function H18ReviewPage({
     const [notesSavedAt, setNotesSavedAt] = useState<number | null>(null);
     const [notesDirty, setNotesDirty] = useState(false);
     const notesSaveTimerRef = useRef<number | null>(null);
+    const pendingNotesRef = useRef<string | null>(null);
 
     const [examMarks, setExamMarks] = useState<ExamMark[]>(() =>
         getExamMarks(lectureId),
     );
-    const [summarizeError, setSummarizeError] = useState<string | null>(null);
+    const [hasProvider, setHasProvider] = useState<boolean | null>(null);
+    useEffect(() => {
+        let cancelled = false;
+        // The registry only checks saved credentials. Reviewing local notes
+        // must never make an inference request or require a network connection.
+        void resolveActiveProvider().then((provider) => {
+            if (!cancelled) setHasProvider(!!provider);
+        }).catch(() => {
+            if (!cancelled) setHasProvider(false);
+        });
+        return () => { cancelled = true; };
+    }, [lectureId]);
 
     // Phase 7 Sprint 2 (S2.4) — subscribe to taskTracker for the
     // streaming summary task that may have been kicked off by the stop
@@ -185,7 +204,7 @@ export default function H18ReviewPage({
     const [audioSrc, setAudioSrc] = useState<string | null>(null);
     const [audioErr, setAudioErr] = useState<string | null>(null);
     const [currentSec, setCurrentSec] = useState(0);
-    const [seekTo, setSeekTo] = useState<number | null>(null);
+    const [seekTo, setSeekTo] = useState<{ seconds: number } | null>(null);
     const [autoFollow, setAutoFollow] = useState(true);
     const [activeSubId, setActiveSubId] = useState<string | null>(null);
 
@@ -361,12 +380,28 @@ export default function H18ReviewPage({
         };
     }, [lecture]);
 
+    const persistPendingNotes = useCallback(() => {
+        if (notesSaveTimerRef.current !== null) {
+            window.clearTimeout(notesSaveTimerRef.current);
+            notesSaveTimerRef.current = null;
+        }
+        if (pendingNotesRef.current === null) return false;
+        saveUserNotes(lectureId, pendingNotesRef.current);
+        pendingNotesRef.current = null;
+        return true;
+    }, [lectureId]);
+
     // Load user notes (free-form) for this lecture + sync with floating
     // notes window edits made on the recording page.
     useEffect(() => {
         const cur = loadUserNotes(lectureId);
+        setTab('notes');
+        setAudioOpen(false);
+        setSeekTo(null);
+        setCurrentSec(0);
+        setEditingNotes(false);
         setNotesDraft(cur);
-        setNotesSavedAt(cur.length > 0 ? Date.now() : null);
+        setNotesSavedAt(null);
         setNotesDirty(false);
         const off = subscribeUserNotes(lectureId, () => {
             const next = loadUserNotes(lectureId);
@@ -374,45 +409,33 @@ export default function H18ReviewPage({
         });
         return () => {
             off();
-            // best-effort flush of any pending save when navigating away
-            if (notesSaveTimerRef.current) {
-                window.clearTimeout(notesSaveTimerRef.current);
-                notesSaveTimerRef.current = null;
-            }
+            // Unmounting on a shortcut or navigation may skip textarea blur.
+            persistPendingNotes();
         };
-    }, [lectureId]);
+    }, [lectureId, persistPendingNotes]);
+
+    const flushNotesSave = () => {
+        if (persistPendingNotes()) {
+            setNotesSavedAt(Date.now());
+            setNotesDirty(false);
+        }
+    };
 
     const handleNotesChange = (next: string) => {
         setNotesDraft(next);
         setNotesDirty(true);
-        if (notesSaveTimerRef.current) {
+        pendingNotesRef.current = next;
+        if (notesSaveTimerRef.current !== null) {
             window.clearTimeout(notesSaveTimerRef.current);
         }
-        notesSaveTimerRef.current = window.setTimeout(() => {
-            saveUserNotes(lectureId, next);
-            setNotesSavedAt(Date.now());
-            setNotesDirty(false);
-        }, 500);
-    };
-
-    const flushNotesSave = () => {
-        if (notesSaveTimerRef.current) {
-            window.clearTimeout(notesSaveTimerRef.current);
-            notesSaveTimerRef.current = null;
-        }
-        if (notesDirty) {
-            saveUserNotes(lectureId, notesDraft);
-            setNotesSavedAt(Date.now());
-            setNotesDirty(false);
-        }
+        notesSaveTimerRef.current = window.setTimeout(flushNotesSave, 500);
     };
 
     // cp75.31 — granular regenerate. Defaults to ['all'] for retry path.
     const handleRegenerateSummary = (
         targets: RegenerateTarget[] = ['all'],
     ) => {
-        if (subs.length === 0) return;
-        setSummarizeError(null);
+        if (!hasProvider || subs.length === 0) return;
         taskTrackerService.getActive().forEach((t) => {
             if (t.kind === 'summarize' && t.lectureId === lectureId) {
                 taskTrackerService.cancel(t.id);
@@ -440,8 +463,7 @@ export default function H18ReviewPage({
     // Cancels the existing failed task (so the tasks tray drops it) and
     // starts a fresh summarize task using the same inline runner.
     const handleRetrySummary = () => {
-        if (!summaryTask) return;
-        setSummarizeError(null);
+        if (!hasProvider || !summaryTask) return;
         taskTrackerService.cancel(summaryTask.id);
         const newTaskId = taskTrackerService.start({
             kind: 'summarize',
@@ -466,7 +488,7 @@ export default function H18ReviewPage({
         });
         // Also kick a fresh summarize task — that's the most user-visible
         // missing piece.
-        if (subs.length > 0) {
+        if (hasProvider && subs.length > 0) {
             const newTaskId = taskTrackerService.start({
                 kind: 'summarize',
                 label: '重試摘要',
@@ -515,17 +537,7 @@ export default function H18ReviewPage({
     };
 
     const handleSeedFromAi = () => {
-        if (!note) return;
-        const md = renderNoteAsMarkdown(note);
-        setNotesDraft(md);
-        setNotesDirty(true);
-        // also kick the debounced save so it lands within 500ms
-        if (notesSaveTimerRef.current) window.clearTimeout(notesSaveTimerRef.current);
-        notesSaveTimerRef.current = window.setTimeout(() => {
-            saveUserNotes(lectureId, md);
-            setNotesSavedAt(Date.now());
-            setNotesDirty(false);
-        }, 500);
+        if (note) handleNotesChange(renderNoteAsMarkdown(note));
     };
 
     const paragraphs = useMemo(
@@ -580,8 +592,8 @@ export default function H18ReviewPage({
         );
     }
 
-    // P6.5: status='recording' 的 lecture 走 H18RecordingPage chrome wrap
-    if (lecture.status === 'recording') {
+    // Drafts use the recording controls without starting the microphone.
+    if (lecture.status === 'draft' || lecture.status === 'recording') {
         return (
             <H18RecordingPage
                 courseId={courseId}
@@ -597,7 +609,8 @@ export default function H18ReviewPage({
     const examCount = (note?.qa_records?.length ?? 0) + examMarks.length;
 
     const startSeek = (sec: number) => {
-        setSeekTo(sec);
+        // Each click is a new request, including replaying the same mark.
+        setSeekTo({ seconds: sec });
         // open audio bar if user wants to hear it
         if (audioSrc && !audioOpen) setAudioOpen(true);
     };
@@ -614,6 +627,7 @@ export default function H18ReviewPage({
     // Phase 7 S2.4 — derived from the live summarize task entry.
     const summaryTaskRunning =
         summaryTask?.status === 'running' || summaryTask?.status === 'queued';
+    const showSummaryError = hasProvider && summaryTask?.status === 'failed';
     const summaryProgressPct = Math.max(
         0,
         Math.min(100, Math.round((summaryTask?.progress ?? 0) * 100)),
@@ -755,13 +769,23 @@ export default function H18ReviewPage({
                               ? '▶ 回放錄音'
                               : '✗ 無音訊'}
                     </button>
-                    {/* cp75.31 — top-level regenerate split-button. */}
-                    <RegenerateMenu
-                        onRegenerate={handleRegenerateSummary}
-                        disabled={subs.length === 0}
-                        running={summaryTaskRunning}
-                        hasExistingSummary={!!note?.summary}
-                    />
+                    {hasProvider === false && subs.length > 0 ? (
+                        <button
+                            type="button"
+                            onClick={openCloudSettings}
+                            className={s.cloudSetup}
+                            title="選擇用來整理逐字稿的雲端 AI 服務"
+                        >
+                            ✦ 設定雲端 AI
+                        </button>
+                    ) : (
+                        <RegenerateMenu
+                            onRegenerate={handleRegenerateSummary}
+                            disabled={!hasProvider || subs.length === 0}
+                            running={summaryTaskRunning}
+                            hasExistingSummary={!!note?.summary}
+                        />
+                    )}
                 </div>
                 <div className={s.heroTitleRow}>
                     <h1 className={s.heroTitle}>{lecture.title}</h1>
@@ -804,7 +828,11 @@ export default function H18ReviewPage({
                     <div className={s.tocHead}>章節 · {sectionsForToc.length}</div>
                     {sectionsForToc.length === 0 ? (
                         <div className={s.tocEmpty}>
-                            尚未生成章節 — 等 AI 摘要跑完會自動切章節。
+                            {summaryTaskRunning
+                                ? '正在整理逐字稿…'
+                                : subs.length > 0 && audioSrc
+                                  ? '尚未分章。點選逐字稿的時間即可跳到該段錄音。'
+                                  : '這堂課還沒有章節。'}
                         </div>
                     ) : (
                         sectionsForToc.map((sec, i) => {
@@ -828,11 +856,6 @@ export default function H18ReviewPage({
                             );
                         })
                     )}
-
-                    <div className={`${s.tocHead} ${s.tocHeadGap}`}>概念圖 · 0</div>
-                    <div className={s.tocEmpty}>
-                        Concept extraction 尚未啟動 — P6.x 後接。
-                    </div>
                 </div>
 
                 {/* TOC ↔ Transcript splitter */}
@@ -969,7 +992,7 @@ export default function H18ReviewPage({
                             </div>
                         ))
                     ) : (
-                        subs
+                        [...subs]
                             .sort((a, b) => a.timestamp - b.timestamp)
                             .map((sub) => (
                                 <div
@@ -984,10 +1007,11 @@ export default function H18ReviewPage({
                                         </span>
                                     </div>
                                     {/* Phase 7 cp74.1: prefer fine_* over rough. */}
-                                    {(lang === 'both' || lang === 'zh') &&
-                                        (sub.fine_translation || sub.text_zh) && (
+                                    {(lang === 'zh' ||
+                                        (lang === 'both' && (sub.fine_translation || sub.text_zh))) && (
                                             <div className={s.sentZh}>
-                                                {sub.fine_translation || sub.text_zh}
+                                                {sub.fine_translation || sub.text_zh ||
+                                                    sub.fine_text || sub.text_en}
                                             </div>
                                         )}
                                     {(lang === 'both' || lang === 'en') && (
@@ -1030,6 +1054,7 @@ export default function H18ReviewPage({
                             <button
                                 key={o.k}
                                 type="button"
+                                aria-pressed={tab === o.k}
                                 onClick={() => setTab(o.k)}
                                 className={`${s.tabBtn} ${tab === o.k ? s.tabBtnActive : ''}`}
                             >
@@ -1049,7 +1074,7 @@ export default function H18ReviewPage({
                                             : notesSavedAt
                                               ? ` · 已儲存 ${fmtSavedTime(notesSavedAt)}`
                                               : notesDraft.length > 0
-                                                ? ''
+                                                ? ' · 已儲存'
                                                 : ' · 空白'}
                                     </span>
                                 </span>
@@ -1069,7 +1094,8 @@ export default function H18ReviewPage({
                                     value={notesDraft}
                                     onChange={(e) => handleNotesChange(e.target.value)}
                                     onBlur={flushNotesSave}
-                                    placeholder={'用 markdown 寫下重點 / 公式 / 疑問…\n\n錄音時用 ⌘⇧N 浮動筆記窗，這裡會同步看到。'}
+                                    aria-label="我的筆記"
+                                    placeholder="寫下重點、公式或疑問…"
                                     className={s.notesEdit}
                                     spellCheck={false}
                                 />
@@ -1117,8 +1143,7 @@ export default function H18ReviewPage({
                                 </>
                             ) : (
                                 <div className={s.tabEmpty}>
-                                    還沒有筆記 — 按 ✎ 編輯 開始寫，或在錄音時用 ⌘⇧N 開浮動筆記窗。
-                                    <div className={s.tabEmptyTag}>autosave · localStorage</div>
+                                    按「編輯」開始寫筆記。內容會自動儲存在這台電腦。
                                 </div>
                             )}
                         </div>
@@ -1128,7 +1153,7 @@ export default function H18ReviewPage({
                         <div className={s.tabPane}>
                             <div className={s.tabHead}>
                                 <span className={s.tabHeadEyebrow}>
-                                    AI 自動摘要
+                                    課堂摘要
                                     {summaryTaskRunning && (
                                         <span className={s.tabHeadStatus}>
                                             {' · 生成中…'}
@@ -1182,7 +1207,7 @@ export default function H18ReviewPage({
                             )}
                             {/* Phase 7 S2.6 — failed task → red banner +
                                 retry button. */}
-                            {summaryTask?.status === 'failed' && (
+                            {showSummaryError && (
                                 <div
                                     role="alert"
                                     style={{
@@ -1200,7 +1225,7 @@ export default function H18ReviewPage({
                                 >
                                     <span style={{ flex: 1 }}>
                                         ✦ 摘要生成失敗：
-                                        {summaryTask.error || 'unknown'}
+                                        {summaryTask.error || '請稍後再試。'}
                                     </span>
                                     <button
                                         type="button"
@@ -1209,21 +1234,6 @@ export default function H18ReviewPage({
                                     >
                                         重試
                                     </button>
-                                </div>
-                            )}
-                            {summarizeError && (
-                                <div
-                                    style={{
-                                        padding: '8px 10px',
-                                        margin: '8px 0',
-                                        borderRadius: 6,
-                                        border: '1px solid var(--h18-hot)',
-                                        background: 'var(--h18-hot-bg)',
-                                        color: 'var(--h18-hot)',
-                                        fontSize: 11,
-                                    }}
-                                >
-                                    ⚠ {summarizeError}
                                 </div>
                             )}
                             {note?.summary ? (
@@ -1235,14 +1245,15 @@ export default function H18ReviewPage({
                                         {note.summary}
                                     </ReactMarkdown>
                                 </div>
-                            ) : (
+                            ) : summaryTaskRunning || showSummaryError ? null : (
                                 <div className={s.tabEmpty}>
-                                    尚未生成 AI 摘要。
-                                    <br />
-                                    按右上角「✦ 生成摘要」用目前逐字稿即時跑。
-                                    <div className={s.tabEmptyTag}>
-                                        llm.summarize · 走當前 default provider
-                                    </div>
+                                    {subs.length === 0
+                                        ? '有逐字稿後，就能生成課堂摘要。'
+                                        : hasProvider === false
+                                          ? '如需摘要，請按右上角「設定雲端 AI」。生成摘要時，逐字稿會傳送給你選擇的服務。'
+                                          : hasProvider
+                                            ? '按右上角「生成摘要」，從逐字稿整理課堂重點。'
+                                            : '正在讀取設定…'}
                                 </div>
                             )}
                         </div>
@@ -1353,12 +1364,8 @@ export default function H18ReviewPage({
                                 </>
                             ) : examMarks.length === 0 ? (
                                 <div className={s.tabEmpty}>
-                                    沒有 Q&A 紀錄。
-                                    <br />
-                                    錄音時按 ⚑ 標記考點，或等 AI 摘要產出 Q&A。
-                                    <div className={s.tabEmptyTag}>
-                                        P6.4 · 待 concept extraction
-                                    </div>
+                                    錄音時按「⚑」標記考點，就能在這裡回顧。
+                                    {hasProvider && subs.length > 0 && '也可以從右上角的生成選單選擇「Q&A」。'}
                                 </div>
                             ) : null}
                         </div>

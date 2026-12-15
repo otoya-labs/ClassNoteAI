@@ -59,14 +59,14 @@ const mockSubtitles: Subtitle[] = [
     },
 ];
 
-const mockNoteWithSummary: Note = {
+const mockNoteWithSummary = {
     lecture_id: 'L1',
     title: 'Test Lecture',
     summary: '這堂課重點摘要 — 測試固定字串。',
     sections: [],
     qa_records: [],
     generated_at: '2026-04-28T01:00:00.000Z',
-};
+} satisfies Note;
 
 let currentLectureStatus: Lecture['status'] = 'completed';
 let currentNote: Note | null = null;
@@ -117,6 +117,10 @@ vi.mock('../../../services/examMarksStore', () => ({
 // cp75.32 — added generateQA + extractActionItems stubs returning [] so
 // existing summary tests are unaffected (they only assert summary state,
 // not Q&A). Tests that want to verify Q&A wiring can override per-test.
+vi.mock('../../../services/llm/registry', () => ({
+    resolveActiveProvider: vi.fn(async () => ({})),
+}));
+
 vi.mock('../../../services/llm/tasks', () => ({
     summarizeStream: vi.fn(async function* () {
         yield { phase: 'reduce-delta', delta: '## 摘要\n' };
@@ -146,6 +150,9 @@ vi.mock('../RecoveryHintBanner', () => ({
 
 // ─── Imports (after mocks) ───────────────────────────────────────────
 import H18ReviewPage from '../H18ReviewPage';
+import { loadUserNotes, saveUserNotes } from '../userNotesStore';
+import { resolveActiveProvider } from '../../../services/llm/registry';
+import { storageService } from '../../../services/storageService';
 import { taskTrackerService } from '../../../services/taskTrackerService';
 import { recordingSessionService } from '../../../services/recordingSessionService';
 
@@ -179,6 +186,76 @@ function switchToSummaryTab() {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────
+
+describe('H18ReviewPage · local review without cloud AI', () => {
+    beforeEach(() => {
+        vi.mocked(resolveActiveProvider).mockResolvedValueOnce(null);
+    });
+
+    it('offers cloud setup instead of retrying a missing provider', async () => {
+        const taskId = taskTrackerService.start({
+            kind: 'summarize', label: '生成課堂摘要', lectureId: 'L1',
+        });
+        taskTrackerService.fail(taskId, '尚未設定雲端 AI 提供商');
+        const start = vi.spyOn(taskTrackerService, 'start').mockClear();
+        render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+        await flushAsync();
+        switchToSummaryTab();
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(screen.queryByRole('button', { name: /重試|生成摘要/ })).toBeNull();
+        expect(screen.getByText(/逐字稿會傳送給你選擇的服務/)).toBeInTheDocument();
+        expect(screen.queryByText(/llm\.summarize|concept extraction/i)).toBeNull();
+
+        const navigate = vi.fn();
+        window.addEventListener('classnote-h18-nav-request', navigate, { once: true });
+        fireEvent.click(screen.getByRole('button', { name: /設定雲端 AI/ }));
+        expect(navigate).toHaveBeenCalledWith(expect.objectContaining({
+            detail: { target: { kind: 'profile', tab: 'cloud' } },
+        }));
+        expect(start).not.toHaveBeenCalled();
+    });
+
+    it('keeps previously saved summaries readable without credentials', async () => {
+        currentNote = mockNoteWithSummary;
+        render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+        await flushAsync();
+        switchToSummaryTab();
+        expect(screen.getByText(mockNoteWithSummary.summary)).toBeInTheDocument();
+    });
+
+    it('returns to typed notes when switching lectures from a summary', async () => {
+        const view = render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+        await flushAsync();
+        switchToSummaryTab();
+        vi.mocked(loadUserNotes).mockReturnValueOnce('下一堂課的筆記');
+        view.rerender(<H18ReviewPage courseId="C1" lectureId="L2" onBack={() => {}} />);
+        expect(await screen.findByText('下一堂課的筆記')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '筆記' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('saves the last edit even when navigating away before blur or autosave', async () => {
+        const view = render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+        await flushAsync();
+        fireEvent.click(screen.getByRole('button', { name: '✎ 編輯' }));
+        const editor = screen.getByRole('textbox', { name: '我的筆記' });
+        fireEvent.change(editor, { target: { value: '上課' } });
+        fireEvent.change(editor, { target: { value: '上課重點' } });
+        view.unmount();
+        expect(saveUserNotes).toHaveBeenCalledExactlyOnceWith('L1', '上課重點');
+    });
+
+    it('retains source text in sentence mode before translation is available', async () => {
+        vi.mocked(storageService.getSubtitles).mockResolvedValueOnce([
+            { ...mockSubtitles[0], text_zh: '', text_en: 'Local transcript' },
+        ]);
+        render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
+        await flushAsync();
+        fireEvent.click(screen.getByRole('button', { name: '逐句' }));
+        expect(screen.getByText('Local transcript')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '雙語' }));
+        expect(screen.getAllByText('Local transcript')).toHaveLength(1);
+    });
+});
 
 describe('H18ReviewPage · summary streaming subscribe (S2.4)', () => {
     it('shows progress hint when an active summarize task matches lectureId', async () => {
@@ -339,6 +416,12 @@ describe('H18ReviewPage · cancel-on-regen (S2.7)', () => {
 });
 
 describe('H18ReviewPage · lecture.status banner (S2.10)', () => {
+    it('opens the recording controls for drafts', async () => {
+        currentLectureStatus = 'draft';
+        render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        expect(await screen.findByTestId('recording-page')).toBeInTheDocument();
+    });
+
     it('shows hero failed banner when lecture.status="failed"', async () => {
         currentLectureStatus = 'failed';
         render(

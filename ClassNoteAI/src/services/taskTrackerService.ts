@@ -300,14 +300,14 @@ class TaskTrackerServiceImpl implements TaskTrackerService {
             void import('./toastService').then(({ toastService }) => {
                 toastService.success(
                     '✦ 摘要已完成',
-                    `課堂「${e.label}」摘要生成完畢`,
+                    `${e.label} · 回到課堂即可查看摘要。`,
                 );
             });
         } else if (e.kind === 'index') {
             void import('./toastService').then(({ toastService }) => {
                 toastService.success(
                     '✦ 索引已建立',
-                    `課堂「${e.label}」可開始 RAG 對話`,
+                    `${e.label} · 已處理課堂內容。`,
                 );
             });
         }
@@ -668,8 +668,8 @@ class TaskTrackerServiceImpl implements TaskTrackerService {
                 try {
                     const { toastService } = await import('./toastService');
                     toastService.info(
-                        `${restored} 個任務恢復執行`,
-                        '從上次未完成的工作繼續',
+                        `已恢復 ${restored} 個未完成的任務紀錄`,
+                        '上次的工作尚未完成，可在任務清單查看。',
                     );
                 } catch (err) {
                     console.warn('[taskTracker] restore toast failed:', err);

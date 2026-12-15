@@ -39,6 +39,7 @@ import {
     type ActionId,
 } from '../../services/__contracts__/keymapService.contract';
 import { comboFromEvent } from '../../utils/kbd';
+import { REPOSITORY_URL } from '../../utils/projectLinks';
 import s from './ProfilePage.module.css';
 
 /* ────────── provider credential helpers ───────── */
@@ -153,8 +154,10 @@ export function PSelect({
 export function PToggle({
     on,
     onChange,
+    label = '切換',
 }: {
     on: boolean;
+    label?: string;
     onChange?: (v: boolean) => void;
 }) {
     return (
@@ -163,7 +166,7 @@ export function PToggle({
             onClick={() => onChange?.(!on)}
             className={`${s.toggle} ${on ? s.toggleOn : ''}`}
             aria-pressed={on}
-            aria-label="切換"
+            aria-label={label}
         >
             <span className={s.toggleKnob} />
         </button>
@@ -361,9 +364,7 @@ export function POverview({
                             const { openUrl } = await import(
                                 '@tauri-apps/plugin-opener'
                             );
-                            await openUrl(
-                                'https://github.com/sklonely/ClassNoteAI',
-                            );
+                            await openUrl(REPOSITORY_URL);
                         }}
                     >
                         前往
@@ -1245,10 +1246,21 @@ export function PTranslate() {
         <div>
             <PHeader
                 title="翻譯服務"
-                hint="控制字幕、摘要、Q&A 的翻譯方向與引擎。TranslateGemma (本地 LLM) 為主、Google 為備、CT2 為 dev fallback。"
+                hint="預設由本機 TranslateGemma 翻譯。選擇 Google 後，字幕文字會傳送至 Google，即使未填 API 金鑰也會傳送。"
             />
 
             <PHead first>引擎</PHead>
+            <PRow
+                label="自動翻譯字幕"
+                hint="關閉後停止送出新的翻譯請求，錄音和原文字幕仍會保留。"
+                right={
+                    <PToggle
+                        label="自動翻譯字幕"
+                        on={t?.enabled ?? true}
+                        onChange={(enabled) => update({ translation: { ...t, enabled } })}
+                    />
+                }
+            />
             <PRow
                 label="翻譯後端"
                 hint="切換生效後新字幕會用新引擎；舊字幕需重新精修才會更新"
@@ -1377,7 +1389,7 @@ export function PTranslate() {
                             ● 執行中（埠 {(t?.gemma_endpoint || 'http://127.0.0.1:8080').match(/:(\d+)/)?.[1] || '8080'}）
                         </span>
                     ) : (
-                        '未啟動 — 字幕翻譯會走 Google fallback，無 API key 時則保持英文。'
+                        '未啟動。若使用本機 TranslateGemma，請先下載並啟動模型。'
                     )
                 }
                 right={
@@ -1420,10 +1432,10 @@ export function PTranslate() {
                 }
             />
 
-            <PHead>Google Cloud (備用)</PHead>
+            <PHead>Google 翻譯</PHead>
             <PRow
                 label="API key"
-                hint="Translation API 憑證。沒填的話 Gemma 失敗時會直接報錯"
+                hint="選擇 Google 時，有金鑰會使用 Cloud Translation API，未填則使用非官方網頁介面。"
                 right={
                     <PInput
                         placeholder="AIza...."
@@ -1442,7 +1454,7 @@ export function PTranslate() {
             <PHead>語言</PHead>
             <PRow
                 label="來源語言"
-                hint="影響轉錄與字幕的主要語言"
+                hint="僅供翻譯使用，錄音即時轉錄目前支援英語。"
                 right={
                     <PSelect
                         value={srcLabel}
@@ -3395,7 +3407,7 @@ export function PAbout() {
         } catch (err) {
             setUpdateState({
                 kind: 'error',
-                message: (err as Error)?.message || '未知錯誤',
+                message: err instanceof Error ? err.message : String(err),
             });
         }
     };
@@ -3412,12 +3424,13 @@ export function PAbout() {
         }
     };
 
-    const handleOpenGitHub = async () => {
+    const handleOpenGitHub = async (url = REPOSITORY_URL) => {
         try {
             const { openUrl } = await import('@tauri-apps/plugin-opener');
-            await openUrl('https://github.com/sklonely/ClassNoteAI');
+            await openUrl(url);
         } catch (err) {
             console.warn('[PAbout] open github failed:', err);
+            toastService.error('無法開啟 GitHub', url);
         }
     };
 
@@ -3503,7 +3516,16 @@ export function PAbout() {
                     </span>
                     <span>有新版本可下載</span>
                     <div className={s.aboutUpdateBannerSpacer} />
-                    <PBtn primary>下載</PBtn>
+                    <PBtn
+                        primary
+                        onClick={() => handleOpenGitHub(
+                            updateState.version
+                                ? `${REPOSITORY_URL}/releases/tag/v${encodeURIComponent(updateState.version)}`
+                                : `${REPOSITORY_URL}/releases`,
+                        )}
+                    >
+                        前往下載頁
+                    </PBtn>
                 </div>
             )}
             {updateState.kind === 'latest' && (
@@ -3531,7 +3553,7 @@ export function PAbout() {
             <PHead>更新</PHead>
             <PRow
                 label="更新通道"
-                hint="Beta 每週更新；Alpha 含 prerelease。切換後下次「檢查更新」會用新通道。"
+                hint="Beta 包含測試版，Alpha 另含早期測試版。切換後下次「檢查更新」會用新通道。"
                 right={
                     <PSelect
                         value={updates?.channel || 'stable'}
@@ -3601,7 +3623,7 @@ export function PAbout() {
             <PRow
                 label="GitHub"
                 hint="原始碼、issues、release notes"
-                right={<PBtn onClick={handleOpenGitHub}>前往</PBtn>}
+                right={<PBtn onClick={() => handleOpenGitHub()}>前往</PBtn>}
             />
             <PRow
                 label="使用者指南"

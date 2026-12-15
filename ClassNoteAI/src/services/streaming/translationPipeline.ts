@@ -25,6 +25,7 @@
  * should use the fine-translation pass.
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { translateRough } from '../translationService';
 import { subtitleStream } from './subtitleStream';
 
@@ -61,6 +62,7 @@ function isRetryable(error: unknown): boolean {
 class TranslationPipeline {
   private queue: TranslationJob[] = [];
   private processing = false;
+  private gemmaStatus?: { sessionId: string; checkedAt: number; missing: boolean };
 
   /**
    * cp75.25 P1-B: pause flag. When true, the drain loop refuses to
@@ -179,9 +181,7 @@ class TranslationPipeline {
   }
 
   /**
-   * Reset between recording sessions. No durable state to clear today
-   * (no rolling context yet) — kept for forward compatibility so callers
-   * don't have to start tracking a new lifecycle when context lands.
+   * Reset between recording sessions. Recheck the local model next time.
    *
    * cp75.25: also clears any pending pause state and drops queued (not
    * in-flight) jobs. Without the queue drop, a paused session whose
@@ -190,6 +190,7 @@ class TranslationPipeline {
    */
   reset(): void {
     this.queue = [];
+    this.gemmaStatus = undefined;
     if (this.paused) {
       this.paused = false;
       if (this.pauseGateResolver) {
@@ -264,39 +265,50 @@ class TranslationPipeline {
     }
   }
 
+  // The status command scans disk for model files. Reuse its result for
+  // bursts of sentences, but notice a download during a long recording.
+  private async defaultGemmaMissing(sessionId: string): Promise<boolean> {
+    const cached = this.gemmaStatus;
+    if (cached?.sessionId === sessionId && performance.now() - cached.checkedAt < 5_000) {
+      return cached.missing;
+    }
+    const status = await invoke<{ model_present: boolean; sidecar_running: boolean }>(
+      'get_gemma_status',
+    ).catch(() => null);
+    // Unknown status (e.g. an older backend) keeps the existing retry path.
+    const missing = status?.model_present === false && status.sidecar_running === false;
+    this.gemmaStatus = { sessionId, checkedAt: performance.now(), missing };
+    return missing;
+  }
+
   private async translateOne(job: TranslationJob): Promise<void> {
     const start = performance.now();
     const RETRY_DELAY_MS = 500;
     let lastError: unknown = null;
 
-    // cp75.1: read source/target language from settings instead of
-    // hardcoding 'en' → 'zh'. Falls back to en → zh-TW to preserve the
-    // pre-cp75 default behaviour for users who never touched the
-    // PTranslate language pickers.
-    let sourceLang = 'en';
-    let targetLang = 'zh-TW';
-    try {
-      const { storageService } = await import('../storageService');
-      const settings = await storageService.getAppSettings();
-      const src = settings?.translation?.source_language;
-      const tgt = settings?.translation?.target_language;
-      // 'auto' source means "let ASR decide"; we still need a concrete
-      // code for the translator's prompt → fall back to 'en' since that's
-      // what the ASR pipeline emits today (Phase 8 will plumb the real
-      // detected language through).
-      if (src && src !== 'auto') sourceLang = src;
-      if (tgt) targetLang = tgt;
-    } catch {
-      // settings read failed — keep defaults
-    }
-
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        // Check queued work and retries too. A recording or import can
+        // continue after the user has turned off automatic translation.
+        const { storageService } = await import('../storageService');
+        const settings = (await storageService.getAppSettings())?.translation;
+        if (settings?.enabled === false) return;
+        const provider = settings?.provider ?? 'gemma';
+        const endpoint = settings?.gemma_endpoint?.trim() || undefined;
+        // Explicit endpoints can be independent llama-server instances.
+        // A missing optional local model should leave the original subtitle intact.
+        if (provider === 'gemma' && !endpoint && await this.defaultGemmaMissing(job.sessionId)) {
+          return;
+        }
+        const src = settings?.source_language;
         const result = await translateRough(
           job.textEn,
-          sourceLang,
-          targetLang,
+          src && src !== 'auto' ? src : 'en',
+          settings?.target_language || 'zh-TW',
           /* useCache */ true,
+          provider,
+          settings?.google_api_key,
+          endpoint,
         );
         const latencyMs = performance.now() - start;
         const zh = (result.translated_text || '').trim();
@@ -309,16 +321,12 @@ class TranslationPipeline {
           });
           return;
         }
-        // The TranslationResult.source field ('Rough' | 'Fine') doesn't
-        // distinguish between local CT2 / Gemma / Google. Until backend
-        // returns provider tag, mark as 'gemma' (current default) — the UI
-        // only uses this for telemetry/badges, not for correctness.
         subtitleStream.emit({
           kind: 'translation_ready',
           id: job.id,
           sessionId: job.sessionId,
           textZh: zh,
-          provider: 'gemma',
+          provider: result.provider ?? provider,
           latencyMs,
         });
         return;

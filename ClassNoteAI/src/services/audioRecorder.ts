@@ -42,9 +42,10 @@ export class AudioRecorder {
   private startTime: number = 0;
   private _deviceFallbackWarned = false;
 
-  // 測試用途：存儲錄製的音頻數據
+  // 磁碟持久化時只保留最近 120 秒的 PCM。課堂總時長另計，避免淘汰舊樣本時縮短。
   private recordedChunks: Int16Array[] = [];
-  private recordedSampleCount: number = 0;
+  private bufferedSampleCount: number = 0;
+  private totalRecordedSamples: number = 0;
   private recordingSampleRate: number = 0;
 
   // Crash-safe persistence (v0.5.2): while a lecture is being recorded,
@@ -55,6 +56,7 @@ export class AudioRecorder {
   // persistence is disabled (e.g. during a mic-test / calibration run).
   private persistLectureId: string | null = null;
   private persistPending: Int16Array[] = [];
+  private persistWrite: Promise<void> | null = null;
   private persistTimer: ReturnType<typeof setInterval> | null = null;
   /** Consecutive flush failures. After N in a row we disable persistence
    *  for the rest of the session instead of silently accumulating samples
@@ -215,7 +217,8 @@ export class AudioRecorder {
    */
   private rememberRecordedChunk(chunk: Int16Array): void {
     this.recordedChunks.push(chunk);
-    this.recordedSampleCount += chunk.length;
+    this.bufferedSampleCount += chunk.length;
+    this.totalRecordedSamples += chunk.length;
 
     if (!this.persistLectureId) {
       return;
@@ -223,10 +226,10 @@ export class AudioRecorder {
 
     const sampleRate = this.recordingSampleRate || this.config.sampleRate;
     const maxSamples = sampleRate * AudioRecorder.IN_MEMORY_FALLBACK_SECONDS;
-    while (this.recordedSampleCount > maxSamples && this.recordedChunks.length > 1) {
+    while (this.bufferedSampleCount > maxSamples && this.recordedChunks.length > 1) {
       const removed = this.recordedChunks.shift();
       if (!removed) break;
-      this.recordedSampleCount -= removed.length;
+      this.bufferedSampleCount -= removed.length;
     }
   }
 
@@ -337,9 +340,21 @@ export class AudioRecorder {
    *  died. After the hard cap, persistence is disabled for the rest of
    *  the session; recording continues with bounded in-memory fallback. */
   private async flushPersistPending(): Promise<void> {
-    if (!this.persistLectureId || this.persistDisabled) return;
-    if (this.persistPending.length === 0) return;
+    const lectureId = this.persistLectureId;
+    if (!lectureId) return;
+    // A timer may already have emptied persistPending into an IPC call.
+    // Wait for that write before sending the tail or wrapping the PCM.
+    while (this.persistWrite) await this.persistWrite;
+    if (this.persistLectureId !== lectureId || this.persistDisabled || !this.persistPending.length) return;
+    this.persistWrite = this.appendPending(lectureId);
+    try {
+      await this.persistWrite;
+    } finally {
+      this.persistWrite = null;
+    }
+  }
 
+  private async appendPending(lectureId: string): Promise<void> {
     const pending = this.persistPending;
     this.persistPending = [];
     const total = pending.reduce((n, c) => n + c.length, 0);
@@ -352,15 +367,16 @@ export class AudioRecorder {
     const sr = this.recordingSampleRate || this.config.sampleRate;
     try {
       await invoke('append_pcm_chunk', {
-        lectureId: this.persistLectureId,
+        lectureId,
         data: Array.from(merged),
         sampleRate: sr,
         channels: 1,
       });
       // Success — reset the failure counter so a later hiccup gets N
       // fresh chances instead of using up a budget burnt earlier.
-      this.persistConsecutiveFailures = 0;
+      if (this.persistLectureId === lectureId) this.persistConsecutiveFailures = 0;
     } catch (err) {
+      if (this.persistLectureId !== lectureId) return;
       this.persistConsecutiveFailures += 1;
       console.warn(
         `[AudioRecorder] persist flush failed (${this.persistConsecutiveFailures}/${AudioRecorder.PERSIST_MAX_CONSECUTIVE_FAILURES}):`,
@@ -404,10 +420,17 @@ export class AudioRecorder {
   public async finalizeToDisk(finalPath: string): Promise<string | null> {
     if (!this.persistLectureId) return null;
     const lectureId = this.persistLectureId;
+    if (this.persistTimer) {
+      clearInterval(this.persistTimer);
+      this.persistTimer = null;
+    }
     await this.flushPersistPending();
-    this.disablePersistence();
+    if (this.persistLectureId !== lectureId || this.persistDisabled || this.persistPending.length) {
+      throw new Error('錄音尚未完整寫入磁碟，已保留暫存音檔。');
+    }
     try {
       await invoke('finalize_recording', { lectureId, finalPath });
+      if (this.persistLectureId === lectureId) this.disablePersistence();
       return finalPath;
     } catch (err) {
       console.error('[AudioRecorder] finalize_recording failed:', err);
@@ -500,9 +523,10 @@ export class AudioRecorder {
       // 記錄開始時間
       this.startTime = Date.now();
 
-      // 測試用途：重置錄製數據
+      // 重置錄製數據
       this.recordedChunks = [];
-      this.recordedSampleCount = 0;
+      this.bufferedSampleCount = 0;
+      this.totalRecordedSamples = 0;
       this.recordingSampleRate = 0;
 
       // 更新狀態
@@ -653,7 +677,7 @@ export class AudioRecorder {
     }
 
     // 合併所有音頻塊
-    const totalLength = this.recordedSampleCount;
+    const totalLength = this.bufferedSampleCount;
     const mergedData = new Int16Array(totalLength);
     let offset = 0;
     for (const chunk of this.recordedChunks) {
@@ -734,16 +758,15 @@ export class AudioRecorder {
   }
 
   /**
-   * 測試用途：獲取錄製的音頻信息
+   * duration 是整堂課的錄音秒數，chunks 是記憶體中保留的音訊區塊數。
    */
   getRecordingInfo(): { duration: number; sampleRate: number; chunks: number } | null {
-    if (this.recordedSampleCount === 0) {
+    if (this.totalRecordedSamples === 0) {
       return null;
     }
 
-    const totalSamples = this.recordedSampleCount;
     const sampleRate = this.recordingSampleRate || this.config.sampleRate;
-    const duration = totalSamples / sampleRate;
+    const duration = this.totalRecordedSamples / sampleRate;
 
     return {
       duration,
@@ -778,7 +801,8 @@ export class AudioRecorder {
     this.onStatusChangeCallback = null;
     this.onErrorCallback = null;
     this.recordedChunks = [];
-    this.recordedSampleCount = 0;
+    this.bufferedSampleCount = 0;
+    this.totalRecordedSamples = 0;
     this.recordingSampleRate = 0;
 
     console.log('[AudioRecorder] 實例已銷毀');

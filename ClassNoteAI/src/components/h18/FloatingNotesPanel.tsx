@@ -51,8 +51,8 @@ function defaultPos(): Pos {
 
 function clampPos(p: Pos): Pos {
     if (typeof window === 'undefined') return p;
-    const maxX = Math.max(0, window.innerWidth - 80);
-    const maxY = Math.max(0, window.innerHeight - 60);
+    const maxX = Math.max(0, window.innerWidth - DEFAULT_W);
+    const maxY = Math.max(0, window.innerHeight - DEFAULT_H);
     return {
         x: Math.min(Math.max(0, p.x), maxX),
         y: Math.min(Math.max(0, p.y), maxY),
@@ -71,7 +71,7 @@ export default function FloatingNotesPanel({
     onClose,
 }: FloatingNotesPanelProps) {
     const [text, setText] = useState(() => loadUserNotes(lectureId));
-    const [pos, setPos] = useState<Pos>(() => loadPos());
+    const [pos, setPos] = useState<Pos>(() => clampPos(loadPos()));
     const [savedAt, setSavedAt] = useState<number | null>(
         text.length > 0 ? Date.now() : null,
     );
@@ -79,7 +79,7 @@ export default function FloatingNotesPanel({
 
     const panelRef = useRef<HTMLDivElement>(null);
     const dragRef = useRef<{ dx: number; dy: number; pid: number } | null>(null);
-    const saveTimerRef = useRef<number | null>(null);
+    const pending = useRef<{ timer: number; text: string } | null>(null);
 
     // Reload when lectureId changes
     useEffect(() => {
@@ -92,6 +92,7 @@ export default function FloatingNotesPanel({
     // Cross-window sync (review page edits while floating panel open)
     useEffect(() => {
         return subscribeUserNotes(lectureId, () => {
+            if (pending.current) return;
             const next = loadUserNotes(lectureId);
             setText((cur) => (cur === next ? cur : next));
         });
@@ -126,30 +127,30 @@ export default function FloatingNotesPanel({
     const handleChange = (next: string) => {
         setText(next);
         setDirty(true);
-        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = window.setTimeout(() => {
+        if (pending.current) window.clearTimeout(pending.current.timer);
+        const timer = window.setTimeout(() => {
             saveUserNotes(lectureId, next);
+            if (loadUserNotes(lectureId) !== next) return;
+            pending.current = null;
             setSavedAt(Date.now());
             setDirty(false);
         }, 500);
+        pending.current = { timer, text: next };
     };
 
-    // Flush pending save on unmount
-    useEffect(() => {
-        return () => {
-            if (saveTimerRef.current) {
-                window.clearTimeout(saveTimerRef.current);
-                // best-effort flush
-                saveUserNotes(lectureId, text);
-            }
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    // Only write unsaved edits, scoped to the previous lecture on switch.
+    useEffect(() => () => {
+        const edit = pending.current;
+        if (!edit) return;
+        window.clearTimeout(edit.timer);
+        pending.current = null;
+        saveUserNotes(lectureId, edit.text);
+    }, [lectureId]);
 
     /* ────────── drag ───────── */
     const onHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
         // Only left button or touch / pen
-        if (e.button !== 0) return;
+        if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
         const rect = panelRef.current?.getBoundingClientRect();
         if (!rect) return;
         dragRef.current = {
@@ -192,6 +193,8 @@ export default function FloatingNotesPanel({
                 top: pos.y,
                 width: DEFAULT_W,
                 height: DEFAULT_H,
+                maxWidth: '100vw',
+                maxHeight: '100vh',
             }}
             role="dialog"
             aria-label="浮動筆記"
@@ -227,12 +230,12 @@ export default function FloatingNotesPanel({
                 className={s.textarea}
                 value={text}
                 onChange={(e) => handleChange(e.target.value)}
-                placeholder={'用 markdown 寫下重點 / 公式 / 疑問…\n\n會自動跟錄音對齊，回到 Review 頁繼續編輯。'}
+                placeholder="寫下課堂重點、公式或想問的問題…"
                 spellCheck={false}
             />
             <div className={s.footer}>
                 <span className={s.footerHint}>
-                    自動儲存 · 切換到 Review 頁仍可繼續編輯
+                    自動儲存 · 課後可在「筆記」繼續編輯
                 </span>
                 <span className={s.footerCount}>{text.length} 字</span>
             </div>
