@@ -36,7 +36,11 @@ fn updater_target() -> Option<String> {
 
 fn build_updater(app: &AppHandle, channel: &str) -> Result<tauri_plugin_updater::Updater, String> {
     let endpoint = channel_endpoint_override(channel)?;
-    let mut builder = app.updater_builder();
+    let mut builder = app.updater_builder().configure_client(|client| {
+        client
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+    });
     if let Some(target) = updater_target() {
         builder = builder.target(target);
     }
@@ -74,14 +78,27 @@ pub async fn check_update_for_channel(
     })
 }
 
+fn validate_offer(expected: &str, actual: &str) -> Result<(), String> {
+    if expected.is_empty() || expected != actual {
+        return Err("可用版本已變更，請重新檢查並確認更新。".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn download_and_install_update(app: AppHandle, channel: String) -> Result<(), String> {
+pub async fn download_and_install_update(
+    app: AppHandle,
+    channel: String,
+    expected_version: String,
+) -> Result<(), String> {
     let updater = build_updater(&app, &channel)?;
     let update = updater
         .check()
         .await
         .map_err(|e| format!("{}", e))?
-        .ok_or_else(|| "No update available.".to_string())?;
+        .ok_or_else(|| "目前沒有可安裝的更新，請重新檢查。".to_string())?;
+    // A new tag may have been published since the user saw the dialog.
+    validate_offer(&expected_version, &update.version)?;
 
     update
         .download_and_install(
@@ -107,6 +124,14 @@ pub async fn download_and_install_update(app: AppHandle, channel: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_to_install_a_different_version_than_the_user_confirmed() {
+        assert!(validate_offer("0.7.2", "0.7.2").is_ok());
+        assert!(validate_offer("0.7.2", "0.7.3").is_err());
+        assert!(validate_offer("0.7.2", "0.7.2-beta.3").is_err());
+        assert!(validate_offer("", "").is_err());
+    }
 
     #[test]
     fn stable_keeps_the_configured_release_endpoint() {

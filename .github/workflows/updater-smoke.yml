@@ -1,0 +1,87 @@
+name: Windows stable updater smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      PYTHONUTF8: "1"
+      CARGO_NET_RETRY: "5"
+      CNAI_AGENT_BRIDGE: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: current
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.7.1
+          path: old
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: old/ClassNoteAI/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "18"
+          directory: ${{ runner.temp }}/llvm
+      - name: Verify and install the original 0.7.1 CPU release
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        run: ./current/scripts/updater-smoke/smoke.ps1 -Phase Install
+      - name: Backport startup updates to the original 0.7.1 checkout
+        run: python current/scripts/updater-smoke/backport.py old
+      - name: Build the production frontend and prepare Windows dependencies
+        working-directory: old/ClassNoteAI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash src-tauri/scripts/bootstrap-vendor.sh
+          npm ci --prefer-offline
+          npm run build
+      - name: Build the patched 0.7.1 CPU app with embedded web assets
+        working-directory: old/ClassNoteAI/src-tauri
+        shell: cmd
+        env:
+          LIBCLANG_PATH: ${{ runner.temp }}\llvm\bin
+          CMAKE_GENERATOR: Visual Studio 17 2022
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}\old\ClassNoteAI\src-tauri\scripts\win-toolchain.cmake
+          CMAKE_BUILD_PARALLEL_LEVEL: "3"
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+          CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_FMA=ON -DGGML_F16C=ON"
+          TAURI_CONFIG: '{"plugins":{"updater":{"windows":{"installMode":"passive"}}}}'
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo build --locked --features tauri/custom-protocol --bin classnoteai
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-0.7.1-test-only
+          path: old/ClassNoteAI/src-tauri/target/debug/classnoteai.exe
+          if-no-files-found: error
+          retention-days: 3
+      - name: Wait for stable and observe the app's unattended upgrade
+        timeout-minutes: 65
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        run: ./current/scripts/updater-smoke/smoke.ps1 -Phase Observe
+      - name: Keep app diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-smoke-logs
+          path: ${{ runner.temp }}/updater-smoke/*.log
+          if-no-files-found: ignore
+          retention-days: 3
