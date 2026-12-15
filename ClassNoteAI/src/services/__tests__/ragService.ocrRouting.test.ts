@@ -182,7 +182,7 @@ describe('ragService.indexLectureWithOCR routing', () => {
             [
                 expect.objectContaining({
                     text: 'Remote OCR page text',
-                    metadata: { pageNumber: 1 },
+                    pageNumber: 1,
                 }),
             ],
             [[0.1, 0.2, 0.3]],

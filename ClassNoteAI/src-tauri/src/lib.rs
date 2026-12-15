@@ -4081,6 +4081,12 @@ async fn save_chat_session(
     let db = manager
         .get_db()
         .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+    if let Some(lecture) = lecture_id.as_deref() {
+        verify_lecture_ownership(&db, lecture, &user_id)?;
+    }
+    if db.find_chat_session_owner(&id).is_some() {
+        verify_chat_session_ownership(&db, &id, &user_id)?;
+    }
     db.save_chat_session(
         &id,
         lecture_id.as_deref(),
@@ -4385,6 +4391,48 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn chat_isolation_rejects_transfers_and_invalid_lecture_links() {
+        let db = seed_cp75_34_fixture();
+        let save = |id: &str, lecture: Option<&str>, user: &str, deleted| {
+            db.save_chat_session(id, lecture, user, "Changed", None, "start", "end", deleted)
+        };
+        assert!(save("new", Some("lec_b"), "userA", false).is_err());
+        assert!(save("new", Some("missing"), "userA", false).is_err());
+        assert!(save("sess_a", Some("lec_b"), "userB", false).is_err());
+        assert!(save("sess_a", None, "userB", true).is_err());
+        assert!(save("sess_a", None, "userA", false).is_err());
+        assert_eq!(db.find_chat_session_owner("sess_a").as_deref(), Some("userA"));
+        assert_eq!(db.get_all_chat_sessions("userA").unwrap()[0].3, "A Sess");
+        save("global", None, "userA", false).unwrap();
+        save("global", None, "userA", false).unwrap();
+        save("sess_a", Some("lec_a"), "userA", false).unwrap();
+        db.delete_lecture("lec_a").unwrap();
+        assert!(save("new", Some("lec_a"), "userA", false).is_err());
+    }
+
+    #[test]
+    fn chat_isolation_preserves_messages_and_refuses_stale_writes() {
+        let db = seed_cp75_34_fixture();
+        let write = |session: &str, text: &str| {
+            db.save_chat_message("msg", session, "user", text, None, "now")
+        };
+        write("sess_a", "original").unwrap();
+        assert!(write("sess_b", "other").is_err());
+        assert_eq!(db.get_chat_messages("sess_a").unwrap()[0].3, "original");
+        assert!(db.get_chat_messages("sess_b").unwrap().is_empty());
+        write("sess_a", "edited").unwrap();
+        let save = |deleted| {
+            db.save_chat_session("sess_a", Some("lec_a"), "userA", "A", None, "t", "t", deleted)
+        };
+        save(false).unwrap();
+        assert_eq!(db.get_chat_messages("sess_a").unwrap()[0].3, "edited");
+        save(true).unwrap();
+        assert!(write("sess_a", "late").is_err());
+        assert!(save(false).is_err());
+        assert!(db.get_all_chat_messages("userA").unwrap().is_empty());
     }
 
     // ── A1 save_course — user_id mismatch + cross-user update guard ────

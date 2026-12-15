@@ -11,6 +11,7 @@ export interface RecordingConsentState {
 
 function mergeSettings(existing: AppSettings | null, patch: AppSettings['recording']): AppSettings {
   return {
+    ...existing,
     server: existing?.server ?? { url: 'http://localhost', port: 8080, enabled: false },
     audio: existing?.audio ?? { sample_rate: 16000, chunk_duration: 2 },
     subtitle: existing?.subtitle ?? {
@@ -21,11 +22,6 @@ function mergeSettings(existing: AppSettings | null, patch: AppSettings['recordi
       display_mode: 'both',
     },
     theme: existing?.theme ?? 'light',
-    models: existing?.models,
-    translation: existing?.translation,
-    ocr: existing?.ocr,
-    aiTutor: existing?.aiTutor,
-    lectureLayout: existing?.lectureLayout,
     recording: {
       ...existing?.recording,
       ...patch,

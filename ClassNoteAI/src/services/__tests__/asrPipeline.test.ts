@@ -22,6 +22,7 @@ let handlers: Map<string, (event: { payload: unknown }) => void>;
 
 import { subtitleStream, type SubtitleEvent } from '../streaming/subtitleStream';
 import { asrPipeline } from '../streaming/asrPipeline';
+import { translationPipeline } from '../streaming/translationPipeline';
 
 let captured: SubtitleEvent[];
 let unsubscribe: () => void;
@@ -52,6 +53,7 @@ afterEach(async () => {
     /* ignore — some tests intentionally leave it in a partial state */
   }
   unsubscribe();
+  vi.restoreAllMocks();
 });
 
 function fireAsrText(payload: {
@@ -178,6 +180,81 @@ describe('asrPipeline.start → onText → subtitleStream', () => {
     await Promise.resolve();
 
     expect(captured.filter((e) => e.kind === 'sentence_committed')).toHaveLength(0);
+  });
+});
+
+describe('pause boundaries inside a lecture', () => {
+  it('orders rapid resume after native flush and keeps timestamps on recorded audio', async () => {
+    const calls: string[] = [];
+    const nativeIds: string[] = [];
+    const translate = vi.spyOn(translationPipeline, 'enqueue').mockImplementation(() => {});
+    const reset = vi.spyOn(translationPipeline, 'reset');
+    const before = 'We need a unique student number';
+    const after = 'One student in the first table.';
+    let release!: () => void;
+    const drain = new Promise<void>(resolve => { release = resolve; });
+    invoke.mockImplementation(async (cmd: string, args?: { sessionId: string }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (!cmd.startsWith('asr_')) return null;
+      const id = args!.sessionId;
+      calls.push(cmd);
+      if (cmd === 'asr_start_session') nativeIds.push(id);
+      if (cmd === 'asr_push_audio') {
+        if (id === nativeIds[0]) {
+          fireAsrText({ session_id: id, transcript: 'We need a unique', delta: 'We need a unique', audio_end_sec: 0.56 });
+        } else {
+          // A late callback from the flushed decoder must be ignored.
+          fireAsrText({ session_id: nativeIds[0], transcript: 'late stale text.', delta: 'late stale text.', audio_end_sec: 1.12 });
+          fireAsrText({ session_id: id, transcript: after, delta: after, audio_end_sec: 1.12 });
+        }
+      }
+      if (cmd === 'asr_end_session') {
+        if (id !== nativeIds[0]) return after;
+        await drain;
+        fireAsrText({ session_id: id, transcript: before, delta: 'student number', audio_end_sec: 1.12 });
+        return before;
+      }
+      return null;
+    });
+    await asrPipeline.start();
+    const first = asrPipeline.pushAudio(new Int16Array(12000));
+    const pause = asrPipeline.pause();
+    const resumed = asrPipeline.pushAudio(new Int16Array(16000));
+    const stopped = asrPipeline.stop();
+    await first;
+    expect(nativeIds).toHaveLength(1);
+    release();
+    await Promise.all([pause, resumed, stopped]);
+    expect(calls).toEqual([
+      'asr_start_session', 'asr_push_audio', 'asr_end_session',
+      'asr_start_session', 'asr_push_audio', 'asr_end_session',
+    ]);
+    expect(nativeIds[0]).not.toBe(nativeIds[1]);
+    expect(captured.filter(e => e.kind === 'session_started')).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'session_ended')).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'sentence_committed')).toMatchObject([
+      { textEn: before, sessionId: nativeIds[0], audioStartSec: 0, audioEndSec: 0.75 },
+      { textEn: after, sessionId: nativeIds[0], audioStartSec: 0.75, audioEndSec: 1.75 },
+    ]);
+    expect(translate).toHaveBeenCalledTimes(2);
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
+
+  it('stopping while paused commits the partial once without reopening the decoder', async () => {
+    const text = 'Unique number';
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_end_session') return text;
+      return null;
+    });
+    await asrPipeline.start();
+    const id = (asrPipeline as unknown as { sessionId: string }).sessionId;
+    fireAsrText({ session_id: id, transcript: text, delta: text, audio_end_sec: 0.56 });
+    await Promise.all([asrPipeline.pause(), asrPipeline.stop()]);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'asr_start_session')).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'asr_end_session')).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'sentence_committed')).toMatchObject([{ textEn: text }]);
+    expect(captured.filter(e => e.kind === 'partial_text').pop()).toMatchObject({ text: '' });
   });
 });
 

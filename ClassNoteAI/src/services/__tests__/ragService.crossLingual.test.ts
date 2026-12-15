@@ -59,6 +59,10 @@ vi.mock('../embeddingService', () => ({
     generateLocalEmbedding: generateEmbeddingMock,
 }));
 
+vi.mock('../storageService', () => ({
+    storageService: { listLectures: async () => [{ id: 'lecture-1', course_id: 'course-1', title: 'OS' }] },
+}));
+
 vi.mock('../chunkingService', () => ({
     chunkingService: { chunkText: vi.fn() },
 }));

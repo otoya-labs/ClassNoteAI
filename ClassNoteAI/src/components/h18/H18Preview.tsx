@@ -1,25 +1,6 @@
 /**
- * H18Preview · v0.7.0 (revised)
- *
- * 對應 docs/design/h18-deep/h18-inbox-preview.jsx，但 v0.7+ 把
- * 「課程描述 descBox」拿掉，改由 AI 摘要 (syllabus.overview) 直接
- * 取代 — 使用者既然在這頁就是要快速看「這堂課接下來怎樣」，文謅謅
- * 的描述就移除。
- *
- * 結構：
- *   - 標題列 (course chip + instructor)
- *   - hero 標題 + 副 (上課時間、地點、堂數)
- *   - ✦ AI 摘要      ← 取代原本 descBox（吃 overview / description）
- *   - 待辦 / 提醒    ← 下一堂、進度、Canvas 公告 (RSS 占位)
- *   - 相關筆記        ← 最近 lecture 列表
- *   - actions
- *
- * 接得到後端的：course.title / instructor / syllabus_info.overview /
- *   listLecturesByCourse / start_date+end_date+time → 下一堂日期。
- *
- * 留白：
- *  - Canvas RSS 真的抓 — 留 phase 2，先顯示「未設定」連到課程編輯。
- *  - 鍵盤快速鍵 footer 顯示但 disabled。
+ * 首頁課程預覽顯示課綱摘要、下一堂課、近期課堂及已設定的 Canvas 公告和行事曆。
+ * 點選收件匣項目時改顯示內文，可標記完成、推遲、開啟課程或返回首頁概覽。
  */
 
 import { calendarDate } from '../../utils/calendarDate';
@@ -57,7 +38,8 @@ export interface H18PreviewProps {
     course: Course | null;
     onOpenCourse: (courseId: string) => void;
     onOpenLecture: (courseId: string, lectureId: string) => void;
-    effectiveTheme: 'light' | 'dark';
+    onEditCourse: (courseId: string) => void;
+    onAskCourse: (courseId: string) => void;
     /** v0.7.x Phase B: focused inbox item from H18Inbox click. When set,
      *  preview switches to "focus mode" and shows the item's full content. */
     focusedInboxItem?: InboxItem | null;
@@ -112,14 +94,14 @@ interface NextLecture {
     daysAway: number;
 }
 
-function computeNextLecture(course: Course): NextLecture | null {
+function computeNextLecture(course: Course, now: Date): NextLecture | null {
     const sy = course.syllabus_info;
     if (!sy?.time) return null;
     const weekdays = parseWeekdaysFromTime(sy.time);
     if (weekdays.size === 0) return null;
 
-    const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const timeRange = extractTimeRange(sy.time);
 
     let endLimit: Date | null = null;
     if (sy.end_date) {
@@ -145,6 +127,12 @@ function computeNextLecture(course: Course): NextLecture | null {
         if (endLimit && cur > endLimit) return null;
         const internal = cur.getDay() === 0 ? 7 : cur.getDay();
         if (weekdays.has(internal)) {
+            // Match the inbox's start-time cutoff. Keep weekday-only schedules usable.
+            if (i === 0 && timeRange) {
+                const [hour, minute] = timeRange.split('-')[0].split(':').map(Number);
+                cur.setHours(hour, minute);
+                if (cur < now) continue;
+            }
             return { date: cur, daysAway: i };
         }
     }
@@ -157,28 +145,26 @@ function describeNextLecture(next: NextLecture): string {
     return `${next.daysAway} 天後`;
 }
 
-export default function H18Preview({
-    course,
-    onOpenCourse,
-    onOpenLecture,
-    effectiveTheme,
-    focusedInboxItem,
-    onClearFocus,
-}: H18PreviewProps) {
-    // ─── focus mode short-circuit ─────────────────────────────────
-    // 當 user click inbox row 時，preview 整片變成該 item 的詳情視圖
-    // (取代既有的 course-mode 內容)。避免改動既有 course-mode 邏輯。
-    if (focusedInboxItem) {
+export default function H18Preview(props: H18PreviewProps) {
+    if (props.focusedInboxItem) {
         return (
             <FocusedInboxItemView
-                item={focusedInboxItem}
-                onClear={onClearFocus ?? (() => undefined)}
-                onOpenCourse={onOpenCourse}
-                effectiveTheme={effectiveTheme}
+                item={props.focusedInboxItem}
+                onClear={props.onClearFocus ?? (() => undefined)}
+                onOpenCourse={props.onOpenCourse}
             />
         );
     }
+    return <CoursePreview key={props.course?.id} {...props} />;
+}
 
+function CoursePreview({
+    course,
+    onOpenCourse,
+    onOpenLecture,
+    onEditCourse,
+    onAskCourse,
+}: H18PreviewProps) {
     const [lectures, setLectures] = useState<Lecture[]>([]);
     const { settings } = useAppSettings();
     const [previewItem, setPreviewItem] = useState<CanvasPreviewItem | null>(null);
@@ -217,9 +203,15 @@ export default function H18Preview({
         return overview || desc || '';
     }, [course]);
 
+    const [now, setNow] = useState(() => new Date());
+    useEffect(() => {
+        if (!course?.syllabus_info?.time) return;
+        const timer = setInterval(() => setNow(new Date()), 60_000);
+        return () => clearInterval(timer);
+    }, [course?.syllabus_info?.time]);
     const nextLecture = useMemo(
-        () => (course ? computeNextLecture(course) : null),
-        [course],
+        () => (course ? computeNextLecture(course, now) : null),
+        [course, now],
     );
 
     const lectureCountTotal = course?.syllabus_info?.schedule?.length ?? 0;
@@ -272,7 +264,7 @@ export default function H18Preview({
                 <div className={s.empty}>
                     <p className={s.emptyTitle}>沒有選課程</p>
                     <p className={s.emptyHint}>
-                        從左側 rail 點 course chip 或日曆上的 event 選一門課查看預覽。
+                        在左側新增課程，或點選行事曆上的課程查看預覽。
                     </p>
                 </div>
             </div>
@@ -299,7 +291,6 @@ export default function H18Preview({
                     {course.title}
                 </span>
                 {instructor && <span className={s.headMeta}>{instructor}</span>}
-                <div className={s.headIcons} aria-hidden>⤺ ⤻ ⋯</div>
             </div>
             <div className={s.body}>
                 <h2 className={s.title}>{course.title}</h2>
@@ -310,23 +301,21 @@ export default function H18Preview({
                     {lectures.length} 堂課
                 </div>
 
-                {/* AI 摘要 — 取代原本 description；用 H18 tokens 跟著主題 */}
                 <div className={s.aiBox}>
                     <div className={s.aiEyebrow}>
-                        ✦ AI 摘要
-                        {!summary && ' · 待生成'}
+                        {course.syllabus_info?.overview?.trim() ? '課綱摘要' : '課程簡介'}
                     </div>
                     {summary ? (
                         <div className={s.aiBody}>{summary}</div>
                     ) : (
                         <div className={`${s.aiBody} ${s.aiBodyDim}`}>
-                            還沒生成 — 在「課程編輯」上傳 PDF / 課綱，或按「⟳ 重新生成」就會出現。
+                            尚無簡介。可在「編輯課程」補上課綱資訊。
                         </div>
                     )}
                 </div>
 
-                {/* 待辦 / 提醒 — 下一堂 + 進度 + Canvas RSS 占位 */}
-                <div className={s.sectionHead}>待辦 / 提醒</div>
+                {/* 待辦 / 提醒 */}
+                {(nextLecture || lectureCountTotal > 0) && <div className={s.sectionHead}>待辦 / 提醒</div>}
                 <div className={s.todoList}>
                     {nextLecture && (
                         <div className={s.todoRow}>
@@ -441,12 +430,12 @@ export default function H18Preview({
                             {!hasAnnouncementsRss && (
                                 <button
                                     type="button"
-                                    onClick={() => onOpenCourse(course.id)}
+                                    onClick={() => onEditCourse(course.id)}
                                     className={`${s.todoRow} ${s.todoRowAction}`}
                                     title="到「課程編輯」填這門課的 Canvas 公告 RSS URL"
                                 >
                                     <span className={s.todoIcon}>＋</span>
-                                    <span className={s.todoTitle}>公告 RSS (per-course)</span>
+                                    <span className={s.todoTitle}>課程公告 RSS</span>
                                     <span className={s.todoMeta}>
                                         未設定 · 點此編輯
                                     </span>
@@ -463,11 +452,11 @@ export default function H18Preview({
                 )}
 
                 {/* 相關筆記 — 最近的 lecture（vs design 的「相關筆記 · 3」） */}
-                <div className={s.sectionHead}>相關筆記 · {recent.length}</div>
+                <div className={s.sectionHead}>最近課堂 · {recent.length}</div>
                 <div className={s.lectureList}>
                     {recent.length === 0 && (
                         <div className={s.descMissing} style={{ padding: 8, fontSize: 11 }}>
-                            還沒有課堂 — 點 rail 的課程進去新增。
+                            尚無課堂。請到課堂列表新增。
                         </div>
                     )}
                     {recent.map((lec) => (
@@ -497,25 +486,13 @@ export default function H18Preview({
                     >
                         進課堂列表
                     </button>
-                    <button type="button" className={s.btnGhost} disabled title="reminders 後端後啟用">
-                        延後
+                    <button type="button" className={s.btnGhost} onClick={() => onEditCourse(course.id)}>
+                        編輯課程
                     </button>
-                    <button type="button" className={s.btnGhost} disabled title="reminders 後端後啟用">
-                        標記完成
+                    <button type="button" className={s.btnGhost} onClick={() => onAskCourse(course.id)}>
+                        詢問課程 AI
                     </button>
                 </div>
-            </div>
-            <div className={s.foot}>
-                {/* TODO(S3a): 這四顆是 preview-local nav，沒進 keymapService
-                 *  ActionId 表 (J/K/E/H/⌘/ 跟全域動作沒重疊)。等 keymap
-                 *  expand 多支 inbox-action 再接。 */}
-                <span><span className={s.kbd}>J/K</span> 上下</span>
-                <span><span className={s.kbd}>E</span> 完成</span>
-                <span><span className={s.kbd}>H</span> 延後</span>
-                <span><span className={s.kbd}>⌘/</span> 問 AI</span>
-                <span className={s.themeMode}>
-                    {effectiveTheme === 'dark' ? '●' : '○'} {effectiveTheme}
-                </span>
             </div>
 
             {previewItem && (
@@ -579,12 +556,10 @@ function FocusedInboxItemView({
     item,
     onClear,
     onOpenCourse,
-    effectiveTheme,
 }: {
     item: InboxItem;
     onClear: () => void;
     onOpenCourse: (courseId: string) => void;
-    effectiveTheme: 'light' | 'dark';
 }) {
     const externalUrl =
         item.type === 'announcement'
@@ -760,7 +735,7 @@ function FocusedInboxItemView({
                                 type="button"
                                 className={s.btnGhost}
                                 onClick={handleDone}
-                                title="標記為完成 (E)"
+                                title="標記為完成"
                             >
                                 ✓ 完成
                             </button>
@@ -769,7 +744,7 @@ function FocusedInboxItemView({
                                     type="button"
                                     className={s.btnGhost}
                                     onClick={() => setSnoozeOpen((o) => !o)}
-                                    title="推遲 (H)"
+                                    title="推遲"
                                     aria-expanded={snoozeOpen}
                                 >
                                     ⏰ 推遲
@@ -808,11 +783,6 @@ function FocusedInboxItemView({
                         </>
                     )}
                 </div>
-            </div>
-            <div className={s.foot}>
-                <span className={s.themeMode}>
-                    {effectiveTheme === 'dark' ? '●' : '○'} {effectiveTheme}
-                </span>
             </div>
         </div>
     );

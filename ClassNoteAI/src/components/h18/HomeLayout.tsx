@@ -37,7 +37,8 @@ export type HomeVariant = 'A' | 'B' | 'C';
 export interface HomeLayoutProps {
     courses: Course[];
     selectedCourse: Course | null;
-    effectiveTheme: 'light' | 'dark';
+    onEditCourse: (courseId: string) => void;
+    onAskCourse: (courseId: string) => void;
     variant?: HomeVariant;
     onPickCourse: (courseId: string) => void;
     onOpenCourse: (courseId: string) => void;
@@ -72,21 +73,24 @@ function weekRange(): string {
 export default function HomeLayout({
     courses,
     selectedCourse,
-    effectiveTheme,
+    onEditCourse,
+    onAskCourse,
     variant = 'A',
     onPickCourse,
     onOpenCourse,
     onOpenLecture,
     onStartNewLecture,
 }: HomeLayoutProps) {
-    // Click 一條 inbox row → focus 該 item 在 Preview 顯示詳情
-    // (Phase B 會把 Preview 改成接收這個 prop 進 focus mode)
     const [focusedItem, setFocusedItem] = useState<InboxItem | null>(null);
 
     const calendar = (compact = false, onlyToday = false) => (
         <H18Calendar
             courses={courses}
-            onPickCourse={onPickCourse}
+            onPickCourse={(courseId) => {
+                setFocusedItem(null);
+                if (variant === 'C') onOpenCourse(courseId);
+                else onPickCourse(courseId);
+            }}
             onlyToday={onlyToday}
             compact={compact}
         />
@@ -104,7 +108,8 @@ export default function HomeLayout({
             course={selectedCourse}
             onOpenCourse={onOpenCourse}
             onOpenLecture={onOpenLecture}
-            effectiveTheme={effectiveTheme}
+            onEditCourse={onEditCourse}
+            onAskCourse={onAskCourse}
             focusedInboxItem={focusedItem}
             onClearFocus={() => setFocusedItem(null)}
         />
@@ -142,7 +147,7 @@ export default function HomeLayout({
                     {calendar()}
                 </div>
                 {/* 右：Inbox 440px */}
-                <div className={s.inboxSide}>{inbox}</div>
+                <div className={s.inboxSide}>{focusedItem ? preview : inbox}</div>
             </div>
         );
     }

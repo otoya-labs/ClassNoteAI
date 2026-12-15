@@ -1,5 +1,5 @@
 /**
- * Global ⌘K search index — courses + lectures + actions.
+ * Global search index — courses + lectures + actions.
  *
  * 對應 docs/design/h18-deep/h18-nav-pages.jsx SearchOverlay (L27+) 的
  * allItems 邏輯，但用真實 storageService 資料填，不是 V3_COURSES mock。
@@ -13,6 +13,7 @@
 
 import MiniSearch from 'minisearch';
 import type { SearchResult } from 'minisearch';
+import type { ActionId } from './__contracts__/keymapService.contract';
 import { storageService } from './storageService';
 import { authService } from './authService';
 import { loadUserNotes } from '../components/h18/userNotesStore';
@@ -30,8 +31,8 @@ export interface SearchItem {
     label: string;
     /** Display sub-label (line 2) */
     sub: string;
-    /** Optional keyboard shortcut to render */
-    shortcut?: string;
+    /** Resolve the current binding at render time, even for cached results. */
+    shortcutAction?: ActionId;
     /** Indexed text (combined) */
     indexText: string;
     /** courseId if this is a course or course-scoped note */
@@ -56,7 +57,7 @@ class GlobalSearchService {
             'group',
             'label',
             'sub',
-            'shortcut',
+            'shortcutAction',
             'courseId',
             'lectureId',
             'action',
@@ -106,7 +107,7 @@ class GlobalSearchService {
 
                 // cp75.23 — Finding 8.1: filter out soft-deleted courses
                 // before indexing, and propagate the filter to lectures so
-                // children of trashed courses don't leak into ⌘K. Backend
+                // children of trashed courses don't leak into search. Backend
                 // already filters lecture-level `is_deleted=true`, but the
                 // parent-course check is purely client-side.
                 const courses = allCourses.filter((c) => !c.is_deleted);
@@ -185,7 +186,7 @@ class GlobalSearchService {
                         group: '動作',
                         label: '回到首頁',
                         sub: '今日 / 行事曆 / Inbox',
-                        shortcut: '⌘H',
+                        shortcutAction: 'goHome',
                         indexText: 'home 首頁 home',
                         action: 'home',
                     },
@@ -195,7 +196,7 @@ class GlobalSearchService {
                         group: '動作',
                         label: '新增課程',
                         sub: '從 PDF 大綱、貼文字、URL 啟動 AI',
-                        shortcut: '⌘N',
+                        shortcutAction: 'newCourse',
                         indexText: '新增 課程 add course new',
                         action: 'add-course',
                     },
@@ -205,7 +206,6 @@ class GlobalSearchService {
                         group: '動作',
                         label: '開啟 AI 助教',
                         sub: '全螢幕對話',
-                        shortcut: '⌘J',
                         indexText: 'ai 助教 assistant',
                         action: 'open-ai',
                     },
@@ -215,7 +215,7 @@ class GlobalSearchService {
                         group: '動作',
                         label: '設定',
                         sub: '個人 / 轉錄 / 翻譯 / 雲端 / 介面 / 音訊 / 資料',
-                        shortcut: '⌘,',
+                        shortcutAction: 'goProfile',
                         indexText: '設定 settings profile',
                         action: 'open-settings',
                     },
@@ -269,7 +269,7 @@ class GlobalSearchService {
             group: h.group,
             label: h.label,
             sub: h.sub,
-            shortcut: h.shortcut,
+            shortcutAction: h.shortcutAction,
             indexText: '',
             courseId: h.courseId,
             lectureId: h.lectureId,
