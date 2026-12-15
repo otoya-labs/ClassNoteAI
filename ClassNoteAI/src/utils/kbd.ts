@@ -19,6 +19,8 @@
  * service in everywhere would couple unrelated UI to the singleton.
  */
 
+import { getPlatform } from './platform';
+
 /** OS family — only what the modifier-key rendering branches on. */
 export type OS = 'mac' | 'win' | 'linux';
 
@@ -30,12 +32,8 @@ export type OS = 'mac' | 'win' | 'linux';
  * real runtime never re-platforms.
  */
 export function detectOS(): OS {
-    if (typeof navigator === 'undefined') return 'win';
-    const platform = (navigator.platform || '').toLowerCase();
-    const ua = (navigator.userAgent || '').toLowerCase();
-    if (platform.includes('mac') || ua.includes('mac os x')) return 'mac';
-    if (platform.includes('linux') || ua.includes('linux')) return 'linux';
-    return 'win';
+    const platform = getPlatform();
+    return platform === 'macos' ? 'mac' : platform === 'linux' ? 'linux' : 'win';
 }
 
 /**

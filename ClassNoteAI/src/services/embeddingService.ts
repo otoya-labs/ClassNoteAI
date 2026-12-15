@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 class EmbeddingService {
     private isLoaded = false;
     private loadingPromise: Promise<void> | null = null;
+    private loadingOffline = false;
     /** In-flight download promise. Deduplicated so parallel `ensureLoaded`
      *  calls share one download instead of racing each other. */
     private downloadPromise: Promise<void> | null = null;
@@ -22,20 +23,28 @@ class EmbeddingService {
     /**
      * 確保模型已加載
      */
-    async ensureLoaded(): Promise<void> {
+    async ensureLoaded({ allowDownload = true } = {}): Promise<void> {
         if (this.isLoaded) return;
 
         // 如果正在加載中，等待加載完成
         if (this.loadingPromise) {
-            await this.loadingPromise;
+            const retryWithDownload = allowDownload && this.loadingOffline;
+            try {
+                await this.loadingPromise;
+            } catch (err) {
+                // An index build may have joined a search-only, offline load.
+                if (!retryWithDownload) throw err;
+                return this.ensureLoaded();
+            }
             return;
         }
 
-        this.loadingPromise = this.doLoad();
+        this.loadingOffline = !allowDownload;
+        this.loadingPromise = this.doLoad(allowDownload);
         await this.loadingPromise;
     }
 
-    private async doLoad(): Promise<void> {
+    private async doLoad(allowDownload: boolean): Promise<void> {
         try {
             const modelsDir = await this.getModelDir();
             // BAAI/bge-small-en-v1.5 — 標準 BERT (384-d, ~33MB)，Candle 原生支援。
@@ -74,7 +83,7 @@ class EmbeddingService {
                     msg.includes('Model file not found') ||
                     msg.includes('損壞') ||
                     msg.includes('下載未完成');
-                if (!needsDownload) throw err;
+                if (!allowDownload || !needsDownload) throw err;
                 console.warn('[EmbeddingService] 偵測到模型檔案缺失/不完整，自動下載 (~33MB)...');
                 await this.ensureDownloaded();
                 // Retry. If this second attempt also fails, surface the

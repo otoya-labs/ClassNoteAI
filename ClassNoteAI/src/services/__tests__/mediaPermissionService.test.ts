@@ -16,7 +16,7 @@
  * Pure function tests; no jsdom interactions needed.
  */
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { mediaPermissionService } from '../mediaPermissionService';
 
 function makeDOMError(name: string, message = `${name} message`): Error {
@@ -27,19 +27,32 @@ function makeDOMError(name: string, message = `${name} message`): Error {
 
 describe('mediaPermissionService.normalizeMicrophoneError', () => {
     describe('regression #94 — OS-specific breadcrumbs in permission-denied message', () => {
-        // PR #111 dropped these in its first cut; the fixup restored them.
-        // If a future refactor wants to consolidate the message, it must
-        // either (a) keep both OS path strings or (b) update this test
-        // alongside a deliberate UX decision.
-        it('NotAllowedError mentions BOTH macOS and Windows system-settings paths', () => {
+        afterEach(() => vi.unstubAllGlobals());
+
+        it('only shows Windows desktop app instructions on Windows', () => {
+            vi.stubGlobal('navigator', { platform: 'Win32' });
+            const out = mediaPermissionService.normalizeMicrophoneError(makeDOMError('NotAllowedError'));
+            expect(out.message).toContain('Windows');
+            expect(out.message).toContain('麥克風隱私權設定');
+            expect(out.message).toContain('桌面應用程式');
+            expect(out.message).not.toContain('macOS');
+        });
+
+        it('only shows macOS system settings on Mac', () => {
+            vi.stubGlobal('navigator', { platform: 'MacIntel' });
             const out = mediaPermissionService.normalizeMicrophoneError(makeDOMError('NotAllowedError'));
             expect(out.message).toContain('macOS');
-            expect(out.message).toContain('Windows');
-            // macOS-specific breadcrumb
+            expect(out.message).not.toContain('Windows');
+            expect(out.message).toContain('隱私權與安全性');
             expect(out.message).toContain('系統偏好設定');
             expect(out.message).toContain('安全性與隱私權');
-            // Windows-specific breadcrumb
-            expect(out.message).toContain('隱私權');
+        });
+
+        it('uses neutral guidance when no platform is available', () => {
+            vi.stubGlobal('navigator', {});
+            const out = mediaPermissionService.normalizeMicrophoneError(makeDOMError('SecurityError'));
+            expect(out.message).toContain('麥克風權限');
+            expect(out.message).not.toMatch(/Windows|macOS/);
         });
 
         it('does NOT mention 瀏覽器 (this is a native app, not a browser)', () => {

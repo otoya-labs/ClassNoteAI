@@ -1,20 +1,13 @@
 /**
  * H18 WindowControls · v0.7.0
  *
- * macOS-style traffic lights：12×12 紅黃綠圓鈕，左 → 右為
- * 關閉 / 最小化 / 最大化。預設呼叫 Tauri webviewWindow API；
- * 可由 props (`onClose`, `onMinimize`, `onMaximize`) 覆寫供測試或
- * 自訂行為使用。
- *
- * 使用情境：
- *   - 嵌入 H18TopBar 左側
- *   - 對應 tauri.conf.json `decorations: false` (TopBar step 才會
- *     真的 flip，本 component 先做出來、capability 加好)
- *   - macOS 上 close 通常是 hide 不 quit；目前直接 close()，待用戶
- *     回饋是否要 hide-on-close
+ * Windows uses right-aligned caption buttons. Other platforms retain
+ * the existing left-aligned traffic lights. Both share the close handler.
  */
 
+import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getPlatform } from '../utils/platform';
 import s from './WindowControls.module.css';
 
 export interface WindowControlsProps {
@@ -32,10 +25,75 @@ const callTauri = (method: 'close' | 'minimize' | 'toggleMaximize') => {
   }
 };
 
+// The main window has no native frame, even before the app shell mounts.
+export function FirstRunTitleBar() {
+  return (
+    <div className={s.firstRun} data-tauri-drag-region>
+      <WindowControls />
+    </div>
+  );
+}
+
+function WindowsControls({ onClose, onMinimize, onMaximize }: Required<WindowControlsProps>) {
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let latest = 0;
+    try {
+      const win = getCurrentWindow();
+      const refresh = async () => {
+        const request = ++latest;
+        try {
+          const value = await win.isMaximized();
+          if (!disposed && request === latest) setMaximized(value);
+        } catch {
+          // Keep the last known state if the native window is closing.
+        }
+      };
+      void refresh();
+      void win.onResized(refresh).then(stop => {
+        if (disposed) stop();
+        else unlisten = stop;
+      }).catch(() => {});
+    } catch {
+      // A browser preview has no Tauri window.
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const maximizeLabel = maximized ? '還原' : '最大化';
+  return (
+    <div className={s.windows} data-tauri-drag-region="false">
+      <button type="button" className={s.caption} title="最小化" aria-label="最小化" onClick={onMinimize}>
+        <svg viewBox="0 0 12 12" aria-hidden><path d="M1 6.5h10" /></svg>
+      </button>
+      <button type="button" className={s.caption} title={maximizeLabel} aria-label={maximizeLabel} onClick={onMaximize}>
+        <svg viewBox="0 0 12 12" aria-hidden>
+          {maximized
+            ? <path d="M3.5 3.5v-2h7v7h-2M1.5 3.5h7v7h-7z" />
+            : <rect x="1.5" y="1.5" width="9" height="9" />}
+        </svg>
+      </button>
+      <button type="button" className={`${s.caption} ${s.captionClose}`} title="關閉視窗" aria-label="關閉視窗" onClick={onClose}>
+        <svg viewBox="0 0 12 12" aria-hidden><path d="M1 1l10 10M11 1L1 11" /></svg>
+      </button>
+    </div>
+  );
+}
+
 export default function WindowControls({ onClose, onMinimize, onMaximize }: WindowControlsProps) {
   const handleClose = onClose ?? (() => callTauri('close'));
   const handleMinimize = onMinimize ?? (() => callTauri('minimize'));
   const handleMaximize = onMaximize ?? (() => callTauri('toggleMaximize'));
+
+  if (getPlatform() === 'windows') {
+    return <WindowsControls onClose={handleClose} onMinimize={handleMinimize} onMaximize={handleMaximize} />;
+  }
 
   return (
     <div className={s.group}>

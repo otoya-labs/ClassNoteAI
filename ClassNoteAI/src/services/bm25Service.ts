@@ -29,13 +29,14 @@ import { embeddingStorageService, type EmbeddingRecord } from './embeddingStorag
 export interface BM25Result {
     chunkId: string;
     score: number;
+    chunk: EmbeddingRecord;
 }
 
 class BM25Service {
     /** Cache of MiniSearch instances keyed by lecture id. Rebuilt when
      *  a lecture's embeddings change (we don't currently subscribe to
      *  that — callers invalidate explicitly via `invalidate`). */
-    private indices: Map<string, { index: MiniSearch; chunks: EmbeddingRecord[] }> = new Map();
+    private indices: Map<string, { index: MiniSearch; chunks: Map<string, EmbeddingRecord> }> = new Map();
 
     /** Build or reuse the index for a lecture. Pulls chunk text from
      *  the embeddings table so we inherit whatever chunking the dense
@@ -50,17 +51,15 @@ class BM25Service {
             storeFields: ['id'],
             searchOptions: {
                 boost: { text: 1 },
-                // BM25-like defaults: MiniSearch uses tf-idf by default;
-                // the combineWith: 'AND' is too strict for user queries
-                // that may include stop words or typos — OR with prefix +
-                // fuzzy gives us graceful fallbacks.
+                // These hits can become cited evidence without any dense
+                // score. "exam" must not match "example" or "examples".
                 combineWith: 'OR',
-                prefix: true,
-                fuzzy: 0.2,
+                prefix: false,
+                fuzzy: false,
             },
         });
         index.addAll(chunks.map((c) => ({ id: c.id, text: c.chunkText })));
-        const entry = { index, chunks };
+        const entry = { index, chunks: new Map(chunks.map(c => [c.id, c])) };
         this.indices.set(lectureId, entry);
         return entry;
     }
@@ -74,10 +73,18 @@ class BM25Service {
      *  Callers fuse this with dense results via RRF, so the absolute
      *  score doesn't need to be cross-method-comparable. */
     public async search(lectureId: string, query: string, topK = 20): Promise<BM25Result[]> {
-        if (!query.trim()) return [];
-        const { index } = await this.ensureIndex(lectureId);
-        const hits = index.search(query).slice(0, topK);
-        return hits.map((h) => ({ chunkId: String(h.id), score: h.score }));
+        // A hit on "what is the" alone is not evidence for the subject
+        // of the question, especially with no embedding model available.
+        const terms = query.replace(/\b(?:a|an|the|and|of|on|in|at|for|to|about|that|this|it|was|is|are|be|do|does|did|what|where|how|why|when|which|who|can|could|you|please|me|explain|tell|lecture|class|course)\b/gi, ' ').trim();
+        if (!terms) return [];
+        const { index, chunks } = await this.ensureIndex(lectureId);
+        const hits = index.search(terms).slice(0, topK);
+        return hits.flatMap(h => {
+            const chunk = chunks.get(String(h.id));
+            return chunk && chunk.lectureId === lectureId
+                ? [{ chunkId: chunk.id, score: h.score, chunk }]
+                : [];
+        });
     }
 }
 
