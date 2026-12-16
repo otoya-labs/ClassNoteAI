@@ -42,7 +42,7 @@ jobs:
   merge:
     # Both platform jobs notify us. Only one run may publish a given tag.
     concurrency:
-      group: merge-update-${{ inputs.tag || github.event.workflow_run.head_branch }}
+      group: merge-update-${{ (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.display_title) || format('Rebuild {0}', inputs.tag || github.event.workflow_run.head_branch) }}
       cancel-in-progress: false
     # Proceed when:
     # (a) triggered by a successful release workflow on a tag ref, OR
@@ -50,7 +50,10 @@ jobs:
     if: >
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
+       (startsWith(github.event.workflow_run.head_branch, 'v') ||
+        (github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.event == 'workflow_dispatch' &&
+         startsWith(github.event.workflow_run.display_title, 'Rebuild v'))))
       || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -61,11 +64,16 @@ jobs:
           DISPATCH_TAG: ${{ inputs.tag }}
           RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "tag=$DISPATCH_TAG"    >> "$GITHUB_OUTPUT"
             echo "skip_wait=true"       >> "$GITHUB_OUTPUT"
           else
+            if [[ "$RUN_BRANCH" == main ]]; then
+              RUN_BRANCH="${RUN_TITLE#Rebuild }"
+              [[ "$RUN_BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            fi
             echo "tag=$RUN_BRANCH"      >> "$GITHUB_OUTPUT"
             echo "skip_wait=false"      >> "$GITHUB_OUTPUT"
             case "$RUN_WORKFLOW" in
@@ -94,10 +102,10 @@ jobs:
             PEER_RUN=$(gh run list \
               -R "${GITHUB_REPOSITORY}" \
               --workflow "$PEER" \
-              --branch "$TAG" \
-              --limit 1 \
-              --json status,conclusion \
-              --jq '.[0]')
+              --limit 50 \
+              --json headBranch,event,displayTitle,status,conclusion |
+              jq --arg tag "$TAG" '[.[] | select(.headBranch == $tag or
+                (.event == "workflow_dispatch" and .headBranch == "main" and .displayTitle == ("Rebuild " + $tag)))][0]')
             STATUS=$(echo "$PEER_RUN" | jq -r '.status // "missing"')
             CONCLUSION=$(echo "$PEER_RUN" | jq -r '.conclusion // ""')
             echo "attempt=$i peer status=$STATUS conclusion=$CONCLUSION"
