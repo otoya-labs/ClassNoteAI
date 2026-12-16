@@ -6,6 +6,11 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SMOKE_RUNNER -ne 'github-hosted') {
 }
 
 $expected = '0.7.2'
+$variant = $env:SMOKE_VARIANT
+if ($variant -notin @('cpu', 'cuda')) { throw 'Expected cpu or cuda.' }
+$suffix = if ($variant -eq 'cuda') { '-cuda' } else { '' }
+$platform = "windows-x86_64$suffix"
+$targetName = "ClassNoteAI_$($expected)_x64$suffix-setup.exe"
 $releases = 'https://github.com/otoya-labs/ClassNoteAI/releases'
 $scratch = Join-Path $env:RUNNER_TEMP 'updater-smoke'
 $source = Join-Path $env:GITHUB_WORKSPACE 'old\ClassNoteAI\src-tauri'
@@ -30,8 +35,12 @@ function Get-AppVersion([string]$Path) {
 if ($Phase -eq 'Install') {
     if (Test-Path -LiteralPath $appDir) { throw 'Refusing to overwrite an existing installation.' }
     New-Item -ItemType Directory -Path $scratch | Out-Null
-    $installerName = 'ClassNoteAI_0.7.1_x64-setup.exe'
-    $baselineSha = 'c2c3c029fb986efa1cb1681097cc593363b4acce846a7f5a119c39dfd58ff09b'
+    $installerName = "ClassNoteAI_0.7.1_x64$suffix-setup.exe"
+    $baselineSha = if ($variant -eq 'cuda') {
+        '8c9b554a0df096c4a28b446d0e31377976c75f53036544a50bd8933c13d2fd61'
+    } else {
+        'c2c3c029fb986efa1cb1681097cc593363b4acce846a7f5a119c39dfd58ff09b'
+    }
     foreach ($name in @('latest.json', $installerName)) {
         curl.exe --fail --silent --show-error --location --retry 3 --max-time 360 --output "$scratch\$name" "$releases/download/v0.7.1/$name"
         if ($LASTEXITCODE -ne 0) { throw "Baseline download failed for $name" }
@@ -40,7 +49,7 @@ if ($Phase -eq 'Install') {
     if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $baselineSha) {
         throw 'Baseline installer digest mismatch.'
     }
-    node "$PSScriptRoot\..\verify-updater-signatures.cjs" 0.7.1 windows-x86_64 $scratch
+    node "$PSScriptRoot\..\verify-updater-signatures.cjs" 0.7.1 $platform $scratch
     if ($LASTEXITCODE -ne 0) { throw 'Baseline signature verification failed.' }
     $setup = Start-Process -FilePath $installer -WindowStyle Hidden -ArgumentList '/S' -PassThru -Wait
     if ($setup.ExitCode -ne 0 -or (Get-AppVersion $appPath) -ne '0.7.1') {
@@ -51,7 +60,7 @@ if ($Phase -eq 'Install') {
     Copy-Item -LiteralPath "$appDir\resources\ort\onnxruntime.dll" -Destination "$source\resources\ort\onnxruntime.dll"
     Copy-Item -LiteralPath "$appDir\binaries\llama-server.exe" -Destination "$source\resources\binaries\llama-server.exe"
     if (!(Test-Path -LiteralPath "$appDir\resources\silero\silero_vad.onnx")) { throw 'Missing Silero resource.' }
-    Write-Host 'Installed verified CPU 0.7.1 and staged original native resources.'
+    Write-Host "Installed verified $variant 0.7.1 and staged original native resources."
     return
 }
 
@@ -67,9 +76,9 @@ function Wait-StableRelease {
             $manifest = $null
         }
         if ($manifest.version -eq $expected) {
-            $entry = $manifest.platforms.'windows-x86_64'
-            if (!$entry.signature -or $entry.url -ne "$releases/download/v$expected/ClassNoteAI_$($expected)_x64-setup.exe") {
-                throw 'Unexpected Windows CPU entry in the stable manifest.'
+            $entry = $manifest.platforms.$platform
+            if (!$entry.signature -or $entry.url -ne "$releases/download/v$expected/$targetName") {
+                throw "Unexpected $platform entry in the stable manifest."
             }
             Write-Host "Stable $expected is public. The app will check it independently."
             return
@@ -93,6 +102,9 @@ Copy-Item -LiteralPath $patched -Destination $appPath -Force
 if ((Get-FileHash -LiteralPath $appPath).Hash -ne $patchedHash) { throw 'Repaired 0.7.1 copy failed.' }
 Write-Host "Replaced the 0.7.1 executable only. SHA256 $patchedHash"
 Wait-StableRelease
+$observed = Join-Path $scratch 'observed'
+New-Item -ItemType Directory -Path $observed | Out-Null
+Copy-Item -LiteralPath "$scratch\stable.json" -Destination "$observed\latest.json"
 
 # Launch once. Only observe the application's own update and the NSIS restart.
 try {
@@ -105,6 +117,15 @@ try {
         if (Test-Path -LiteralPath "$profileDir\agent-bridge.json") { throw 'Agent bridge unexpectedly enabled.' }
         if (!$old.HasExited) { continue }
         if ($old.ExitCode -ne 0) { throw "Patched app exited with $($old.ExitCode)." }
+        # Tauri 2.10.1 stages the actual NSIS installer here before exiting.
+        # Verify those bytes against the selected variant, without launching it.
+        if (!(Test-Path -LiteralPath "$observed\$targetName")) {
+            $installers = @(Get-ChildItem -Path "$env:TEMP\ClassNoteAI-*-updater-*\ClassNoteAI-*-installer.exe" -File)
+            if ($installers.Count -ne 1) { throw "Expected one Tauri download, found $($installers.Count)." }
+            Copy-Item -LiteralPath $installers[0].FullName -Destination "$observed\$targetName"
+            node "$PSScriptRoot\..\verify-updater-signatures.cjs" $expected $platform $observed
+            if ($LASTEXITCODE -ne 0) { throw 'Actual update download failed signature verification.' }
+        }
         $app = Get-Process -Name classnoteai -ErrorAction SilentlyContinue |
             Where-Object { $_.Id -ne $old.Id -and $_.Path -eq $appPath } | Select-Object -First 1
         if (!$app -or !$app.MainWindowHandle.ToInt64()) { continue }
@@ -114,7 +135,8 @@ try {
         if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle.ToInt64()) {
             throw 'The updated app exited or stopped responding at startup.'
         }
-        $result = "Windows x64 CPU patched 0.7.1 (PID $($old.Id)) to stable $expected (PID $($app.Id)). Automatic installation and responsive restart confirmed."
+        if ($variant -eq 'cuda' -and !(Test-Path -LiteralPath "$appDir\cublas64_12.dll")) { throw 'CUDA runtime missing after upgrade.' }
+        $result = "Windows x64 $variant patched 0.7.1 (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
         return

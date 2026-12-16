@@ -2,12 +2,22 @@ name: Windows stable updater smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: Windows installer to exercise
+        type: choice
+        options: [both, cpu, cuda]
+        default: both
 
 permissions:
   contents: read
 
 jobs:
   upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.variant == 'cpu' && '["cpu"]' || inputs.variant == 'cuda' && '["cuda"]' || '["cpu","cuda"]') }}
     # Match the Visual Studio 17 CMake generator and vcvars64 below.
     runs-on: windows-2022
     timeout-minutes: 110
@@ -17,6 +27,7 @@ jobs:
       PYTHONUTF8: "1"
       CARGO_NET_RETRY: "5"
       CNAI_AGENT_BRIDGE: "0"
+      SMOKE_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,7 +48,7 @@ jobs:
         with:
           version: "18"
           directory: ${{ runner.temp }}/llvm
-      - name: Verify and install the original 0.7.1 CPU release
+      - name: Verify and install the original 0.7.1 ${{ matrix.variant }} release
         shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
@@ -52,7 +63,7 @@ jobs:
           bash src-tauri/scripts/bootstrap-vendor.sh
           npm ci --prefer-offline
           npm run build
-      - name: Build the patched 0.7.1 CPU app with embedded web assets
+      - name: Build the patched 0.7.1 ${{ matrix.variant }} app with embedded web assets
         working-directory: old/ClassNoteAI/src-tauri
         shell: cmd
         env:
@@ -65,10 +76,10 @@ jobs:
           TAURI_CONFIG: '{"plugins":{"updater":{"windows":{"installMode":"passive"}}}}'
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cargo build --locked --features tauri/custom-protocol --bin classnoteai
+          cargo build --locked --features tauri/custom-protocol${{ matrix.variant == 'cuda' && ',bundle-cuda' || '' }} --bin classnoteai
       - uses: actions/upload-artifact@v4
         with:
-          name: patched-0.7.1-test-only
+          name: patched-0.7.1-test-only-${{ matrix.variant }}
           path: old/ClassNoteAI/src-tauri/target/debug/classnoteai.exe
           if-no-files-found: error
           retention-days: 3
@@ -82,7 +93,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: updater-smoke-logs
+          name: updater-smoke-logs-${{ matrix.variant }}
           path: ${{ runner.temp }}/updater-smoke/*.log
           if-no-files-found: ignore
           retention-days: 3
