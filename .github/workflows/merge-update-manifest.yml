@@ -62,7 +62,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
-          RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
+          # A custom run-name can replace workflow_run.name on dispatch.
+          RUN_WORKFLOW: ${{ github.event.workflow.path || github.event.workflow_run.path }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ github.token }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
@@ -76,9 +79,12 @@ jobs:
             fi
             echo "tag=$RUN_BRANCH"      >> "$GITHUB_OUTPUT"
             echo "skip_wait=false"      >> "$GITHUB_OUTPUT"
+            if [[ -z "$RUN_WORKFLOW" ]]; then
+              RUN_WORKFLOW=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .path)
+            fi
             case "$RUN_WORKFLOW" in
-              "Build and Release (macOS)")   echo "peer=Build and Release (Windows)" >> "$GITHUB_OUTPUT" ;;
-              "Build and Release (Windows)") echo "peer=Build and Release (macOS)"   >> "$GITHUB_OUTPUT" ;;
+              .github/workflows/release-macos.yml)   echo "peer=release-windows.yml" >> "$GITHUB_OUTPUT" ;;
+              .github/workflows/release-windows.yml) echo "peer=release-macos.yml"   >> "$GITHUB_OUTPUT" ;;
               *) echo "Unknown triggering workflow: $RUN_WORKFLOW"; exit 1 ;;
             esac
           fi
