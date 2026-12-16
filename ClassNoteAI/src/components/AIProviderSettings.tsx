@@ -280,6 +280,7 @@ export default function AIProviderSettings({ forceProviderId, wizard }: AIProvid
 
         {selected?.descriptor.id === LOCAL_PROVIDER_ID && (
           <LocalOpenAIForm
+            onBack={wizard?.back}
             saveLabel={wizard ? '儲存並繼續' : undefined}
             onChange={(saved) => {
               updateState(LOCAL_PROVIDER_ID, { saved });
@@ -306,30 +307,28 @@ export default function AIProviderSettings({ forceProviderId, wizard }: AIProvid
         )}
       </div>
 
-      {wizard && selected && (
+      {wizard && selected && selected.descriptor.id !== LOCAL_PROVIDER_ID && (
         <div className="setup-actions">
           <button type="button" className="setup-button secondary" onClick={wizard.back}>
             返回
           </button>
-          {selected.descriptor.id !== LOCAL_PROVIDER_ID && (
-            <button
-              type="button"
-              className="setup-button primary"
-              disabled={selected.testing || selected.signingIn || (!selected.saved && !selected.value.trim())}
-              onClick={() => {
-                const id = selected.descriptor.id;
-                if (!selected.saved && !onSaveKey(id)) return;
-                setDefaultProviderId(id);
-                if (getDefaultProviderId() !== id) {
-                  updateState(id, { result: { ok: false, message: '無法設定預設 AI 服務，請檢查本機儲存空間。' } });
-                  return;
-                }
-                wizard.next();
-              }}
-            >
-              {selected.saved || selected.descriptor.authType === 'oauth' ? '繼續' : '儲存並繼續'}
-            </button>
-          )}
+          <button
+            type="button"
+            className="setup-button primary"
+            disabled={selected.testing || selected.signingIn || (!selected.saved && !selected.value.trim())}
+            onClick={() => {
+              const id = selected.descriptor.id;
+              if (!selected.saved && !onSaveKey(id)) return;
+              setDefaultProviderId(id);
+              if (getDefaultProviderId() !== id) {
+                updateState(id, { result: { ok: false, message: '無法設定預設 AI 服務，請檢查本機儲存空間。' } });
+                return;
+              }
+              wizard.next();
+            }}
+          >
+            {selected.saved || selected.descriptor.authType === 'oauth' ? '繼續' : '儲存並繼續'}
+          </button>
         </div>
       )}
 

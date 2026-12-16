@@ -87,6 +87,15 @@ describe('SetupWizard AI selection', () => {
         expect(vi.mocked(fetch).mock.calls[0][0]).toBe('http://127.0.0.1:1234/v1/models');
     });
 
+    it('groups local setup navigation and returns without saving', async () => {
+        const user = await openProvider(/本機 AI/);
+        const back = screen.getByRole('button', { name: '返回' });
+        expect(back.parentElement).toContainElement(screen.getByRole('button', { name: '儲存並繼續' }));
+        await user.click(back);
+        expect(await screen.findByRole('button', { name: /跳過此步驟/ })).toBeVisible();
+        expect(readLocalConnection()).toBeNull();
+    });
+
     it('allows returning to the picker before authorizing ChatGPT', async () => {
         const user = await openProvider(/ChatGPT Subscription/);
         expect(screen.getByRole('button', { name: '繼續' })).toBeDisabled();
