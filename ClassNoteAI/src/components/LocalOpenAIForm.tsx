@@ -7,8 +7,8 @@ import {
 import s from './h18/ProfilePage.module.css';
 
 export default function LocalOpenAIForm({
-  onChange, saveLabel = '儲存並設為預設',
-}: { onChange: (saved: boolean) => void; saveLabel?: string }) {
+  onChange, onBack, saveLabel = '儲存並設為預設',
+}: { onChange: (saved: boolean) => void; onBack?: () => void; saveLabel?: string }) {
   const [saved, setSaved] = useState(readLocalConnection);
   const [endpoint, setEndpoint] = useState(saved?.endpoint ?? DEFAULT_LOCAL_ENDPOINT);
   const [models, setModels] = useState<string[]>(saved ? [saved.model] : []);
@@ -122,6 +122,7 @@ export default function LocalOpenAIForm({
       {success && <div role="status" className={s.modalHelp}>{success}</div>}
       {error && <div role="alert" className={s.modalErrorBox}>{error}</div>}
       <div className={s.modalActions}>
+        {onBack && <button type="button" className={s.btn} onClick={onBack}>返回</button>}
         {saved && (
           <button type="button" className={`${s.btn} ${s.btnDanger}`} onClick={() => save(true)} disabled={busy}>
             清除本機設定
