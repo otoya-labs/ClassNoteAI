@@ -120,7 +120,7 @@ vi.mock('../FloatingNotesPanel', () => ({
     default: ({ lectureId }: { lectureId: string }) => <div>Notes for {lectureId}</div>,
 }));
 
-// examMarksStore — 標記考點不在測試範圍。
+// Inspect the exact sentence handed to persistence.
 vi.mock('../../../services/examMarksStore', () => ({
     addExamMark: vi.fn(),
     getExamMarks: vi.fn(() => []),
@@ -128,6 +128,9 @@ vi.mock('../../../services/examMarksStore', () => ({
 
 // ─── Imports (after mocks) ───────────────────────────────────────────
 import H18RecordingPage from '../H18RecordingPage';
+import ConfirmDialog from '../../ConfirmDialog';
+import { addExamMark, getExamMarks } from '../../../services/examMarksStore';
+import { toastService } from '../../../services/toastService';
 import { recordingSessionService } from '../../../services/recordingSessionService';
 import { subtitleService } from '../../../services/subtitleService';
 import { confirmService } from '../../../services/confirmService';
@@ -238,6 +241,7 @@ describe('H18RecordingPage — singleton state on mount', () => {
         await flushAsync();
 
         // Idle 狀態 transport 按鈕文字
+        expect(screen.getByText(/尚未錄音/)).toBeVisible();
         expect(
             screen.getByRole('button', { name: /開始錄音/ }),
         ).toBeInTheDocument();
@@ -288,6 +292,65 @@ describe('H18RecordingPage — singleton state on mount', () => {
         expect(
             screen.getByRole('button', { name: '繼續錄' }),
         ).toBeInTheDocument();
+    });
+});
+
+describe('H18RecordingPage — paused recording and exam marks', () => {
+    async function mountRecording() {
+        recordingSessionService._setStateForTest({
+            status: 'recording', lectureId: 'L1', courseId: 'C1', elapsed: 60,
+            sessionStartMs: Date.now() - 60_000,
+        });
+        render(<><H18RecordingPage courseId="C1" lectureId="L1" onBack={vi.fn()} /><ConfirmDialog /></>);
+        await act(flushAsync);
+    }
+
+    it('keeps a paused recording paused until the user explicitly resumes', async () => {
+        const resume = vi.spyOn(recordingSessionService, 'resume');
+        const stop = vi.spyOn(recordingSessionService, 'stop');
+        await mountRecording();
+        fireEvent.click(screen.getByRole('button', { name: '暫停' }));
+        fireEvent.click(screen.getByRole('button', { name: /結束.*儲存/ }));
+        expect(screen.queryByRole('button', { name: '繼續錄音' })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: '維持暫停' }));
+        await act(flushAsync);
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(screen.getByLabelText('已暫停')).toBeVisible();
+        expect(recordingSessionService.getState().status).toBe('paused');
+        expect(resume).not.toHaveBeenCalled();
+        expect(stop).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: '繼續錄' }));
+        await act(flushAsync);
+        expect(recordingSessionService.getState().status).toBe('recording');
+    });
+
+    it.each(['both', 'zh'] as const)('saves and previews the visible committed caption in %s mode', async mode => {
+        const settings = makeAppSettings();
+        settings.subtitle.display_mode = mode;
+        vi.mocked(storageService.getAppSettings).mockResolvedValueOnce(settings);
+        await mountRecording();
+        act(() => subtitleService.addSegment({
+            id: 'a', roughText: 'English speech', displayText: 'English speech',
+            displayTranslation: '英語演說', source: 'rough', startTime: 0, endTime: 100,
+        }));
+        const text = mode === 'zh' ? '英語演說' : 'English speech';
+        expect(screen.getByText(text)).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: /標記考點/ }));
+        expect(addExamMark).toHaveBeenCalledWith('L1', expect.objectContaining({ elapsedSec: 60, text }));
+        expect(toastService.info).toHaveBeenCalledWith('已標記考點', expect.stringContaining(text));
+    });
+
+    it('distinguishes an empty time mark, a duplicate and a failed write', async () => {
+        await mountRecording();
+        const button = screen.getByRole('button', { name: /標記考點/ });
+        vi.mocked(addExamMark).mockReturnValueOnce('saved').mockReturnValueOnce('duplicate').mockReturnValueOnce('failed');
+        vi.mocked(getExamMarks).mockReturnValueOnce([{ elapsedSec: 60, text: '', markedAtMs: 12 }]);
+        fireEvent.click(button);
+        expect(toastService.info).toHaveBeenCalledWith('已標記時間', expect.stringContaining('共 1 個標記'));
+        fireEvent.click(button);
+        expect(toastService.info).toHaveBeenCalledWith('這個時間附近已有考點', expect.any(String));
+        fireEvent.click(button);
+        expect(toastService.info).toHaveBeenCalledTimes(2);
     });
 });
 

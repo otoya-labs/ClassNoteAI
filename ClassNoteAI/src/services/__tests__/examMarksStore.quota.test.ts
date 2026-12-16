@@ -25,7 +25,8 @@ describe('examMarksStore — quota safety (W14)', () => {
 
     it('persists a mark normally to localStorage', async () => {
         const { addExamMark } = await import('../examMarksStore');
-        addExamMark('lec-1', { elapsedSec: 30, text: 'foo', markedAtMs: 1 });
+        expect(addExamMark('lec-1', { elapsedSec: 30, text: 'foo', markedAtMs: 1 })).toBe('saved');
+        expect(addExamMark('lec-1', { elapsedSec: 31, text: 'bar', markedAtMs: 2 })).toBe('duplicate');
         // cp75.3: key is scoped per user. Tests run unauthenticated so
         // authService.getUserIdSegment() returns 'default_user'.
         const stored = JSON.parse(
@@ -70,11 +71,11 @@ describe('examMarksStore — quota safety (W14)', () => {
                 throw new DOMException('quota', 'QuotaExceededError');
             });
         try {
-            addExamMark('lec-quota-toast', {
+            expect(addExamMark('lec-quota-toast', {
                 elapsedSec: 5,
                 text: '',
                 markedAtMs: 3,
-            });
+            })).toBe('failed');
             await vi.waitFor(() => {
                 expect(toastSpy).toHaveBeenCalled();
             });

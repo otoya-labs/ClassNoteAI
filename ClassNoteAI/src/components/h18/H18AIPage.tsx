@@ -24,13 +24,10 @@ export interface H18AIPageProps {
 }
 
 export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
-    const { msgs, streaming, send, clear, scopeKey } = useAIHistory(aiContext);
-    const [input, setInput] = useState('');
+    const { msgs, streaming, send, clear, draft: input, setDraft: setInput } = useAIHistory(aiContext);
     const scope = aiContext?.kind === 'lecture' ? '課堂對話' : aiContext?.kind === 'course' ? '課程對話' : '全域對話';
     const inputRef = useRef<HTMLInputElement | null>(null);
     const bodyRef = useRef<HTMLDivElement | null>(null);
-
-    useEffect(() => { setInput(''); }, [scopeKey]);
 
     useEffect(() => {
         const t = setTimeout(() => inputRef.current?.focus(), 80);
@@ -56,9 +53,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
 
     const handleSend = () => {
         if (!input.trim() || streaming) return;
-        const t = input;
-        setInput('');
-        void send(t, aiContext);
+        void send(input, aiContext);
     };
 
     const userMsgCount = msgs.filter((m) => m.role === 'user' && !m.hint).length;
@@ -83,21 +78,20 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                 <button
                     type="button"
                     onClick={async () => {
-                        if (msgs.length > 1) {
+                        if (msgs.length > 1 || input.trim()) {
                             const { confirmService } = await import(
                                 '../../services/confirmService'
                             );
                             const ok = await confirmService.ask({
                                 title: '清空目前對話？',
                                 message:
-                                    `這也會清除 ${aiDockLabel} 浮動視窗中的同一段對話。清空後無法復原。`,
+                                    `這會清除目前對話和未送出的文字，包括 ${aiDockLabel} 小窗裡的內容。清空後無法復原。`,
                                 confirmLabel: '清空並開始新對話',
                                 variant: 'danger',
                             });
                             if (!ok) return;
                         }
                         clear();
-                        setInput('');
                     }}
                     className={s.newBtn}
                     title="清空目前對話並重新開始"
@@ -125,7 +119,7 @@ export default function H18AIPage({ onBack, aiContext }: H18AIPageProps) {
                             <div className={s.emptyIcon}>✦</div>
                             還沒開始對話。
                             <br />
-                            從下方輸入框開始，或在任何頁面按 {aiDockLabel} 開浮動 dock。
+                            在下方輸入問題，或回到課堂按 {aiDockLabel} 開啟助教小窗。
                         </div>
                     ) : (
                         msgs.map((m) => <Bubble key={m.id} m={m} />)

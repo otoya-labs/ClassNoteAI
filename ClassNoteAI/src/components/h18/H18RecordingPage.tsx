@@ -194,7 +194,7 @@ export default function H18RecordingPage({
             title: '結束錄音？',
             message: '將停止錄音，並把錄音檔與字幕儲存到這台電腦。',
             confirmLabel: '結束',
-            cancelLabel: '繼續錄音',
+            cancelLabel: session.status === 'paused' ? '維持暫停' : '繼續錄音',
             variant: 'default',
         });
         if (!ok) return;
@@ -224,15 +224,29 @@ export default function H18RecordingPage({
     };
 
     const handleAddMark = () => {
-        addExamMark(lectureId, {
+        // Committing a caption clears the interim text, but the committed
+        // sentence is still visible. Match the text shown in SubPane.
+        const last = session.segments[session.segments.length - 1];
+        const source = (last?.displayText || last?.text || '').trim();
+        const interim = session.currentText?.trim();
+        const text = interim && interim !== source ? interim
+            : settings?.subtitle?.display_mode === 'zh' && last?.displayTranslation?.trim()
+                ? last.displayTranslation.trim() : source;
+        const result = addExamMark(lectureId, {
             elapsedSec: session.elapsed,
-            text: session.currentText || '',
+            text,
             markedAtMs: Date.now(),
         });
+        if (result === 'failed') return; // The store reports storage errors.
+        if (result === 'duplicate') {
+            toastService.info('這個時間附近已有考點', fmtElapsed(session.elapsed));
+            return;
+        }
         const total = getExamMarks(lectureId).length;
+        const preview = text.length > 60 ? text.slice(0, 60) + '…' : text;
         toastService.info(
-            '已標記考點',
-            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記`,
+            text ? '已標記考點' : '已標記時間',
+            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記${preview ? ' · ' + preview : ''}`,
         );
     };
 
@@ -585,7 +599,9 @@ function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
                             ? '正在聆聽，辨識到英文語音後會顯示字幕。'
                             : session.status === 'paused'
                               ? '錄音已暫停。'
-                              : '開始錄音後，英文字幕會顯示在這裡。'}
+                              : session.status === 'idle'
+                                ? '尚未錄音。開始錄音後，英文字幕會顯示在這裡。'
+                                : '目前沒有字幕。'}
                     </div>
                 )}
                 {session.segments.map((seg) => {

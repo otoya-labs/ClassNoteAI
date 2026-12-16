@@ -18,14 +18,15 @@ const sendMock = vi.fn();
 
 vi.mock('../../../utils/platform', () => ({ isMac: () => false }));
 
-vi.mock('../useAIHistory', () => ({
-    useAIHistory: () => ({
-        msgs: [],
-        streaming: false,
-        send: sendMock,
-        clear: vi.fn(),
-    }),
-}));
+vi.mock('../useAIHistory', async () => {
+    const { useState } = await import('react');
+    return {
+        useAIHistory: () => {
+            const [draft, setDraft] = useState('');
+            return { draft, setDraft, msgs: [], streaming: false, send: sendMock, clear: vi.fn() };
+        },
+    };
+});
 
 // storageService.listLectures is called on mount for the badge.
 vi.mock('../../../services/storageService', () => ({

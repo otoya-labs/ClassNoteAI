@@ -21,6 +21,7 @@ import {
 import { setupService, type HardwareInfo } from '../services/setupService';
 import { consentService } from '../services/consentService';
 import AIProviderSettings from './AIProviderSettings';
+import { LOCAL_PROVIDER_ID } from '../services/llm/providers/local-openai';
 import {
     SetupStatus,
     Requirement,
@@ -39,8 +40,8 @@ interface SetupWizardProps {
 type WizardStep =
     | 'welcome'
     | 'language'
-    | 'ai-provider'   // v0.5.2: pick GitHub Models vs ChatGPT (or skip)
-    | 'ai-config'     // v0.5.2: configure the chosen provider (PAT / OAuth)
+    | 'ai-provider'   // Local or cloud AI, or skip
+    | 'ai-config'     // Configure the chosen provider
     | 'recording-consent'
     | 'canvas-integration' // v0.7.x: optional Canvas LMS calendar integration
     | 'checking'
@@ -353,20 +354,15 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         </div>
     );
 
-    // v0.5.2: LLM provider PICK step.
-    //
-    // Kept deliberately minimal — two big cards (GitHub Models, ChatGPT
-    // OAuth) + a Skip button — so the wizard viewport isn't crowded and
-    // the Continue button always stays visible. Picking a card advances
-    // to the `ai-config` step where the actual PAT input / OAuth flow
-    // lives, filtered to JUST the picked provider.
-    //
-    // Review context: combining pick + config on one step caused the
-    // Save/Test buttons and the wizard's own "Continue" button to fall
-    // below the 700 px-max-width container's viewport — users couldn't
-    // even finish the step they'd already completed.
+    // Keep selection separate so the setup form has room on small screens.
     const renderAIProvider = () => {
         const PROVIDERS = [
+            {
+                id: LOCAL_PROVIDER_ID,
+                title: '本機 AI',
+                tagline: '連接本機服務或 SSH 通道',
+                caveat: '使用相容 OpenAI 的 API，無需金鑰',
+            },
             {
                 id: 'github-models',
                 title: 'GitHub Models',
@@ -388,10 +384,10 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         <Zap className="w-16 h-16 text-purple-500" />
                     </div>
                 </div>
-                <h2 className="setup-subtitle">設定雲端 AI（可選）</h2>
+                <h2 className="setup-subtitle">設定 AI 服務（可選）</h2>
                 <p className="setup-description">
-                    錄音和英語轉錄不需要雲端 AI。啟用後，自動摘要和問答會將相關課堂文字傳給選定的服務。<br />
-                    若要使用本機 AI，請先跳過，完成後到「個人頁 → 雲端 AI 助理 → 本機 AI」設定。
+                    錄音和英語轉錄可直接使用。摘要和問答會將相關課堂文字送到選定的服務。
+                    也可以跳過，之後到「個人頁 → AI 服務」設定。
                 </p>
 
                 <div className="w-full max-w-md mx-auto my-4 flex flex-col gap-3 text-left">
@@ -419,12 +415,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 <div className="setup-actions">
                     <button
                         className="setup-button secondary"
-                        onClick={async () => {
-                            // Skip — still check requirements so the
-                            // rest of the wizard runs. User can come
-                            // back via Settings → 雲端 AI 助理.
-                            await advanceToRecordingConsent();
-                        }}
+                        onClick={advanceToRecordingConsent}
                     >
                         跳過此步驟 <ArrowRight className="w-4 h-4" />
                     </button>
@@ -433,13 +424,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         );
     };
 
-    // v0.5.2: LLM provider CONFIG step.
-    //
-    // Renders `AIProviderSettings` filtered to the single provider the
-    // user picked on the prior step. All the existing PAT save / OAuth
-    // sign-in / test-connection logic is reused — we just hide the
-    // cross-provider picker row. User can hit "返回" to reselect or
-    // "下一步" to advance to environment checks (requirements download).
+    // The provider form advances only after the selection has been saved.
     const renderAIConfig = () => (
         <div className="setup-step welcome-step">
             <div className="setup-icon-container">
@@ -448,43 +433,30 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 </div>
             </div>
             <h2 className="setup-subtitle">
-                設定 {selectedProviderId === 'chatgpt-oauth' ? 'ChatGPT' : 'GitHub Models'}
+                設定 {selectedProviderId === LOCAL_PROVIDER_ID ? '本機 AI'
+                    : selectedProviderId === 'chatgpt-oauth' ? 'ChatGPT' : 'GitHub Models'}
             </h2>
             <p className="setup-description">
-                {selectedProviderId === 'chatgpt-oauth'
+                {selectedProviderId === LOCAL_PROVIDER_ID
+                    ? '輸入本機網址，按「讀取模型」選擇預設模型。'
+                    : selectedProviderId === 'chatgpt-oauth'
                     ? '完成瀏覽器授權後，點「繼續」。'
-                    : '輸入 GitHub 個人存取權杖並按 Save，再點「繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}
+                    : '輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}
             </p>
 
             <div className="w-full max-w-lg mx-auto my-4 text-left">
-                {selectedProviderId && <AIProviderSettings forceProviderId={selectedProviderId} />}
-            </div>
-
-            <div className="setup-actions">
-                <button
-                    className="setup-button secondary"
-                    onClick={() => {
-                        setSelectedProviderId(null);
-                        setStep('ai-provider');
-                    }}
-                >
-                    返回
-                </button>
-                <button
-                    className="setup-button primary"
-                    onClick={async () => {
-                        // Advance regardless of whether the user saved
-                        // credentials or not — the `configured` / ✓ badge
-                        // on the provider form already tells the user
-                        // their state. A conditional label here was just
-                        // noise (and was also buggy: state was only
-                        // polled after click, so a successful config
-                        // still showed "先不管、繼續").
-                        await advanceToRecordingConsent();
-                    }}
-                >
-                    繼續 <ArrowRight className="w-5 h-5" />
-                </button>
+                {selectedProviderId && (
+                    <AIProviderSettings
+                        forceProviderId={selectedProviderId}
+                        wizard={{
+                            back: () => {
+                                setSelectedProviderId(null);
+                                setStep('ai-provider');
+                            },
+                            next: advanceToRecordingConsent,
+                        }}
+                    />
+                )}
             </div>
         </div>
     );
@@ -991,7 +963,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
             <h2 className="setup-subtitle">設置完成！</h2>
             <p className="setup-description">
-                翻譯可在「個人頁 → 翻譯」另行設定。摘要與問答可在「個人頁 → 雲端 AI 助理」選擇本機或雲端服務。
+                翻譯可在「個人頁 → 翻譯」另行設定。摘要與問答可在「個人頁 → AI 服務」選擇本機或雲端服務。
             </p>
 
             <div className="feature-summary">

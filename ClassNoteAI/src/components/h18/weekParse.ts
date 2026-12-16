@@ -53,18 +53,16 @@ export interface WeekRange {
     weekEnd: Date;
 }
 
-/** Extract events from one course's syllabus.time string. */
-function parseCourseTime(course: Course, range?: WeekRange): WeekEvent[] {
-    const raw = course.syllabus_info?.time?.trim();
-    if (!raw) return [];
+export function parseMeetingTime(raw: string) {
+    const match = raw.match(/(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})/);
+    if (!match) return null;
+    const start = parseHour(match[1]);
+    const end = parseHour(match[2]);
+    if (start === null || end === null || end <= start) return null;
+    return { start, end, label: `${match[1].padStart(5, '0')}-${match[2].padStart(5, '0')}` };
+}
 
-    // Find time range — supports "14:00-15:30", "14:00 - 15:30"
-    const timeMatch = raw.match(/(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})/);
-    if (!timeMatch) return [];
-    const start = parseHour(timeMatch[1]);
-    const end = parseHour(timeMatch[2]);
-    if (start === null || end === null || end <= start) return [];
-
+export function parseWeekdaysFromTime(raw: string) {
     // Find weekdays (could be multiple — "週一、週三")
     const weekdays: Set<number> = new Set();
     // Mandarin: 週X / 周X / 星期X
@@ -80,7 +78,46 @@ function parseCourseTime(course: Course, range?: WeekRange): WeekEvent[] {
         const w = WEEKDAY_TABLE[m[1].toLowerCase()];
         if (w) weekdays.add(w);
     }
-    if (weekdays.size === 0) return [];
+    return weekdays;
+}
+
+/** Keep today's class visible until it ends, including on the last day of term. */
+export function courseMeetings(course: Course, now: Date) {
+    const sy = course.syllabus_info;
+    const raw = sy?.time?.trim() || '';
+    const days = parseWeekdaysFromTime(raw);
+    const range = parseMeetingTime(raw);
+    const first = parseDate(sy?.start_date);
+    const last = parseDate(sy?.end_date);
+    first?.setHours(0, 0, 0, 0);
+    last?.setHours(23, 59, 59, 999);
+    const meetings: { course: Course; date: Date; current: boolean; daysAway: number; timeRange?: string }[] = [];
+    if (!days.size) return meetings;
+    for (let i = 0; i < 14; i++) {
+        const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
+        if (first && date < first) continue;
+        if (last && date > last) break;
+        if (!days.has(date.getDay() || 7)) continue;
+        if (range) {
+            const end = new Date(date);
+            end.setMinutes(Math.round(range.end * 60));
+            if (now >= end) continue;
+            date.setMinutes(Math.round(range.start * 60));
+        }
+        const current = !!range && date <= now;
+        meetings.push({ course, date, current, daysAway: i, timeRange: range?.label });
+        if (!current) break;
+    }
+    return meetings;
+}
+
+function parseCourseTime(course: Course, range?: WeekRange): WeekEvent[] {
+    const raw = course.syllabus_info?.time?.trim();
+    if (!raw) return [];
+    const time = parseMeetingTime(raw);
+    if (!time) return [];
+    const { start, end } = time;
+    const weekdays = parseWeekdaysFromTime(raw);
 
     // A semester can start or end in the middle of the displayed week.
     const first = parseDate(course.syllabus_info?.start_date);

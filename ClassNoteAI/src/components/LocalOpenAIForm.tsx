@@ -6,7 +6,9 @@ import {
 } from '../services/llm/providers/local-openai';
 import s from './h18/ProfilePage.module.css';
 
-export default function LocalOpenAIForm({ onChange }: { onChange: (saved: boolean) => void }) {
+export default function LocalOpenAIForm({
+  onChange, saveLabel = '儲存並設為預設',
+}: { onChange: (saved: boolean) => void; saveLabel?: string }) {
   const [saved, setSaved] = useState(readLocalConnection);
   const [endpoint, setEndpoint] = useState(saved?.endpoint ?? DEFAULT_LOCAL_ENDPOINT);
   const [models, setModels] = useState<string[]>(saved ? [saved.model] : []);
@@ -94,7 +96,7 @@ export default function LocalOpenAIForm({ onChange }: { onChange: (saved: boolea
         <div style={{ flex: 1 }} />
         <button type="button" className={`${s.btn} ${s.btnPrimary}`}
           onClick={() => save()} disabled={loading || !selected}>
-          儲存並設為預設
+          {saveLabel}
         </button>
       </div>
     </div>

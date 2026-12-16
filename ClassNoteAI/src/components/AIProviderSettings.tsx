@@ -41,7 +41,7 @@ const AUTH_FIELD_BY_PROVIDER: Record<string, string> = {
 
 const HELP_LINKS: Record<string, { label: string; href: string }> = {
   'github-models': {
-    label: 'Generate PAT (scope: models:read)',
+    label: '建立 GitHub 個人存取權杖（權限 models:read）',
     href: 'https://github.com/settings/tokens?type=beta',
   },
   anthropic: {
@@ -81,9 +81,10 @@ function ackKey(providerId: string): string {
  */
 interface AIProviderSettingsProps {
   forceProviderId?: string;
+  wizard?: { back: () => void; next: () => void };
 }
 
-export default function AIProviderSettings({ forceProviderId }: AIProviderSettingsProps = {}) {
+export default function AIProviderSettings({ forceProviderId, wizard }: AIProviderSettingsProps = {}) {
   const [states, setStates] = useState<ProviderState[]>(() =>
     listProviders().map((d) => {
       const field = AUTH_FIELD_BY_PROVIDER[d.id];
@@ -143,21 +144,26 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
     setStates((prev) => prev.map((s) => (s.descriptor.id === id ? { ...s, ...patch } : s)));
   };
 
-  const onSaveKey = (id: string) => {
+  const onSaveKey = (id: string): boolean => {
     const field = AUTH_FIELD_BY_PROVIDER[id];
     const s = states.find((x) => x.descriptor.id === id);
-    if (!field || !s) return;
+    if (!field || !s) return false;
     if (s.value.trim()) {
       keyStore.set(id, field, s.value.trim());
       if (keyStore.get(id, field) !== s.value.trim()) {
         updateState(id, { result: { ok: false, message: '無法儲存金鑰，請檢查本機儲存空間。' } });
-        return;
+        return false;
       }
-      if (forceProviderId) setDefaultProviderId(id);
+      if (forceProviderId && !wizard) setDefaultProviderId(id);
       updateState(id, { saved: true, result: undefined });
+      return true;
     } else {
       keyStore.clear(id, field);
-      updateState(id, { saved: false, result: undefined });
+      const cleared = !keyStore.has(id, field);
+      updateState(id, { saved: false, value: '', result: {
+        ok: cleared, message: cleared ? '已清除金鑰。' : '無法清除金鑰，請重試。',
+      } });
+      return false;
     }
   };
 
@@ -194,11 +200,11 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
       signingIn.current = provider;
       await provider.signIn();
       if (signingIn.current !== provider) return;
-      if (forceProviderId) setDefaultProviderId(id);
+      if (forceProviderId && !wizard) setDefaultProviderId(id);
       updateState(id, {
         signingIn: false,
         saved: true,
-        result: { ok: true, message: 'Signed in successfully.' },
+        result: { ok: true, message: '登入成功。' },
       });
     } catch (err) {
       updateState(id, {
@@ -273,13 +279,21 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
         )}
 
         {selected?.descriptor.id === LOCAL_PROVIDER_ID && (
-          <LocalOpenAIForm onChange={(saved) => updateState(LOCAL_PROVIDER_ID, { saved })} />
+          <LocalOpenAIForm
+            saveLabel={wizard ? '儲存並繼續' : undefined}
+            onChange={(saved) => {
+              updateState(LOCAL_PROVIDER_ID, { saved });
+              if (saved) wizard?.next();
+            }}
+          />
         )}
         {selected && selected.descriptor.id !== LOCAL_PROVIDER_ID && (
           <ProviderCard
             state={selected}
             help={HELP_LINKS[selected.descriptor.id]}
-            onChange={(v) => updateState(selected.descriptor.id, { value: v })}
+            onChange={(v) => updateState(selected.descriptor.id, {
+              value: v, saved: false, result: undefined,
+            })}
             onToggleShow={() =>
               updateState(selected.descriptor.id, { show: !selected.show })
             }
@@ -291,6 +305,33 @@ export default function AIProviderSettings({ forceProviderId }: AIProviderSettin
           />
         )}
       </div>
+
+      {wizard && selected && (
+        <div className="setup-actions">
+          <button type="button" className="setup-button secondary" onClick={wizard.back}>
+            返回
+          </button>
+          {selected.descriptor.id !== LOCAL_PROVIDER_ID && (
+            <button
+              type="button"
+              className="setup-button primary"
+              disabled={selected.testing || selected.signingIn || (!selected.saved && !selected.value.trim())}
+              onClick={() => {
+                const id = selected.descriptor.id;
+                if (!selected.saved && !onSaveKey(id)) return;
+                setDefaultProviderId(id);
+                if (getDefaultProviderId() !== id) {
+                  updateState(id, { result: { ok: false, message: '無法設定預設 AI 服務，請檢查本機儲存空間。' } });
+                  return;
+                }
+                wizard.next();
+              }}
+            >
+              {selected.saved || selected.descriptor.authType === 'oauth' ? '繼續' : '儲存並繼續'}
+            </button>
+          )}
+        </div>
+      )}
 
       {pendingOAuthProvider && (
         <UnofficialChannelWarning
@@ -335,6 +376,7 @@ function ProviderCard(props: {
   } = props;
   const { descriptor, value, saved, testing, signingIn, result, show } = state;
   const isOAuth = descriptor.authType === 'oauth';
+  const canClear = !value.trim() && !isOAuth && keyStore.has(descriptor.id, AUTH_FIELD_BY_PROVIDER[descriptor.id]);
   const fieldLabel = descriptor.authType === 'pat' ? 'GitHub PAT' : 'API key';
 
   return (
@@ -345,12 +387,12 @@ function ProviderCard(props: {
             {descriptor.displayName}
             {saved && (
               <span className="text-xs px-2 py-0.5 rounded bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-400">
-                {isOAuth ? 'signed in' : 'configured'}
+                {isOAuth ? '已登入' : '已儲存'}
               </span>
             )}
             {isOAuth && (
               <span className="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-400">
-                unofficial
+                非官方管道
               </span>
             )}
           </div>
@@ -366,9 +408,10 @@ function ProviderCard(props: {
             <button
               type="button"
               onClick={onSignOut}
+              disabled={testing}
               className="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center gap-1.5"
             >
-              <LogOut className="w-4 h-4" /> Sign out
+              <LogOut className="w-4 h-4" /> 登出
             </button>
           ) : signingIn ? (
             <>
@@ -396,7 +439,7 @@ function ProviderCard(props: {
               className="px-3 py-2 text-sm rounded-lg bg-blue-600 text-white hover:bg-blue-700 flex items-center gap-1.5"
             >
               <LogIn className="w-4 h-4" />
-              Sign in with ChatGPT
+              使用 ChatGPT 登入
             </button>
           )}
           <button
@@ -406,7 +449,7 @@ function ProviderCard(props: {
             className="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 flex items-center gap-1.5"
           >
             {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            Test
+            測試連線
           </button>
         </div>
       ) : (
@@ -418,6 +461,8 @@ function ProviderCard(props: {
             <div className="relative flex-1">
               <input
                 type={show ? 'text' : 'password'}
+                aria-label={fieldLabel}
+                disabled={testing}
                 value={value}
                 onChange={(e) => onChange(e.target.value)}
                 placeholder={descriptor.authType === 'pat' ? 'ghp_...' : 'sk-...'}
@@ -427,7 +472,7 @@ function ProviderCard(props: {
                 type="button"
                 onClick={onToggleShow}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                title={show ? 'Hide' : 'Show'}
+                title={show ? '隱藏金鑰' : '顯示金鑰'}
               >
                 {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
@@ -435,9 +480,10 @@ function ProviderCard(props: {
             <button
               type="button"
               onClick={onSaveKey}
+              disabled={testing || (!value.trim() && !canClear)}
               className="px-3 py-2 text-sm rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
             >
-              Save
+              {canClear ? '清除金鑰' : '儲存'}
             </button>
             <button
               type="button"
@@ -446,9 +492,12 @@ function ProviderCard(props: {
               className="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-50 flex items-center gap-1.5"
             >
               {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              Test
+              測試連線
             </button>
           </div>
+          {!saved && value.trim() && (
+            <p role="status" className="mt-2 text-xs">變更尚未儲存。請先儲存再測試連線。</p>
+          )}
         </>
       )}
 
@@ -466,6 +515,7 @@ function ProviderCard(props: {
 
       {result && (
         <div
+          role={result.ok ? 'status' : 'alert'}
           className={`mt-2 text-xs flex items-start gap-1.5 ${
             result.ok
               ? 'text-green-700 dark:text-green-400'

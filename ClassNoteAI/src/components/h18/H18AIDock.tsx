@@ -5,7 +5,7 @@
  * ⌘J 浮動小窗，bottom-center，shared history 跟 H18AIPage。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import AISources from './AISources';
 import { isMac } from '../../utils/platform';
 import { useAIHistory, type AIMsg, type AIContext } from './useAIHistory';
@@ -36,12 +36,9 @@ export default function H18AIDock({
     contextHint,
     aiContext,
 }: H18AIDockProps) {
-    const { msgs, streaming, send, scopeKey } = useAIHistory(aiContext);
-    const [input, setInput] = useState('');
+    const { msgs, streaming, send, draft: input, setDraft: setInput } = useAIHistory(aiContext);
     const inputRef = useRef<HTMLInputElement | null>(null);
     const bodyRef = useRef<HTMLDivElement | null>(null);
-
-    useEffect(() => { setInput(''); }, [scopeKey]);
 
     useEffect(() => {
         if (open && inputRef.current) {
@@ -61,9 +58,7 @@ export default function H18AIDock({
 
     const handleSend = () => {
         if (!input.trim() || streaming) return;
-        const t = input;
-        setInput('');
-        void send(t, aiContext);
+        void send(input, aiContext);
     };
 
     return (
@@ -105,7 +100,7 @@ export default function H18AIDock({
                     {msgs.map((m) => (
                         <Bubble key={m.id} m={m} />
                     ))}
-                    {msgs.length <= 1 && (
+                    {msgs.length <= 1 && !input.trim() && (
                         <div className={s.quickQs}>
                             {QUICK_QUESTIONS.map((q) => (
                                 <button

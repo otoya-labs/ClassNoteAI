@@ -19,6 +19,7 @@ import {
     formatComboLabel,
     matchesEvent,
     parseCombo,
+    sameCombo,
 } from '../kbd';
 
 /** Patch navigator.platform / userAgent for the duration of one test. */
@@ -199,6 +200,32 @@ describe('formatComboLabel — win / linux', () => {
 // ─── comboFromEvent ─────────────────────────────────────────────────────
 
 describe('comboFromEvent', () => {
+    it.each([
+        [' ', 'Space'],
+        ['+', 'Plus'],
+    ])('preserves %s in new and previously stored bindings', (key, token) => {
+        const restore = stubNavigator('Win32');
+        try {
+            const event = new KeyboardEvent('keydown', { key, ctrlKey: true });
+            expect(comboFromEvent(event)).toBe(`Mod+${token}`);
+            for (const combo of [comboFromEvent(event), `Mod+${key}`]) {
+                expect(formatComboLabel(combo)).toBe(`Ctrl+${token}`);
+                expect(matchesEvent(combo, event)).toBe(true);
+                expect(matchesEvent(combo, new KeyboardEvent('keydown', { key }))).toBe(false);
+            }
+            expect(matchesEvent(key, new KeyboardEvent('keydown', { key }))).toBe(true);
+        } finally {
+            restore();
+        }
+    });
+
+    it('distinguishes Command and Control on macOS when checking legacy bindings', () => {
+        expect(sameCombo('Mod+Plus', 'Ctrl++', 'mac')).toBe(false);
+        expect(sameCombo('Mod+Space', 'Cmd+ ', 'mac')).toBe(true);
+        expect(sameCombo('Mod+Plus', 'Ctrl++', 'win')).toBe(true);
+        expect(sameCombo('Mod+Plus', 'Ctrl+Shift++', 'win')).toBe(false);
+    });
+
     it('emits Mod+K on mac for ⌘+k event', () => {
         const restore = stubNavigator('MacIntel');
         try {

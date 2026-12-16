@@ -53,7 +53,7 @@ function localRequestFailed(error: unknown): never {
         error instanceof Error ? error.message : String(error),
       )) {
     throw new LLMError(
-      '無法連上本機 AI。請啟動模型服務，再到「個人頁 → 雲端 AI 助理 → 本機 AI」檢查網址並重新讀取模型。',
+      '無法連上本機 AI。請啟動模型服務，再到「個人頁 → AI 服務 → 本機 AI」檢查網址並重新讀取模型。',
       'network', LOCAL_PROVIDER_ID, error,
     );
   }
