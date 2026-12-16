@@ -452,7 +452,7 @@ jobs:
 
       - name: Attach to Release
         if: startsWith(github.ref, 'refs/tags/') || inputs.retry_tag != ''
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # Upload as draft. The release is flipped to published by
           # merge-update-manifest.yml once both platforms' builds have
