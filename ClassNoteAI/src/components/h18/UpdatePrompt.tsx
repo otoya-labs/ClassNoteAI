@@ -4,6 +4,7 @@ import { recordingSessionService, type RecordingSessionState } from '../../servi
 import { storageService } from '../../services/storageService';
 import type { UpdateInfo } from '../../services/updateService';
 import { REPOSITORY_URL } from '../../utils/projectLinks';
+import { updateFailureMessage } from '../../utils/updateMessage';
 import styles from './UpdatePrompt.module.css';
 
 const ManualCheck = createContext<(result?: UpdateInfo) => void>(() => {});
@@ -182,7 +183,7 @@ function UpdatePrompt({ result, startup, installing, onDismiss, session, onSessi
         } catch (err) {
             installing.current = false;
             setBusy(false);
-            setError('更新失敗，請重試或手動下載。' + (err instanceof Error ? err.message : String(err)));
+            setError(updateFailureMessage(err));
         }
     };
 
@@ -226,7 +227,7 @@ function UpdatePrompt({ result, startup, installing, onDismiss, session, onSessi
                 </div>
             ) : (
                 <>
-                    <p>{countdown ? `${seconds} 秒後自動下載並安裝，完成後程式將重新啟動。` : '安裝後程式會重新啟動。請先儲存工作。'}</p>
+                    {!error && <p>{countdown ? `${seconds} 秒後自動下載並安裝，完成後程式將重新啟動。` : '安裝後程式會重新啟動。請先儲存工作。'}</p>}
                     {recording && <p role="status">請先結束錄音並完成儲存，再安裝更新。</p>}
                     {error && <p role="alert" className={styles.error}>{error}</p>}
                     <div className={styles.actions}>

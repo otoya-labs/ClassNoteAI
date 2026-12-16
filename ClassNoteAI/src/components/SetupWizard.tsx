@@ -438,7 +438,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             </h2>
             <p className="setup-description">
                 {selectedProviderId === LOCAL_PROVIDER_ID
-                    ? '輸入本機網址，按「讀取模型」選擇預設模型。'
+                    ? '輸入網址並按「讀取模型」。選好模型後，可按「測試對話」確認能收到回覆。'
                     : selectedProviderId === 'chatgpt-oauth'
                     ? '完成瀏覽器授權後，點「繼續」。'
                     : '輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}

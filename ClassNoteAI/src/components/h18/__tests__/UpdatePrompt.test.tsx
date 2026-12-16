@@ -267,6 +267,20 @@ describe('ClassNoteAI updater', () => {
         expect(screen.queryByText('稍後再說')).toBeNull();
     });
 
+    it.each([
+        ['The signature verification failed', '驗簽失敗，已停止安裝'],
+        [new Error('error sending request for url (https://example.invalid/)'), '請檢查網路連線'],
+        ['可用版本已變更，請重新檢查並確認更新。', '可用版本已變更'],
+    ])('explains native updater failure %s without a misleading restart notice', async (reason, explanation) => {
+        install.mockRejectedValueOnce(reason);
+        fireEvent.click(await manualCheck());
+        const alert = await screen.findByRole('alert');
+        expect(alert).toHaveTextContent(explanation);
+        expect(alert).not.toHaveTextContent(/signature verification|example.invalid/);
+        expect(screen.queryByText(/安裝後程式會重新啟動/)).toBeNull();
+        expect(screen.getByText('稍後再說')).toBeEnabled();
+    });
+
     it('unlocks on failure and retains the manual fallback', async () => {
         install.mockRejectedValueOnce(new Error('驗簽失敗'));
         fireEvent.click(await manualCheck());
