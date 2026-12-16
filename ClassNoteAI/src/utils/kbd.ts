@@ -8,8 +8,7 @@
  *   - `Mod`     — placeholder, resolves to ⌘ on macOS / Ctrl elsewhere
  *   - `Ctrl`    — explicit Ctrl (mac: ⌃, others: same as Mod → still Ctrl)
  *   - `Shift`, `Alt`/`Option` — modifiers
- *   - `Comma`, `Backslash` — named keys (so `Mod+,` doesn't collide with
- *     the `+` separator)
+ *   - `Comma`, `Backslash`, `Plus`, `Space` — named punctuation and whitespace
  *   - everything else is treated as a single literal key (lowercased
  *     internally; rendered uppercase for single-char keys)
  *
@@ -59,7 +58,12 @@ export function parseCombo(combo: string): ParsedCombo {
         alt: false,
         key: '',
     };
-    const parts = combo.split('+').map((p) => p.trim()).filter((p) => p.length > 0);
+    // Older versions saved raw '+' and ' ' as the final token. Recover
+    // those bindings before splitting on '+' and trimming whitespace.
+    const parts = combo
+        .replace(/(^|\+)\+$/, '$1Plus')
+        .replace(/(^|\+) $/, '$1Space')
+        .split('+').map((p) => p.trim()).filter((p) => p.length > 0);
     for (const p of parts) {
         const lower = p.toLowerCase();
         if (lower === 'mod') {
@@ -79,11 +83,25 @@ export function parseCombo(combo: string): ParsedCombo {
             result.key = ',';
         } else if (lower === 'backslash') {
             result.key = '\\';
+        } else if (lower === 'space') {
+            result.key = ' ';
+        } else if (lower === 'plus') {
+            result.key = '+';
         } else {
             result.key = lower;
         }
     }
     return result;
+}
+
+/** Check for conflicts using the same modifier aliases as matchesEvent. */
+export function sameCombo(left: string, right: string, os: OS = detectOS()): boolean {
+    const a = parseCombo(left);
+    const b = parseCombo(right);
+    if (a.key !== b.key || a.shift !== b.shift || a.alt !== b.alt) return false;
+    return os === 'mac'
+        ? a.mod === b.mod && a.ctrl === b.ctrl
+        : (a.mod || a.ctrl) === (b.mod || b.ctrl);
 }
 
 /**
@@ -117,7 +135,11 @@ export function formatComboLabel(combo: string, os: OS = detectOS()): string {
     }
 
     let keyLabel = p.key;
-    if (keyLabel.length === 1) {
+    if (keyLabel === ' ') {
+        keyLabel = 'Space';
+    } else if (keyLabel === '+') {
+        keyLabel = 'Plus';
+    } else if (keyLabel.length === 1) {
         // Uppercase letters; punctuation passes through (`,`, `\`).
         keyLabel = keyLabel.toUpperCase();
     } else if (keyLabel.length > 1) {
@@ -157,6 +179,8 @@ export function comboFromEvent(e: KeyboardEvent): string {
     let key = e.key;
     if (key === ',') key = 'Comma';
     else if (key === '\\') key = 'Backslash';
+    else if (key === ' ') key = 'Space';
+    else if (key === '+') key = 'Plus';
     else if (key.length === 1) key = key.toUpperCase();
     parts.push(key);
 

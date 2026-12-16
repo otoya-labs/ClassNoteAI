@@ -21,7 +21,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 
 // ─── service mocks (must be set up before component import) ──────────
 
@@ -115,6 +116,40 @@ describe('PKeyboard · row rendering', () => {
 // ─── 2. capture flow ────────────────────────────────────────────────────
 
 describe('PKeyboard · capture flow', () => {
+    it.each([
+        [' ', 'Space'],
+        ['+', 'Plus'],
+    ])('displays and matches a captured Ctrl+%s', async (key, label) => {
+        const user = userEvent.setup();
+        render(<PKeyboard />);
+        const chip = screen.getByRole('button', { name: 'Ctrl+K' });
+        await user.click(chip);
+        await user.keyboard(`{Control>}${key}{/Control}`);
+        expect(chip).toHaveTextContent(`Ctrl+${label}`);
+        const event = new KeyboardEvent('keydown', { key, ctrlKey: true });
+        expect(keymapService.matchesEvent('search', event)).toBe(true);
+    });
+
+    it('receives real focused keystrokes, and Esc or Tab leaves capture without saving', async () => {
+        const user = userEvent.setup();
+        render(<PKeyboard />);
+        const chip = screen.getByRole('button', { name: 'Ctrl+K' });
+        await user.click(chip);
+        expect(chip).toHaveFocus();
+        await user.keyboard('{Control>}p{/Control}');
+        expect(keymapService.getCombo('search')).toBe('Mod+P');
+        expect(chip).toHaveTextContent('Ctrl+P');
+        await user.click(chip);
+        await user.keyboard('{Escape}');
+        expect(chip).toHaveTextContent('Ctrl+P');
+        expect(chip).toHaveFocus();
+        await user.click(chip);
+        await user.tab();
+        expect(chip).not.toHaveFocus();
+        expect(chip).toHaveTextContent('Ctrl+P');
+        expect(keymapService.getCombo('search')).toBe('Mod+P');
+    });
+
     it('clicking the chip switches to capturing mode', () => {
         render(<PKeyboard />);
         const chip = screen.getByRole('button', { name: 'Ctrl+K' });
@@ -169,7 +204,7 @@ describe('PKeyboard · capture flow', () => {
 // ─── 3. conflict toast ──────────────────────────────────────────────────
 
 describe('PKeyboard · conflict handling', () => {
-    it('rebinding to a combo already in use shows toast.warning', async () => {
+    it('rebinding to a combo already in use shows toast.warning', () => {
         render(<PKeyboard />);
         const chip = screen.getByRole('button', { name: 'Ctrl+K' });
         fireEvent.click(chip);
@@ -179,19 +214,39 @@ describe('PKeyboard · conflict handling', () => {
             key: 'J',
             ctrlKey: true,
         });
-        // The handler dynamic-imports toastService; wait for the chain
-        // to resolve before asserting.
-        await waitFor(() => {
-            expect(mockToast.warning).toHaveBeenCalled();
-        });
-        const args = mockToast.warning.mock.calls[0];
-        expect(args[0]).toBe('快捷鍵衝突');
+        expect(mockToast.warning).toHaveBeenCalledWith(
+            '快捷鍵衝突', expect.stringContaining('Ctrl+J 已用於「開關 AI 對話」'),
+        );
+        expect(chip).toHaveTextContent('按下新快捷鍵…');
     });
 });
 
 // ─── 4. reset behaviour ─────────────────────────────────────────────────
 
 describe('PKeyboard · reset behaviour', () => {
+    it('names the conflicting action and lets the user free a default before resetting', async () => {
+        const user = userEvent.setup();
+        render(<PKeyboard />);
+        const search = screen.getByRole('button', { name: 'Ctrl+K' });
+        const create = screen.getByRole('button', { name: 'Ctrl+N' });
+        await user.click(search);
+        await user.keyboard('{Control>}p{/Control}');
+        await user.click(create);
+        await user.keyboard('{Control>}k{/Control}');
+        const [resetSearch, resetCreate] = screen.getAllByRole('button', { name: '重設' });
+        await user.click(resetSearch);
+        expect(mockToast.warning).toHaveBeenCalledWith(
+            '快捷鍵衝突', expect.stringContaining('Ctrl+K 已用於「新增課程」'),
+        );
+        expect(search).toHaveTextContent('Ctrl+P');
+        expect(create).toHaveTextContent('Ctrl+K');
+        await user.click(resetCreate);
+        await user.click(resetSearch);
+        expect(search).toHaveTextContent('Ctrl+K');
+        expect(create).toHaveTextContent('Ctrl+N');
+        expect(screen.queryByRole('button', { name: '重設' })).toBeNull();
+    });
+
     it('shows the 重設 button only when an override is active', () => {
         const { rerender } = render(<PKeyboard />);
         expect(screen.queryByText('重設')).not.toBeInTheDocument();

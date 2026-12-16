@@ -1,11 +1,15 @@
-param([Parameter(Mandatory)][ValidateSet('Install', 'Observe')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SMOKE_RUNNER -ne 'github-hosted') {
     throw 'Only run this installation test on a clean GitHub-hosted Windows runner.'
 }
 
-$expected = '0.7.2'
+$baseline = $env:SMOKE_BASELINE
+$expected = $env:SMOKE_TARGET
+if ($baseline -notmatch '^\d+\.\d+\.\d+$' -or $expected -notmatch '^\d+\.\d+\.\d+$' -or
+    [version]$baseline -lt [version]'0.7.2' -or [version]$expected -le [version]$baseline) {
+    throw 'Expected two increasing stable versions starting at 0.7.2 or newer.'
+}
 $variant = $env:SMOKE_VARIANT
 if ($variant -notin @('cpu', 'cuda')) { throw 'Expected cpu or cuda.' }
 $suffix = if ($variant -eq 'cuda') { '-cuda' } else { '' }
@@ -13,7 +17,7 @@ $platform = "windows-x86_64$suffix"
 $targetName = "ClassNoteAI_$($expected)_x64$suffix-setup.exe"
 $releases = 'https://github.com/otoya-labs/ClassNoteAI/releases'
 $scratch = Join-Path $env:RUNNER_TEMP 'updater-smoke'
-$source = Join-Path $env:GITHUB_WORKSPACE 'old\ClassNoteAI\src-tauri'
+
 $appDir = Join-Path $env:LOCALAPPDATA 'ClassNoteAI'
 $appPath = Join-Path $appDir 'classnoteai.exe'
 $profileDir = Join-Path $env:APPDATA 'com.classnoteai'
@@ -31,41 +35,26 @@ function Get-AppVersion([string]$Path) {
     }
 }
 
-# Keep the original NSIS registration, executable location and bundled assets.
-if ($Phase -eq 'Install') {
-    if (Test-Path -LiteralPath $appDir) { throw 'Refusing to overwrite an existing installation.' }
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    $installerName = "ClassNoteAI_0.7.1_x64$suffix-setup.exe"
-    $baselineSha = if ($variant -eq 'cuda') {
-        '8c9b554a0df096c4a28b446d0e31377976c75f53036544a50bd8933c13d2fd61'
-    } else {
-        'c2c3c029fb986efa1cb1681097cc593363b4acce846a7f5a119c39dfd58ff09b'
-    }
-    foreach ($name in @('latest.json', $installerName)) {
-        curl.exe --fail --silent --show-error --location --retry 3 --max-time 360 --output "$scratch\$name" "$releases/download/v0.7.1/$name"
-        if ($LASTEXITCODE -ne 0) { throw "Baseline download failed for $name" }
-    }
-    $installer = Join-Path $scratch $installerName
-    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $baselineSha) {
-        throw 'Baseline installer digest mismatch.'
-    }
-    node "$PSScriptRoot\..\verify-updater-signatures.cjs" 0.7.1 $platform $scratch
-    if ($LASTEXITCODE -ne 0) { throw 'Baseline signature verification failed.' }
-    $setup = Start-Process -FilePath $installer -WindowStyle Hidden -ArgumentList '/S' -PassThru -Wait
-    if ($setup.ExitCode -ne 0 -or (Get-AppVersion $appPath) -ne '0.7.1') {
-        throw "Baseline installation failed. NSIS exit code $($setup.ExitCode), expected $appPath"
-    }
-    # Populate the build's native resource globs from the verified installation.
-    # At runtime the installed app continues to use its original resources.
-    Copy-Item -LiteralPath "$appDir\resources\ort\onnxruntime.dll" -Destination "$source\resources\ort\onnxruntime.dll"
-    Copy-Item -LiteralPath "$appDir\binaries\llama-server.exe" -Destination "$source\resources\binaries\llama-server.exe"
-    if (!(Test-Path -LiteralPath "$appDir\resources\silero\silero_vad.onnx")) { throw 'Missing Silero resource.' }
-    Write-Host "Installed verified $variant 0.7.1 and staged original native resources."
-    return
+# Install only the old release. The app must obtain the upgrade itself.
+if (Test-Path -LiteralPath $appDir) { throw 'Refusing to overwrite an existing installation.' }
+New-Item -ItemType Directory -Path $scratch | Out-Null
+$installerName = "ClassNoteAI_$($baseline)_x64$suffix-setup.exe"
+foreach ($name in @('latest.json', $installerName)) {
+    curl.exe --fail --silent --show-error --location --retry 3 --max-time 360 --output "$scratch\$name" "$releases/download/v$baseline/$name"
+    if ($LASTEXITCODE -ne 0) { throw "Baseline download failed for $name" }
 }
+$installer = Join-Path $scratch $installerName
+node "$PSScriptRoot\..\verify-updater-signatures.cjs" $baseline $platform $scratch
+if ($LASTEXITCODE -ne 0) { throw 'Baseline signature verification failed.' }
+$setup = Start-Process -FilePath $installer -WindowStyle Hidden -ArgumentList '/S' -PassThru -Wait
+if ($setup.ExitCode -ne 0 -or (Get-AppVersion $appPath) -ne $baseline) {
+    throw "Baseline installation failed. NSIS exit code $($setup.ExitCode), expected $appPath"
+}
+$beforeHash = (Get-FileHash -LiteralPath $appPath).Hash
+Write-Host "Installed original $variant $baseline. Executable SHA256 $beforeHash"
 
 function Wait-StableRelease {
-    $deadline = (Get-Date).AddMinutes(45)
+    $deadline = (Get-Date).AddMinutes(8)
     do {
         try {
             $file = Join-Path $scratch 'stable.json'
@@ -83,25 +72,20 @@ function Wait-StableRelease {
             Write-Host "Stable $expected is public. The app will check it independently."
             return
         }
-        if ($manifest.version -and $manifest.version -ne '0.7.1') {
+        if ($manifest.version -and $manifest.version -ne $baseline) {
             throw "Unexpected stable version $($manifest.version). Expected $expected."
         }
         Write-Host "Waiting for stable $expected until $deadline"
         Start-Sleep -Seconds 30
     } while ((Get-Date) -lt $deadline)
-    throw "Stable $expected was not available within 45 minutes."
+    throw "Stable $expected was not available within eight minutes."
 }
 
 
-$patched = Join-Path $source 'target\debug\classnoteai.exe'
-if ((Get-AppVersion $patched) -ne '0.7.1' -or (Get-AppVersion $appPath) -ne '0.7.1') {
-    throw 'Both the installed and repaired executables must report version 0.7.1.'
-}
-$patchedHash = (Get-FileHash -LiteralPath $patched).Hash
-Copy-Item -LiteralPath $patched -Destination $appPath -Force
-if ((Get-FileHash -LiteralPath $appPath).Hash -ne $patchedHash) { throw 'Repaired 0.7.1 copy failed.' }
-Write-Host "Replaced the 0.7.1 executable only. SHA256 $patchedHash"
 Wait-StableRelease
+if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -Name classnoteai -ErrorAction SilentlyContinue)) {
+    throw 'Baseline changed or launched before observation.'
+}
 $observed = Join-Path $scratch 'observed'
 New-Item -ItemType Directory -Path $observed | Out-Null
 Copy-Item -LiteralPath "$scratch\stable.json" -Destination "$observed\latest.json"
@@ -110,13 +94,13 @@ Copy-Item -LiteralPath "$scratch\stable.json" -Destination "$observed\latest.jso
 try {
     $old = Start-Process -FilePath $appPath -WorkingDirectory $appDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$scratch\stdout.log" -RedirectStandardError "$scratch\stderr.log"
     $null = $old.Handle
-    Write-Host "Launched repaired 0.7.1 (PID $($old.Id)). Waiting for automatic restart."
+    Write-Host "Launched original $baseline (PID $($old.Id)). Waiting for automatic restart."
     $deadline = (Get-Date).AddMinutes(10)
     do {
         Start-Sleep -Seconds 3
         if (Test-Path -LiteralPath "$profileDir\agent-bridge.json") { throw 'Agent bridge unexpectedly enabled.' }
         if (!$old.HasExited) { continue }
-        if ($old.ExitCode -ne 0) { throw "Patched app exited with $($old.ExitCode)." }
+        if ($old.ExitCode -ne 0) { throw "Original app exited with $($old.ExitCode)." }
         # Tauri 2.10.1 stages the actual NSIS installer here before exiting.
         # Verify those bytes against the selected variant, without launching it.
         if (!(Test-Path -LiteralPath "$observed\$targetName")) {
@@ -136,7 +120,8 @@ try {
             throw 'The updated app exited or stopped responding at startup.'
         }
         if ($variant -eq 'cuda' -and !(Test-Path -LiteralPath "$appDir\cublas64_12.dll")) { throw 'CUDA runtime missing after upgrade.' }
-        $result = "Windows x64 $variant patched 0.7.1 (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
+        if ((Get-FileHash -LiteralPath $appPath).Hash -eq $beforeHash) { throw 'Executable did not change.' }
+        $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
         return

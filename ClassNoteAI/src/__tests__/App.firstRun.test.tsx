@@ -33,7 +33,8 @@ it('first-run provider configuration waits for login and belongs to the named ac
     fireEvent.click(await screen.findByRole('button', { name: /GitHub Models/ }));
     expect(getDefaultProvider()).toBeUndefined();
     fireEvent.change(screen.getByPlaceholderText('ghp_...'), { target: { value: 'test-token' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: '儲存並繼續' }));
+    expect(await screen.findByText('錄音與隱私提醒')).toBeInTheDocument();
     expect(getDefaultProvider()).toBe('github-models');
     expect(keyStore.get('github-models', 'pat')).toBe('test-token');
     expect(localStorage.getItem('llm.student.github-models.pat')).toBe('test-token');

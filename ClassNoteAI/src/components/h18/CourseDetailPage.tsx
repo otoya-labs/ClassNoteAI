@@ -436,6 +436,7 @@ export default function CourseDetailPage({
             onSelectLecture(id);
         } catch (err) {
             console.error('[CourseDetailPage] create past lecture failed:', err);
+            toastService.error('無法建立過去的課堂', '課堂尚未儲存，請重試。');
         }
     };
 

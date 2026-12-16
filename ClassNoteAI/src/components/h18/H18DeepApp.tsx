@@ -349,16 +349,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                 // fresh blank one. Avoids the «每按一次「下一堂課」就生
                 // 一個空白» pile-up that happens when the user opens the
                 // home page repeatedly.
-                const existingList = await storageService
-                    .listLecturesByCourse(courseId)
-                    .catch(
-                        () =>
-                            [] as Awaited<
-                                ReturnType<
-                                    typeof storageService.listLecturesByCourse
-                                >
-                            >,
-                    );
+                const existingList = await storageService.listLecturesByCourse(courseId);
                 const targetDate = opts?.scheduledDate ?? new Date();
                 const targetIso = targetDate.toISOString();
                 const targetDayKey = calendarDayKey(targetDate);
@@ -402,6 +393,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                 setActiveNav(`review:${courseId}:${id}`);
             } catch (err) {
                 console.error('[H18DeepApp] create lecture failed:', err);
+                toastService.error('無法開啟課堂', '尚未開始錄音，請重試。');
             }
         },
         [],

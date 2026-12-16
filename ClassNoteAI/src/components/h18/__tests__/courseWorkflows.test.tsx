@@ -7,6 +7,8 @@ import { readFile } from '@tauri-apps/plugin-fs';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setMockInvokeResult } from '../../../test/setup';
 import { authService } from '../../../services/authService';
+import { confirmService } from '../../../services/confirmService';
+import { toastService } from '../../../services/toastService';
 import { storageService } from '../../../services/storageService';
 import { globalSearchService } from '../../../services/globalSearchService';
 import type { Course, Lecture } from '../../../types';
@@ -128,6 +130,90 @@ it('edits the course, validates dates and saves both boundary meetings in the lo
             }),
         }),
     });
+});
+
+it('validates generated dates, previews the change and never drops a syllabus topic', async () => {
+    const schedule = ['(09/01) SQL', 'JOIN'];
+    setMockInvokeResult('get_course', { ...course, syllabus_info: {
+        start_date: '2026-12-01', end_date: '2026-12-15', time: '14:00-15:50', schedule,
+    } });
+    const { container } = render(<CourseEditPage courseId={course.id} onBack={vi.fn()} />);
+    const generate = await screen.findByRole('button', { name: /依日期自動產生/ });
+    const time = screen.getByDisplayValue('14:00-15:50');
+    const end = container.querySelectorAll('input[type=date]')[1];
+    fireEvent.click(generate);
+    expect(screen.getByRole('status')).toHaveTextContent('請在上課時間填寫星期');
+    fireEvent.change(time, { target: { value: '週二 14:00-15:50' } });
+    fireEvent.change(end, { target: { value: '2026-11-30' } });
+    fireEvent.click(generate);
+    expect(screen.getByRole('status')).toHaveTextContent('結束日期不可早於開始日期');
+    fireEvent.change(end, { target: { value: '2026-12-02' } });
+    fireEvent.click(generate);
+    expect(screen.getByRole('status')).toHaveTextContent('日期只夠排 1 堂');
+    expect(screen.getByDisplayValue('JOIN')).toBeInTheDocument();
+    fireEvent.change(end, { target: { value: '2026-12-15' } });
+    fireEvent.click(generate);
+    expect(confirmService.current()?.message).toContain('(12/01) SQL\n(12/08) JOIN');
+    await act(async () => { confirmService.dismiss(); });
+    expect(screen.getByDisplayValue('(09/01) SQL')).toBeInTheDocument();
+    fireEvent.click(generate);
+    await act(async () => { confirmService.accept(); });
+    expect(screen.getByDisplayValue('(12/01) SQL')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('(12/08) JOIN')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('已排入 3 堂課');
+});
+
+it('preserves changes before and during AI updates and focuses the first missing field', async () => {
+    const stored = { ...course, syllabus_info: { location: 'R1', time: '週二 10:00-11:00' } };
+    setMockInvokeResult('get_course', stored);
+    const back = vi.fn();
+    render(<CourseEditPage courseId={course.id} onBack={back} />);
+    fireEvent.change(await screen.findByDisplayValue('R1'), { target: { value: 'R2' } });
+    const refresh = async (status: string, extra = {}) => {
+        setMockInvokeResult('get_course', {
+            ...stored, syllabus_info: { ...stored.syllabus_info, _classnote_status: status, ...extra },
+        });
+        await act(async () => { window.dispatchEvent(new CustomEvent('classnote-course-updated',
+            { detail: { courseId: course.id } })); });
+    };
+    const regen = vi.spyOn(storageService, 'retryCourseSyllabusGeneration').mockResolvedValueOnce();
+    fireEvent.click(screen.getByRole('button', { name: /重新生成/ }));
+    expect(regen).toHaveBeenCalledWith(course.id);
+    regen.mockRestore();
+    await refresh('generating');
+    expect(screen.getByDisplayValue('R2')).toBeInTheDocument();
+    fireEvent.change(screen.getByDisplayValue('R2'), { target: { value: 'R3' } });
+    await refresh('ready', { overview: '資料結構', location: 'R4' });
+    expect(screen.getByDisplayValue('R3')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('資料結構')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('好，我來填'));
+    const topic = screen.getByRole('textbox', { name: '課程主題' });
+    expect(topic).toHaveFocus();
+    fireEvent.change(topic, { target: { value: '二元樹' } });
+    fireEvent.click(screen.getByRole('button', { name: '✓ 儲存' }));
+    await waitFor(() => expect(back).toHaveBeenCalledOnce());
+    expect(invoke).toHaveBeenCalledWith('save_course', expect.objectContaining({
+        course: expect.objectContaining({
+            syllabus_info: expect.objectContaining({ topic: '二元樹', location: 'R3', overview: '資料結構' }),
+        }),
+    }));
+});
+
+it('reports a failed attempt to create a missed lecture without opening an empty review', async () => {
+    setMockInvokeResult('get_course', {
+        ...course, syllabus_info: { start_date: '2001-01-01', schedule: ['(01/01) SQL'] },
+    });
+    setMockInvokeResult('list_lectures_by_course', []);
+    const select = vi.fn();
+    const save = vi.spyOn(storageService, 'saveLecture').mockRejectedValueOnce(new Error('disk full'));
+    const notify = vi.spyOn(toastService, 'error');
+    render(<CourseDetailPage courseId={course.id} onBack={vi.fn()} onCreateLecture={vi.fn()}
+        onSelectLecture={select} onEditCourse={vi.fn()} />);
+    fireEvent.click(await screen.findByTitle('建立課堂紀錄，連結 PDF 或補寫筆記'));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('無法建立過去的課堂', expect.stringContaining('重試')));
+    expect(select).not.toHaveBeenCalled();
+    save.mockRestore();
+    notify.mockRestore();
 });
 
 it('uses newly pasted text without reusing an older locked description or PDF', async () => {

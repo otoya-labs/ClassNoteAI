@@ -49,8 +49,8 @@ From v0.7.2, ClassNoteAI checks for updates on startup. On an idle launch, a ten
 
 **From v0.7.2**, first-run setup checks for Nemotron and downloads the INT8 files (about 851 MiB) if neither variant is installed. A cloud AI account is optional.
 
-1. Create a local profile, add a course and create a lecture.
-2. Start recording and speak in English. Confirm that the timer and captions advance.
+1. Create a local profile, add a course and create a lecture. From v0.7.3, you can connect a local AI server during setup or later in **個人頁 → AI 服務**.
+2. Choose **準備錄音** on the home page for a scheduled class. Start recording on the lecture screen and speak in English. Confirm that the timer and captions advance.
 3. Add a note. Stop and save, then reopen the lecture and check playback, text and notes.
 4. Try this with a short sample before relying on the app during a class. Keep a backup for important sessions.
 

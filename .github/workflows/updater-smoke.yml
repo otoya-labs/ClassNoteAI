@@ -1,8 +1,26 @@
 name: Windows stable updater smoke
 
 on:
+  workflow_call:
+    inputs:
+      baseline:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
+      baseline:
+        description: Original stable version to install
+        type: string
+        required: true
+        default: '0.7.2'
+      target:
+        description: Expected version from the public stable feed
+        type: string
+        required: true
+        default: '0.7.3'
       variant:
         description: Windows installer to exercise
         type: choice
@@ -18,77 +36,24 @@ jobs:
       fail-fast: false
       matrix:
         variant: ${{ fromJSON(inputs.variant == 'cpu' && '["cpu"]' || inputs.variant == 'cuda' && '["cuda"]' || '["cpu","cuda"]') }}
-    # Match the Visual Studio 17 CMake generator and vcvars64 below.
     runs-on: windows-2022
-    timeout-minutes: 110
+    timeout-minutes: 32
     env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      PYTHONUTF8: "1"
-      CARGO_NET_RETRY: "5"
-      CNAI_AGENT_BRIDGE: "0"
+      SMOKE_BASELINE: ${{ inputs.baseline }}
+      SMOKE_TARGET: ${{ inputs.target }}
       SMOKE_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with:
-          path: current
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/v0.7.1
-          path: old
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: old/ClassNoteAI/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: "18"
-          directory: ${{ runner.temp }}/llvm
-      - name: Verify and install the original 0.7.1 ${{ matrix.variant }} release
+      - name: Verify the published installer and observe an unattended upgrade
         shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
-        run: ./current/scripts/updater-smoke/smoke.ps1 -Phase Install
-      - name: Backport startup updates to the original 0.7.1 checkout
-        run: python current/scripts/updater-smoke/backport.py old
-      - name: Build the production frontend and prepare Windows dependencies
-        working-directory: old/ClassNoteAI
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash src-tauri/scripts/bootstrap-vendor.sh
-          npm ci --prefer-offline
-          npm run build
-      - name: Build the patched 0.7.1 ${{ matrix.variant }} app with embedded web assets
-        working-directory: old/ClassNoteAI/src-tauri
-        shell: cmd
-        env:
-          LIBCLANG_PATH: ${{ runner.temp }}\llvm\bin
-          CMAKE_GENERATOR: Visual Studio 17 2022
-          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}\old\ClassNoteAI\src-tauri\scripts\win-toolchain.cmake
-          CMAKE_BUILD_PARALLEL_LEVEL: "3"
-          RUSTFLAGS: "-C target-cpu=x86-64-v3"
-          CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_FMA=ON -DGGML_F16C=ON"
-          TAURI_CONFIG: '{"plugins":{"updater":{"windows":{"installMode":"passive"}}}}'
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cargo build --locked --features tauri/custom-protocol${{ matrix.variant == 'cuda' && ',bundle-cuda' || '' }} --bin classnoteai
-      - uses: actions/upload-artifact@v4
-        with:
-          name: patched-0.7.1-test-only-${{ matrix.variant }}
-          path: old/ClassNoteAI/src-tauri/target/debug/classnoteai.exe
-          if-no-files-found: error
-          retention-days: 3
-      - name: Wait for stable and observe the app's unattended upgrade
-        timeout-minutes: 65
-        shell: pwsh
-        env:
-          SMOKE_RUNNER: ${{ runner.environment }}
-        run: ./current/scripts/updater-smoke/smoke.ps1 -Phase Observe
+        run: ./scripts/updater-smoke/smoke.ps1
       - name: Keep app diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4

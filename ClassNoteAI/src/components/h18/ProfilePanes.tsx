@@ -47,7 +47,7 @@ import { ChatGPTOAuthProvider } from '../../services/llm/providers/chatgpt-oauth
 import { fetchCalendarFeed } from '../../services/canvasFeedService';
 import { saveCanvasCache } from '../../services/canvasCacheService';
 import CanvasPairingWizard, { type PairingChanges } from './CanvasPairingWizard';
-import { keymapService } from '../../services/keymapService';
+import { keymapService, ShortcutConflictError } from '../../services/keymapService';
 import {
     DEFAULT_KEYMAP,
     type ActionId,
@@ -1107,7 +1107,7 @@ export function PTranslate() {
 type AppSettingsSourceLang = 'auto' | 'en' | 'ja' | 'ko' | 'fr' | 'de' | 'es' | 'zh-TW' | 'zh-CN';
 
 /* ════════════════════════════════════════════════════════════════
- * PCloud — 雲端 AI 助理
+ * PCloud — AI 服務
  * ════════════════════════════════════════════════════════════════ */
 
 interface ProviderInfo {
@@ -1188,11 +1188,11 @@ export function PCloud() {
     return (
         <div>
             <PHeader
-                title="雲端 AI 助理"
+                title="AI 服務"
                 hint="選擇雲端或本機模型，供摘要、問答、關鍵字、課綱和 PDF 文字辨識使用。"
             />
 
-            <PHead first>Default Provider</PHead>
+            <PHead first>預設 AI 服務</PHead>
             <div className={s.providerGrid}>
                 {PROVIDERS.map((p) => (
                     <ProviderCard
@@ -1797,9 +1797,7 @@ export function PAppearance({
  * enters capture mode where the next keypress is serialised via
  * `comboFromEvent` and committed through `keymapService.set`.
  *
- * Conflict handling: `set` throws if the combo collides with another
- * action, surfaced as a `toast.warning` (lazy import to avoid
- * coupling the panel to toastService at load time).
+ * Both assigning and resetting a shortcut can conflict with another action.
  * ════════════════════════════════════════════════════════════════ */
 
 const ACTION_LABELS: Record<ActionId, string> = {
@@ -1834,12 +1832,21 @@ export function PKeyboard() {
         return keymapService.subscribe(() => setVersion((v) => v + 1));
     }, []);
 
-    const handleStartCapture = (actionId: ActionId) => {
-        setCapturing(actionId);
+    const reportConflict = (err: unknown) => {
+        if (!(err instanceof ShortcutConflictError)) throw err;
+        const id = err.occupiedBy;
+        toastService.warning(
+            '快捷鍵衝突',
+            `${keymapService.getDisplayLabel(id)} 已用於「${ACTION_LABELS[id]}」，請先更改該動作的快捷鍵。`,
+        );
     };
 
     const handleKeyDownCapture = (e: React.KeyboardEvent) => {
         if (!capturing) return;
+        if (e.key === 'Tab') {
+            setCapturing(null);
+            return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (e.key === 'Escape') {
@@ -1855,18 +1862,16 @@ export function PKeyboard() {
             keymapService.set(capturing, combo);
             setCapturing(null);
         } catch (err) {
-            // Conflict — surface as a non-blocking warning toast and
-            // stay in capture mode so the user can try again.
-            void import('../../services/toastService').then(
-                ({ toastService }) => {
-                    toastService.warning('快捷鍵衝突', String(err));
-                },
-            );
+            reportConflict(err);
         }
     };
 
     const handleReset = (actionId: ActionId) => {
-        keymapService.reset(actionId);
+        try {
+            keymapService.reset(actionId);
+        } catch (err) {
+            reportConflict(err);
+        }
     };
 
     const isOverridden = (id: ActionId) =>
@@ -1885,19 +1890,19 @@ export function PKeyboard() {
                     <div key={id} className={s.kbdRow}>
                         <span className={s.kbdLabel}>{ACTION_LABELS[id]}</span>
 
-                        {capturing === id ? (
-                            <span className={s.kbdCapturing}>
-                                按下新快捷鍵…
-                            </span>
-                        ) : (
-                            <button
-                                type="button"
-                                className={s.kbdChip}
-                                onClick={() => handleStartCapture(id)}
-                            >
-                                {keymapService.getDisplayLabel(id)}
-                            </button>
-                        )}
+                        <button
+                            type="button"
+                            className={capturing === id ? s.kbdCapturing : s.kbdChip}
+                            aria-pressed={capturing === id}
+                            onClick={(event) => {
+                                // Keep the same focused control while its label changes.
+                                event.currentTarget.focus();
+                                setCapturing(capturing === id ? null : id);
+                            }}
+                            onBlur={() => { if (capturing === id) setCapturing(null); }}
+                        >
+                            {capturing === id ? '按下新快捷鍵…' : keymapService.getDisplayLabel(id)}
+                        </button>
 
                         {isOverridden(id) && capturing !== id && (
                             <button
@@ -2066,23 +2071,8 @@ export function PAudio() {
 /* ════════════════════════════════════════════════════════════════
  * PData — 匯入匯出 + 回收桶 (Phase 7 Sprint 3 R3 / S3f)
  *
- * 垃圾桶改成階層樹：
- *   - 同一 course 底下被 cascade 軟刪的 lectures group 在一起。
- *   - 課程本身也在垃圾桶 → 顯示「已刪課程」標籤 + course-level 還原鈕。
- *   - lecture 的 parent course 還活著 → 點 lecture 還原會直接 restore_lecture。
- *   - lecture 的 parent course 也在垃圾桶 → 點 lecture 還原前先 confirm
- *     「需要連同課程一起回復」，OK 才呼 restore_course (cascade)。
- *   - bulk: checkbox + 全選 / 還原選取 / 永久刪除選取 (後者目前不支援
- *     by-id，只能等 30 天清掃 — 標 TODO toast)。
- *
- * 對應後端 commands (cp73.0 後)：
- *   list_trashed_lectures(userId: null), list_deleted_courses(userId),
- *   restore_lecture(id), restore_course(id) → number,
- *   hard_delete_trashed_older_than(days)。
- *
- * 注意：cp73.0 沒新增 list_trashed_courses；繼續用既有的
- * list_deleted_courses(user_id) — 兩者語意一樣。先嘗試 list_trashed_courses
- * (萬一未來補上)，失敗再 fallback 到 list_deleted_courses。
+ * 課程還原只會帶回當時一起刪除的課堂。若另外選取單獨刪除的課堂，
+ * 需在還原課程之後再還原它們。
  * ════════════════════════════════════════════════════════════════ */
 
 interface CourseGroup {
@@ -2099,52 +2089,26 @@ export function PData() {
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [busy, setBusy] = useState(false);
 
+    const [trashState, setTrashState] = useState<'loading' | 'ready' | 'error'>('loading');
+
     const loadTrash = async () => {
-        // cp75.19 — pass the current user's id, NOT `null`.
-        //
-        // Pre-cp75.19 these calls passed `userId: null`, which the Rust
-        // handlers fall back to `'default_user'`. The cp75.3 multi-user
-        // migration then broke this silently: real users sign in with
-        // their own username (e.g. `'alice'`), so their soft-deleted rows
-        // live under `user_id = 'alice'` while the trash UI was still
-        // querying for `'default_user'` — empty bin every time.
-        //
-        // The OTHER call sites in this same component (restore /
-        // hard-delete / etc., lines further down) already use this
-        // `authService.getUser()?.username || 'default_user'` shape;
-        // only the LOAD path was missed. So when the user soft-deleted
-        // a course, the cascade fired (rows correctly went is_deleted=1
-        // under their real user_id), but the bin appeared empty.
         const userId = authService.getUser()?.username || 'default_user';
-
-        const lectures = await invoke<Lecture[]>('list_trashed_lectures', {
-            userId,
-        }).catch((err) => {
-            console.warn('[PData] list_trashed_lectures failed:', err);
-            return [] as Lecture[];
-        });
-
-        // cp73.0 沒新增 list_trashed_courses；既有 list_deleted_courses(user_id)
-        // 同義。先嘗試新名稱（未來可能補），失敗再 fallback。
-        const courses = await (async () => {
-            try {
-                return await invoke<Course[]>('list_trashed_courses', {
-                    userId,
-                });
-            } catch {
-                try {
-                    return await invoke<Course[]>('list_deleted_courses', {
-                        userId,
-                    });
-                } catch (err) {
-                    console.warn('[PData] list_deleted_courses failed:', err);
-                    return [] as Course[];
-                }
-            }
-        })();
-
-        setTrashedLectures(lectures || []);
-        setTrashedCourses(courses || []);
+        try {
+            const [lectures, courses] = await Promise.all([
+                invoke<Lecture[]>('list_trashed_lectures', { userId }),
+                invoke<Course[]>('list_trashed_courses', { userId })
+                    .catch(() => invoke<Course[]>('list_deleted_courses', { userId })),
+            ]);
+            setTrashedLectures(lectures);
+            setTrashedCourses(courses);
+            const present = new Set([...lectures, ...courses].map(item => item.id));
+            setSelected(prev => new Set([...prev].filter(id => present.has(id))));
+            setTrashState('ready');
+        } catch (err) {
+            // A missing parent list makes it unsafe to treat a lecture as standalone.
+            console.warn('[PData] could not load trash:', err);
+            setTrashState('error');
+        }
     };
 
     useEffect(() => {
@@ -2205,43 +2169,70 @@ export function PData() {
         );
     };
 
+    const restoreParent = async (id: string, userId: string, probe = true) => {
+        const count = await invoke<number>('restore_course', { id, userId });
+        let remaining: Set<string> | undefined;
+        if (probe) {
+            try {
+                const rows = await invoke<Lecture[]>('list_trashed_lectures_in_course', {
+                    courseId: id, userId,
+                });
+                remaining = new Set(rows.map(lecture => lecture.id));
+            } catch (err) {
+                // restore_lecture is idempotent, so retry explicitly requested lectures.
+                console.warn('[PData] cannot verify restored lectures:', err);
+            }
+        }
+        return { count, remaining };
+    };
+
+    const handleRestoreCourse = async (course: Course, requested?: Lecture) => {
+        if (busy) return;
+        setBusy(true);
+        const userId = authService.getUser()?.username || 'default_user';
+        try {
+            if (requested && !(await confirmService.ask({
+                title: '需要連同課程一起還原',
+                message: `「${requested.title}」屬於已刪除的課程「${course.title}」。還原課程時，當初隨它刪除的其他課堂也會一起還原。`,
+                confirmLabel: '一起還原',
+                cancelLabel: '取消',
+            }))) return;
+
+            const { count, remaining } = await restoreParent(course.id, userId);
+            if (requested && remaining?.has(requested.id) !== false) {
+                try {
+                    await invoke('restore_lecture', { id: requested.id, userId });
+                    remaining?.delete(requested.id);
+                } catch (err) {
+                    await loadTrash();
+                    window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
+                    toastService.warning('課程已還原，但課堂還原失敗', `「${requested.title}」仍在回收桶，請重試。${String(err)}`);
+                    return;
+                }
+            }
+            await loadTrash();
+            window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
+            if (remaining?.size) {
+                toastService.warning(
+                    `課程「${course.title}」已還原，但有 ${remaining.size} 堂課堂仍在垃圾桶`,
+                    '這些課堂是先前單獨刪除的，可在回收桶中選取並還原。',
+                );
+            } else {
+                toastService.success('已還原', requested
+                    ? `「${requested.title}」與課程「${course.title}」已還原。`
+                    : `課程「${course.title}」與 ${count} 個課堂已還原`);
+            }
+        } catch (err) {
+            toastService.error('還原失敗', String(err));
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const handleRestoreLecture = async (lecture: Lecture) => {
         if (busy) return;
-        const isCourseDead = trashedCourses.some(
-            (c) => c.id === lecture.course_id,
-        );
-
-        if (isCourseDead) {
-            const ok = await confirmService.ask({
-                title: '需要連同課程一起回復',
-                message: `「${lecture.title}」屬於已刪課程。要把整個課程跟所有課堂都救回嗎？`,
-                confirmLabel: '一起回復',
-                cancelLabel: '取消',
-            });
-            if (!ok) return;
-
-            setBusy(true);
-            try {
-                const count = await invoke<number>('restore_course', {
-                    id: lecture.course_id,
-                    userId: authService.getUser()?.username || 'default_user',
-                });
-                await loadTrash();
-                await reportRestoreCourseOutcome(
-                    lecture.course_id,
-                    count ?? 0,
-                );
-                window.dispatchEvent(
-                    new CustomEvent('classnote-courses-changed'),
-                );
-            } catch (err) {
-                toastService.error('還原失敗', String(err));
-            } finally {
-                setBusy(false);
-            }
-            return;
-        }
-
+        const parent = trashedCourses.find(c => c.id === lecture.course_id);
+        if (parent) return handleRestoreCourse(parent, lecture);
         setBusy(true);
         try {
             await invoke('restore_lecture', {
@@ -2249,6 +2240,7 @@ export function PData() {
                 userId: authService.getUser()?.username || 'default_user',
             });
             await loadTrash();
+            window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
             toastService.success('已還原', `「${lecture.title}」已還原`);
         } catch (err) {
             toastService.error('還原失敗', String(err));
@@ -2257,129 +2249,60 @@ export function PData() {
         }
     };
 
-    const handleRestoreCourse = async (course: Course) => {
-        if (busy) return;
-        setBusy(true);
-        try {
-            const count = await invoke<number>('restore_course', {
-                id: course.id,
-                userId: authService.getUser()?.username || 'default_user',
-            });
-            await loadTrash();
-            await reportRestoreCourseOutcome(
-                course.id,
-                count ?? 0,
-                course.title,
-            );
-            window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
-        } catch (err) {
-            toastService.error('還原失敗', String(err));
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    /**
-     * cp75.27 P1-G — surface a warning toast (instead of the plain
-     * "課程已還原" success) when `restore_course` returned successfully
-     * but lectures that were INDEPENDENTLY trashed before the course
-     * delete remain in the bin. Pre-cp75.27 the user got a green toast
-     * and was confused about why some lectures didn't reappear.
-     *
-     * The Rust side (`list_trashed_lectures_in_course`) is the source
-     * of truth for "what's still in the bin under this course". We
-     * call it AFTER restore so the response reflects post-restore
-     * state — anything left is genuinely orphaned trash that needs a
-     * second, lecture-level restore action from the user.
-     */
-    const reportRestoreCourseOutcome = async (
-        courseId: string,
-        restoredCount: number,
-        courseTitle?: string,
-    ): Promise<void> => {
-        const userId = authService.getUser()?.username || 'default_user';
-        let remaining: Lecture[] = [];
-        try {
-            remaining = await invoke<Lecture[]>(
-                'list_trashed_lectures_in_course',
-                { courseId, userId },
-            );
-        } catch (err) {
-            // Don't block the success path on a query failure — the
-            // restore itself succeeded, the warning is best-effort.
-            console.warn(
-                '[PData] list_trashed_lectures_in_course failed:',
-                err,
-            );
-        }
-
-        if (remaining.length > 0) {
-            const titlePart = courseTitle ? `「${courseTitle}」` : '';
-            toastService.warning(
-                `課程${titlePart}已還原，但有 ${remaining.length} 堂課堂仍在垃圾桶`,
-                '這些課堂是先前單獨刪除的，需到「個人 → 資料 → 垃圾桶」單獨還原。',
-            );
-        } else {
-            const titlePart = courseTitle ? `「${courseTitle}」` : '';
-            toastService.success(
-                '已還原',
-                `課程${titlePart}與 ${restoredCount} 個課堂已還原`,
-            );
-        }
-    };
-
     const handleBulkRestore = async () => {
         if (busy || selected.size === 0) return;
         setBusy(true);
-        const initialSize = selected.size;
         try {
-            // Step 1: courses 先 — 它們會 cascade 把自己底下的 lectures 帶回，
-            // 之後 lectures 那一步就只剩 parent-course-alive 那批。
-            const courseIds = trashedCourses
-                .map((c) => c.id)
-                .filter((id) => selected.has(id));
-            const restoredViaCourse = new Set<string>();
-            for (const cid of courseIds) {
+            const userId = authService.getUser()?.username || 'default_user';
+            const lectures = trashedLectures.filter(l => selected.has(l.id));
+            const parentIds = new Set(lectures.map(l => l.course_id));
+            const courses = trashedCourses.filter(c => selected.has(c.id) || parentIds.has(c.id));
+            const extra = courses.filter(c => !selected.has(c.id));
+            if (extra.length > 0 && !(await confirmService.ask({
+                title: '需要連同課程一起還原',
+                message: `選取的課堂屬於已刪除的課程「${extra.map(c => c.title).join('」、「')}」。還原課程時，當初隨它刪除的其他課堂也會一起還原。`,
+                confirmLabel: '一起還原',
+                cancelLabel: '取消',
+            }))) return;
+
+            const failed = new Set<string>();
+            const failedParents = new Set<string>();
+            const stillTrashed = new Map<string, Set<string>>();
+            for (const course of courses) {
                 try {
-                    await invoke<number>('restore_course', {
-                        id: cid,
-                        userId: authService.getUser()?.username || 'default_user',
-                    });
-                    restoredViaCourse.add(cid);
-                    // lectures whose course was just restored are now alive again
-                    for (const lec of trashedLectures) {
-                        if (lec.course_id === cid) {
-                            restoredViaCourse.add(lec.id);
-                        }
-                    }
+                    const { remaining } = await restoreParent(course.id, userId, parentIds.has(course.id));
+                    if (remaining) stillTrashed.set(course.id, remaining);
                 } catch (err) {
-                    console.warn(`[PData] restore_course ${cid} failed:`, err);
+                    failedParents.add(course.id);
+                    if (selected.has(course.id)) failed.add(course.id);
+                    console.warn('[PData] restore_course failed:', err);
                 }
             }
 
-            // Step 2: lectures 還沒被 cascade 帶回的 (parent course alive)。
-            const lectureIds = trashedLectures
-                .map((l) => l.id)
-                .filter(
-                    (id) => selected.has(id) && !restoredViaCourse.has(id),
-                );
-            for (const lid of lectureIds) {
+            for (const lecture of lectures) {
+                if (failedParents.has(lecture.course_id)) {
+                    failed.add(lecture.id);
+                    continue;
+                }
+                if (stillTrashed.get(lecture.course_id)?.has(lecture.id) === false) continue;
                 try {
-                    await invoke('restore_lecture', {
-                        id: lid,
-                        userId: authService.getUser()?.username || 'default_user',
-                    });
+                    await invoke('restore_lecture', { id: lecture.id, userId });
                 } catch (err) {
-                    console.warn(`[PData] restore_lecture ${lid} failed:`, err);
+                    failed.add(lecture.id);
+                    console.warn('[PData] restore_lecture failed:', err);
                 }
             }
 
             await loadTrash();
-            setSelected(new Set());
-            toastService.success(
-                '批次還原完成',
-                `${initialSize} 個項目已處理`,
-            );
+            setSelected(failed);
+            const restored = selected.size - failed.size;
+            if (failed.size) {
+                const detail = `選取項目中已還原 ${restored} 項，${failed.size} 項失敗。失敗項目已保留勾選，請重試。`;
+                if (restored) toastService.warning('部分項目未還原', detail);
+                else toastService.error('還原失敗', detail);
+            } else {
+                toastService.success('批次還原完成', `已還原 ${restored} 個選取項目。`);
+            }
             window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
         } finally {
             setBusy(false);
@@ -2402,7 +2325,7 @@ export function PData() {
         if (lectureIdsToPurge.length === 0) {
             toastService.warning(
                 '沒有可永久刪除的課堂',
-                '目前選取只有課程，課程的永久刪除請等 30 天清掃或先還原後再刪。',
+                '目前只選取了課程。課程會在移入回收桶 30 天後自動清除。',
             );
             return;
         }
@@ -2491,10 +2414,20 @@ export function PData() {
 
             <PHead>回收桶</PHead>
             <PRow
-                label={`垃圾桶 · ${totalCount}`}
-                hint="刪除後的課程與課堂暫存於此，30 天後自動清空。已刪課程底下的課堂會一起列出，可以選擇單獨救回課堂或連課程一起回復。"
+                label={trashState === 'ready' ? `垃圾桶 · ${totalCount}` : '垃圾桶'}
+                hint="移入回收桶 30 天後自動清除。若課程已刪除，需一起還原課程與當時隨它刪除的課堂。"
             >
-                {totalCount === 0 ? (
+                {trashState === 'error' ? (
+                    <div role="alert">
+                        無法讀取回收桶，請再試一次。
+                        <PBtn disabled={busy} onClick={() => {
+                            setTrashState('loading');
+                            void loadTrash();
+                        }}>重新讀取</PBtn>
+                    </div>
+                ) : trashState === 'loading' ? (
+                    <div role="status">正在讀取回收桶…</div>
+                ) : totalCount === 0 ? (
                     <div
                         style={{
                             marginTop: 8,
@@ -2521,7 +2454,7 @@ export function PData() {
                                 flexWrap: 'wrap',
                             }}
                         >
-                            <PBtn onClick={handleSelectAll}>
+                            <PBtn disabled={busy} onClick={handleSelectAll}>
                                 {selected.size > 0
                                     ? `已選 ${selected.size} / ${allIds.size}`
                                     : '全選'}
@@ -2578,6 +2511,7 @@ export function PData() {
                                         >
                                             <input
                                                 type="checkbox"
+                                                disabled={busy}
                                                 checked={selected.has(g.course.id)}
                                                 onChange={() =>
                                                     toggleSelect(g.course!.id)
@@ -2672,6 +2606,7 @@ export function PData() {
                                         >
                                             <input
                                                 type="checkbox"
+                                                disabled={busy}
                                                 checked={selected.has(lec.id)}
                                                 onChange={() =>
                                                     toggleSelect(lec.id)

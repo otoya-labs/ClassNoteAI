@@ -1,29 +1,43 @@
 name: macOS Apple Silicon updater smoke
+
 on:
+  workflow_call:
+    inputs:
+      baseline:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Original stable version to install
+        type: string
+        required: true
+        default: '0.7.2'
+      target:
+        description: Expected version from the public stable feed
+        type: string
+        required: true
+        default: '0.7.3'
+
 permissions:
   contents: read
 jobs:
   upgrade:
     runs-on: macos-15
-    timeout-minutes: 100
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
         with:
-          path: current
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/v0.7.1
-          path: old
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - run: bash current/scripts/updater-smoke/macos.sh
+      - name: Verify the published application and observe an unattended upgrade
+        run: bash scripts/updater-smoke/macos.sh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
+          SMOKE_BASELINE: ${{ inputs.baseline }}
+          SMOKE_TARGET: ${{ inputs.target }}

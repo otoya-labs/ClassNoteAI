@@ -21,8 +21,7 @@ import { authService } from './authService';
 export interface ExamMark {
     /** Seconds since recording start when 「⚑」 was pressed. */
     elapsedSec: number;
-    /** Snapshot of the live transcript at the moment of marking
-     *  (subtitleService.currentText). Empty string if no live text. */
+    /** Interim text or last visible caption. Empty for time-only marks. */
     text: string;
     /** Wall-clock unix ms — for sort fallback. */
     markedAtMs: number;
@@ -80,8 +79,8 @@ export function getExamMarks(lectureId: string): ExamMark[] {
     }
 }
 
-function writeMarks(lectureId: string, marks: ExamMark[]): void {
-    safeSetItem(key(lectureId), JSON.stringify(marks));
+function writeMarks(lectureId: string, marks: ExamMark[]): boolean {
+    if (!safeSetItem(key(lectureId), JSON.stringify(marks))) return false;
     const subs = listeners.get(lectureId);
     if (subs) {
         for (const cb of subs) {
@@ -92,9 +91,10 @@ function writeMarks(lectureId: string, marks: ExamMark[]): void {
             }
         }
     }
+    return true;
 }
 
-export function addExamMark(lectureId: string, mark: ExamMark): void {
+export function addExamMark(lectureId: string, mark: ExamMark): 'saved' | 'duplicate' | 'failed' {
     const cur = getExamMarks(lectureId);
     // Dedupe within 2s window (double-press guard).
     if (
@@ -102,10 +102,10 @@ export function addExamMark(lectureId: string, mark: ExamMark): void {
             (m) => Math.abs(m.elapsedSec - mark.elapsedSec) < 2,
         )
     ) {
-        return;
+        return 'duplicate';
     }
     const next = [...cur, mark].sort((a, b) => a.elapsedSec - b.elapsedSec);
-    writeMarks(lectureId, next);
+    return writeMarks(lectureId, next) ? 'saved' : 'failed';
 }
 
 export function removeExamMark(lectureId: string, elapsedSec: number): void {
