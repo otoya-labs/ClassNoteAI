@@ -14,6 +14,31 @@ vi.mock('../useAppSettings', () => ({
 }));
 
 describe('AI settings', () => {
+    it('distinguishes model discovery from chat and clears results on edits without saving', async () => {
+        vi.mocked(fetch)
+            .mockResolvedValueOnce(Response.json({ data: [{ id: 'one' }, { id: 'two' }] }))
+            .mockResolvedValueOnce(new Response('', { status: 401 }))
+            .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'OK' } }] }));
+        render(<PCloud />);
+        const card = within(screen.getByRole('group', { name: '本機 AI' }));
+        fireEvent.click(card.getByRole('button', { name: '設定' }));
+        fireEvent.click(screen.getByRole('button', { name: '讀取模型' }));
+        const picker = await screen.findByRole('combobox');
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/不傳課堂內容/)).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: '測試對話' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 401');
+        fireEvent.change(picker, { target: { value: 'two' } });
+        expect(screen.queryByRole('alert')).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: '測試對話' }));
+        expect(await screen.findByText(/已收到 two 的回覆/)).toBeVisible();
+        fireEvent.change(screen.getByLabelText('本機 API 網址'), { target: { value: 'http://localhost:4141/v1' } });
+        expect(screen.queryByText(/已收到 two 的回覆/)).toBeNull();
+        expect(screen.queryByRole('button', { name: '測試對話' })).toBeNull();
+        expect(readLocalConnection()).toBeNull();
+        expect(getDefaultProvider()).toBeUndefined();
+    });
+
     it('keeps a saved PAT out of the form and only replaces it on explicit input', () => {
         keyStore.set('github-models', 'pat', 'test-token');
         render(<PCloud />);

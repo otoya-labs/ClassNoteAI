@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { getDefaultProvider, setDefaultProvider } from '../services/llm/defaultProvider';
 import {
   DEFAULT_LOCAL_ENDPOINT, discoverLocalModels, LOCAL_PROVIDER_ID,
-  readLocalConnection, saveLocalConnection,
+  LOCAL_TEST_PROMPT, readLocalConnection, saveLocalConnection, testLocalChat,
 } from '../services/llm/providers/local-openai';
 import s from './h18/ProfilePage.module.css';
 
@@ -14,10 +14,27 @@ export default function LocalOpenAIForm({
   const [models, setModels] = useState<string[]>(saved ? [saved.model] : []);
   const [selected, setSelected] = useState(saved?.model ?? '');
   const [loading, setLoading] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [success, setSuccess] = useState('');
   const [error, setError] = useState('');
+  const busy = loading || testing;
+
+  async function testChat() {
+    setTesting(true);
+    setSuccess('');
+    setError('');
+    try {
+      const result = await testLocalChat({ endpoint, model: selected });
+      if (result.ok) setSuccess(result.message);
+      else setError(result.message);
+    } finally {
+      setTesting(false);
+    }
+  }
 
   async function discover() {
     setLoading(true);
+    setSuccess('');
     setError('');
     setModels([]);
     setSelected('');
@@ -33,6 +50,7 @@ export default function LocalOpenAIForm({
   }
 
   function save(clear = false) {
+    setSuccess('');
     try {
       saveLocalConnection(clear ? null : { endpoint, model: selected });
       // Clearing connection details does not authorize a cloud fallback.
@@ -62,9 +80,10 @@ export default function LocalOpenAIForm({
           className={`${s.input} ${s.inputMono} ${s.inputWide}`}
           value={endpoint}
           placeholder={DEFAULT_LOCAL_ENDPOINT}
-          disabled={loading}
+          disabled={busy}
           onChange={(e) => {
             setEndpoint(e.target.value);
+            setSuccess('');
             setModels([]);
             setSelected('');
             setError('');
@@ -75,27 +94,42 @@ export default function LocalOpenAIForm({
         僅接受 127.0.0.1 或 localhost，無需金鑰。請先啟動信任的本機服務或 SSH 通道。
         設為預設後，即使連線失敗或清除本機設定，也不會自動改用雲端。
       </p>
-      <button type="button" className={s.btn} onClick={discover} disabled={loading || !endpoint.trim()}>
+      <button type="button" className={s.btn} onClick={discover} disabled={busy || !endpoint.trim()}>
         {loading ? '讀取中…' : '讀取模型'}
       </button>
       {models.length > 0 && (
         <label className={s.modalField}>
           <span className={s.modalLabel}>模型</span>
-          <select className={s.select} value={selected} onChange={(e) => setSelected(e.target.value)}>
+          <select className={s.select} value={selected} disabled={busy} onChange={(e) => {
+            setSelected(e.target.value);
+            setSuccess('');
+            setError('');
+          }}>
             {models.map((id) => <option key={id} value={id}>{id}</option>)}
           </select>
         </label>
       )}
+      {selected && (
+        <>
+          <p className={s.modalHelp}>
+            讀取清單無法確認能否對話。按「測試對話」才會向所選模型送出「{LOCAL_TEST_PROMPT}」，不傳課堂內容，也不儲存設定。
+          </p>
+          <button type="button" className={s.btn} onClick={testChat} disabled={busy}>
+            {testing ? '測試中…' : '測試對話'}
+          </button>
+        </>
+      )}
+      {success && <div role="status" className={s.modalHelp}>{success}</div>}
       {error && <div role="alert" className={s.modalErrorBox}>{error}</div>}
       <div className={s.modalActions}>
         {saved && (
-          <button type="button" className={`${s.btn} ${s.btnDanger}`} onClick={() => save(true)} disabled={loading}>
+          <button type="button" className={`${s.btn} ${s.btnDanger}`} onClick={() => save(true)} disabled={busy}>
             清除本機設定
           </button>
         )}
         <div style={{ flex: 1 }} />
         <button type="button" className={`${s.btn} ${s.btnPrimary}`}
-          onClick={() => save()} disabled={loading || !selected}>
+          onClick={() => save()} disabled={busy || !selected}>
           {saveLabel}
         </button>
       </div>

@@ -5,6 +5,7 @@ import { LLMError, type LLMModelInfo, type LLMProvider, type LLMRequest } from '
 
 export const LOCAL_PROVIDER_ID = 'local-openai';
 export const DEFAULT_LOCAL_ENDPOINT = 'http://127.0.0.1:1234/v1';
+export const LOCAL_TEST_PROMPT = '請只回覆 OK。';
 
 export interface LocalConnection {
   endpoint: string;
@@ -46,6 +47,13 @@ export function saveLocalConnection(connection: LocalConnection | null): void {
 }
 
 function localRequestFailed(error: unknown): never {
+  if (error instanceof LLMError && error.kind === 'auth') {
+    const status = /^HTTP (401|403)/.exec(error.message)?.[0];
+    throw new LLMError(
+      `本機服務拒絕存取${status ? `（${status}）` : ''}。目前僅支援免金鑰的本機服務，請確認網址與存取權限。`,
+      'auth', LOCAL_PROVIDER_ID,
+    );
+  }
   // Tauri may reject with a string instead of an Error. Preserve API,
   // parsing and cancellation failures instead of calling them all offline.
   if (!(error instanceof LLMError) && !/abort/i.test(String(error)) &&
@@ -66,6 +74,9 @@ export async function discoverLocalModels(endpoint: string): Promise<string[]> {
     connectTimeout: 5000,
     signal: AbortSignal.timeout(10000),
   }).catch(localRequestFailed);
+  if (response.status === 401 || response.status === 403) {
+    localRequestFailed(new LLMError('HTTP ' + response.status, 'auth', LOCAL_PROVIDER_ID));
+  }
   if (!response.ok) throw new Error('讀取模型失敗，HTTP ' + response.status);
   const { data } = await response.json();
   const ids = new Set<string>();
@@ -77,6 +88,38 @@ export async function discoverLocalModels(endpoint: string): Promise<string[]> {
   }
   if (!ids.size) throw new Error('找不到可用的對話模型，請確認本機伺服器已載入模型。');
   return [...ids];
+}
+
+function chatConfig(endpoint: string): OpenAICompatConfig {
+  return {
+    endpoint: localEndpoint(endpoint) + '/chat/completions',
+    providerId: LOCAL_PROVIDER_ID,
+    headers: { 'Content-Type': 'application/json' },
+    maxRedirections: 0,
+  };
+}
+
+// Test the form's draft directly, without saving it or using the active provider.
+export async function testLocalChat({ endpoint, model }: LocalConnection) {
+  if (!model.trim()) return { ok: false, message: '請選擇模型。' };
+  const signal = AbortSignal.timeout(30000);
+  try {
+    const reply = await completeOpenAICompatible(chatConfig(endpoint), {
+      model: model.trim(),
+      messages: [{ role: 'user', content: LOCAL_TEST_PROMPT }],
+      maxTokens: 128,
+      signal,
+    }).catch(localRequestFailed);
+    if (typeof reply.content !== 'string' || !reply.content.trim()) {
+      return { ok: false, message: '沒有收到文字回覆，請確認所選模型支援對話。' };
+    }
+    return { ok: true, message: `測試成功，已收到 ${model} 的回覆。` };
+  } catch (err) {
+    if (signal.aborted || /abort|timeout/i.test(String(err))) {
+      return { ok: false, message: '測試對話逾時，請確認模型已載入後再試。' };
+    }
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export class LocalOpenAIProvider implements LLMProvider {
@@ -93,14 +136,7 @@ export class LocalOpenAIProvider implements LLMProvider {
   async testConnection() {
     const connection = readLocalConnection();
     if (!connection) return { ok: false, message: '尚未設定本機模型。' };
-    try {
-      const models = await discoverLocalModels(connection.endpoint);
-      return models.includes(connection.model)
-        ? { ok: true, message: connection.model }
-        : { ok: false, message: '此伺服器找不到已選的模型，請重新選擇。' };
-    } catch (err) {
-      return { ok: false, message: String(err) };
-    }
+    return testLocalChat(connection);
   }
 
   async listModels(): Promise<LLMModelInfo[]> {
@@ -117,12 +153,7 @@ export class LocalOpenAIProvider implements LLMProvider {
     if (!connection || connection.model !== request.model) {
       throw new LLMError('本機模型設定已變更，請重試。', 'provider', LOCAL_PROVIDER_ID);
     }
-    return {
-      endpoint: connection.endpoint + '/chat/completions',
-      providerId: LOCAL_PROVIDER_ID,
-      headers: { 'Content-Type': 'application/json' },
-      maxRedirections: 0,
-    };
+    return chatConfig(connection.endpoint);
   }
 
   async complete(request: LLMRequest) {
