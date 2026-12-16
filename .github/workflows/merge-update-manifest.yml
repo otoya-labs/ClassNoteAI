@@ -40,6 +40,11 @@ permissions:
 
 jobs:
   merge:
+    outputs:
+      published: ${{ steps.publish.outcome == 'success' }}
+      tag: ${{ steps.ctx.outputs.tag }}
+      baseline: ${{ steps.publish.outputs.baseline }}
+      target: ${{ steps.publish.outputs.target }}
     # Both platform jobs notify us. Only one run may publish a given tag.
     concurrency:
       group: merge-update-${{ (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.display_title) || format('Rebuild {0}', inputs.tag || github.event.workflow_run.head_branch) }}
@@ -287,20 +292,60 @@ jobs:
       # on the release AND the merged latest.json is uploaded, flip
       # the draft to published.
       - name: Publish release
+        id: publish
         if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ctx.outputs.tag }}
         run: |
+          # Capture the public stable version before switching the feed.
+          # Both smoke workflows install that exact signed release, unmodified.
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            OLD=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            if [[ "$OLD" != "$TAG" ]]; then
+              [[ "$OLD" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              echo "baseline=${OLD#v}" >> "$GITHUB_OUTPUT"
+              echo "target=${TAG#v}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           gh release edit "$TAG" \
             -R "${GITHUB_REPOSITORY}" \
             --draft=false
 
+  verify-windows:
+    needs: merge
+    if: needs.merge.outputs.published == 'true' && needs.merge.outputs.baseline != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/updater-smoke.yml
+    with:
+      baseline: ${{ needs.merge.outputs.baseline }}
+      target: ${{ needs.merge.outputs.target }}
+
+  verify-macos:
+    needs: merge
+    if: needs.merge.outputs.published == 'true' && needs.merge.outputs.baseline != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/updater-smoke-macos.yml
+    with:
+      baseline: ${{ needs.merge.outputs.baseline }}
+      target: ${{ needs.merge.outputs.target }}
+
+  verify-channels:
+    needs: merge
+    if: needs.merge.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Validate published release + channel manifests
-        if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.ctx.outputs.tag }}
+          TAG: ${{ needs.merge.outputs.tag }}
         run: |
           python3 scripts/check_version_consistency.py \
             --repo-root . \

@@ -15,7 +15,7 @@
  *
  * 由於 H18ReviewPage 是 600+ 行 component，我們 mock 掉所有外部 service
  * (storageService / examMarksStore / audioPathService / userNotesStore /
- * llm/tasks / convertFileSrc) 跟 H18AudioPlayer / RecoveryHintBanner /
+ * llm/tasks / convertFileSrc) 跟 RecoveryHintBanner /
  * H18RecordingPage，只留下 taskTrackerService + recordingSessionService
  * 真 singleton 跑（直接驗其互動）。
  */
@@ -149,11 +149,6 @@ vi.mock('../../../services/llm/tasks', () => ({
     extractActionItems: vi.fn(async () => []),
 }));
 
-// H18AudioPlayer — heavy media component, stub.
-vi.mock('../H18AudioPlayer', () => ({
-    default: () => null,
-}));
-
 // H18RecordingPage — when status='recording' it renders this; we mock it.
 vi.mock('../H18RecordingPage', () => ({
     default: () => <div data-testid="recording-page" />,
@@ -169,6 +164,8 @@ import H18ReviewPage from '../H18ReviewPage';
 import { loadUserNotes, saveUserNotes } from '../userNotesStore';
 import { resolveActiveProvider } from '../../../services/llm/registry';
 import { storageService } from '../../../services/storageService';
+import { getExamMarks } from '../../../services/examMarksStore';
+import { resolveOrRecoverAudioPath } from '../../../services/audioPathService';
 import { taskTrackerService } from '../../../services/taskTrackerService';
 import { recordingSessionService } from '../../../services/recordingSessionService';
 
@@ -181,6 +178,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.mocked(getExamMarks).mockReturnValue([]);
     taskTrackerService.reset();
     recordingSessionService.reset();
 });
@@ -270,16 +268,112 @@ it('preserves the local day and recording timestamp on title edits, then display
     expect(screen.getByText(/2026\/12\/20/)).toBeInTheDocument();
 });
 
+describe('H18ReviewPage · playback and transcript navigation', () => {
+    const twoRows = [mockSubtitles[0], {
+        ...mockSubtitles[0], id: 'sub-2', timestamp: 31, text_en: 'Next sentence', text_zh: '下一句',
+    }];
+    async function renderReview(audio: boolean) {
+        if (audio) {
+            vi.mocked(storageService.getLecture).mockResolvedValueOnce({
+                ...mockLecture('completed'), audio_path: 'lecture.wav',
+            });
+        }
+        vi.mocked(storageService.getSubtitles).mockResolvedValueOnce(twoRows);
+        const { container } = render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        return container;
+    }
+    beforeEach(() => {
+        vi.mocked(resolveOrRecoverAudioPath).mockResolvedValue({
+            resolvedPath: 'lecture.wav', storedPath: 'lecture.wav', recovered: false,
+        });
+    });
+
+    it('opens a paused player and lets both mark and question timestamps seek the real audio element', async () => {
+        currentNote = {
+            ...mockNoteWithSummary,
+            qa_records: [{ question: 'First?', answer: 'A', timestamp: 13 }, { question: 'Second?', answer: 'B', timestamp: 31 }],
+        };
+        vi.mocked(getExamMarks).mockReturnValue([{ elapsedSec: 9.261, text: 'Definition', markedAtMs: 1 }]);
+        const container = await renderReview(true);
+        fireEvent.click(screen.getByRole('button', { name: '展開播放器' }));
+        const audio = container.querySelector('audio')!;
+        expect(audio.paused).toBe(true);
+        expect(screen.queryByText(/回放中|播放中|NOW PLAYING/)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Q&A · 2 題／1 考點' }));
+        fireEvent.click(screen.getByRole('button', { name: /⚑ 00:09/ }));
+        expect(audio.currentTime).toBe(9.261);
+        fireEvent.click(screen.getByRole('button', { name: 'Q · 00:13' }));
+        expect(audio.currentTime).toBe(13);
+        fireEvent.click(screen.getByRole('button', { name: '關閉播放器' }));
+        expect(container.querySelector('audio')).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: '展開播放器' }));
+        expect(container.querySelector('audio')!.currentTime).toBe(13);
+    });
+
+    it('locates the first caption of a chapter without original audio, even on repeated clicks', async () => {
+        currentNote = { ...mockNoteWithSummary, sections: [
+            { title: 'First chapter', content: '', timestamp: 0 },
+            { title: 'Second chapter', content: '', timestamp: 30 },
+        ] };
+        await renderReview(false);
+        expect(screen.getByText(/無原始錄音/)).toBeVisible();
+        expect(screen.getByRole('button', { name: '無音訊' })).toBeDisabled();
+        const scroll = vi.mocked(Element.prototype.scrollIntoView);
+        scroll.mockClear();
+        const chapter = screen.getByTitle('Second chapter');
+        fireEvent.click(chapter);
+        fireEvent.click(chapter);
+        expect(scroll).toHaveBeenCalledTimes(2);
+        const caption = screen.getByText('下一句');
+        expect(scroll.mock.contexts[1]).toBe(caption);
+        expect(caption).toHaveAttribute('aria-current', 'true');
+    });
+
+    it.each(['EN', '中', '雙語'])('follows playback in %s paragraphs', async language => {
+        const container = await renderReview(true);
+        fireEvent.click(screen.getByRole('button', { name: language }));
+        fireEvent.click(screen.getByRole('button', { name: '展開播放器' }));
+        const scroll = vi.mocked(Element.prototype.scrollIntoView);
+        scroll.mockClear();
+        const audio = container.querySelector('audio')!;
+        audio.currentTime = 32;
+        fireEvent.timeUpdate(audio);
+        const caption = screen.getByText(language === 'EN' ? 'Next sentence' : '下一句');
+        expect(caption).toHaveAttribute('aria-current', 'true');
+        expect(scroll.mock.contexts).toEqual([caption]);
+        fireEvent.click(screen.getByRole('button', { name: /自動跟隨/ }));
+        audio.currentTime = 0;
+        fireEvent.timeUpdate(audio);
+        fireEvent.click(screen.getByRole('button', { name: '關閉播放器' }));
+        fireEvent.click(screen.getByRole('button', { name: '展開播放器' }));
+        expect(scroll).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows untranslated source once with a hint in both paragraph and sentence views', async () => {
+        vi.mocked(storageService.getSubtitles).mockResolvedValueOnce([
+            { ...mockSubtitles[0], text_zh: '', text_en: 'Untranslated source' },
+        ]);
+        render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={vi.fn()} />);
+        await flushAsync();
+        for (const name of ['雙語', '逐句', '段落']) {
+            fireEvent.click(screen.getByRole('button', { name }));
+            expect(screen.getAllByText('Untranslated source')).toHaveLength(1);
+            expect(screen.getByText('尚無譯文')).toBeVisible();
+        }
+    });
+});
+
 describe('H18ReviewPage · local review without cloud AI', () => {
     beforeEach(() => {
         vi.mocked(resolveActiveProvider).mockResolvedValueOnce(null);
     });
 
-    it('offers cloud setup instead of retrying a missing provider', async () => {
+    it('offers AI service setup instead of retrying a missing provider', async () => {
         const taskId = taskTrackerService.start({
             kind: 'summarize', label: '生成課堂摘要', lectureId: 'L1',
         });
-        taskTrackerService.fail(taskId, '尚未設定雲端 AI 提供商');
+        taskTrackerService.fail(taskId, '尚未設定 AI 服務');
         const start = vi.spyOn(taskTrackerService, 'start').mockClear();
         render(<H18ReviewPage courseId="C1" lectureId="L1" onBack={() => {}} />);
         await flushAsync();
@@ -291,7 +385,7 @@ describe('H18ReviewPage · local review without cloud AI', () => {
 
         const navigate = vi.fn();
         window.addEventListener('classnote-h18-nav-request', navigate, { once: true });
-        fireEvent.click(screen.getByRole('button', { name: /設定雲端 AI/ }));
+        fireEvent.click(screen.getByRole('button', { name: /設定 AI 服務/ }));
         expect(navigate).toHaveBeenCalledWith(expect.objectContaining({
             detail: { target: { kind: 'profile', tab: 'cloud' } },
         }));

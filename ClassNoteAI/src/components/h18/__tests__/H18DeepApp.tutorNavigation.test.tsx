@@ -76,6 +76,26 @@ it.each(['macos', 'windows'] as const)('keeps lecture, course and global navigat
     expect(screen.queryByText('CS 101 · Keys')).toBeNull();
 });
 
+it('carries a private lecture draft both ways without putting it in other courses or history', async () => {
+    await mount();
+    click('Review');
+    toggleDock();
+    const draft = '請用剛才的學生資料表解釋外鍵。';
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: draft } });
+    click(/全螢幕/);
+    expect(screen.getByRole('textbox')).toHaveValue(draft);
+    expect(screen.getByText(/課堂對話 · 0/)).toBeVisible();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: draft + '請舉例。' } });
+    click(/返回/);
+    toggleDock();
+    expect(screen.getByRole('textbox')).toHaveValue(draft + '請舉例。');
+    expect(JSON.stringify(localStorage)).not.toContain(draft);
+    toggleDock();
+    click('CS 201');
+    toggleDock();
+    expect(screen.getByRole('textbox')).toHaveValue('');
+});
+
 it('updates the boot theme preference without resetting layout', async () => {
     const save = vi.spyOn(storageService, 'saveAppSettings').mockResolvedValue();
     await mount();

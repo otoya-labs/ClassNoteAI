@@ -101,6 +101,11 @@ describe('keymapService.matchesEvent()', () => {
 // ─── set / conflict detection ──────────────────────────────────────────
 
 describe('keymapService.set() — conflicts', () => {
+    it('prevents old and new spellings of one shortcut from being assigned twice', () => {
+        keymapService.set('newCourse', 'Mod+ ');
+        expect(() => keymapService.set('search', 'Mod+Space')).toThrow(/佔用/);
+    });
+
     it('throws when combo collides with another action default', () => {
         // toggleAiDock default is Mod+J. Trying to bind search → Mod+J
         // must throw, otherwise a stroke would fire two actions.
@@ -133,6 +138,19 @@ describe('keymapService.set() — conflicts', () => {
 // ─── reset / resetAll ───────────────────────────────────────────────────
 
 describe('keymapService.reset()', () => {
+    it('keeps both overrides when another action has taken the default binding', () => {
+        keymapService.set('search', 'Mod+P');
+        keymapService.set('newCourse', 'Mod+K');
+        const changed = vi.fn();
+        keymapService.subscribe(changed);
+        expect(() => keymapService.reset('search')).toThrow(/佔用/);
+        expect(changed).not.toHaveBeenCalled();
+        const event = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true });
+        expect(keymapService.matchesEvent('search', event)).toBe(false);
+        expect(keymapService.matchesEvent('newCourse', event)).toBe(true);
+        expect(keymapService.getCombo('search')).toBe('Mod+P');
+    });
+
     it('restores a single action to its default', () => {
         keymapService.set('search', 'Mod+P');
         keymapService.reset('search');

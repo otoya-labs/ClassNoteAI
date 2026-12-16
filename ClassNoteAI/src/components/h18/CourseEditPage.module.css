@@ -276,9 +276,12 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+    max-height: 18vh;
+    overflow-y: auto;
 }
 
 .missingChip {
+    cursor: pointer;
     font-size: 11px;
     padding: 4px 10px;
     background: var(--h18-surface);
@@ -287,6 +290,22 @@
     border-radius: 999px;
     font-family: var(--h18-font-mono);
     letter-spacing: 0.02em;
+}
+
+.missingChip:hover,
+.missingChip:focus-visible,
+.body [data-field]:focus {
+    outline: 2px solid var(--h18-accent);
+    outline-offset: 1px;
+}
+
+.scheduleMessage {
+    margin: 0;
+    padding: 9px 12px;
+    font-size: 13px;
+    color: var(--h18-text);
+    border-left: 3px solid var(--h18-accent);
+    background: var(--h18-surface2);
 }
 
 .missingActions {

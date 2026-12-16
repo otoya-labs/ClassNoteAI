@@ -111,7 +111,7 @@
 }
 
 .nextClassEyebrow {
-    font-size: 9px;
+    font-size: 11px;
     letter-spacing: 0.18em;
     color: var(--h18-accent);
     font-weight: 800;
@@ -121,7 +121,7 @@
 
 .nextClassRow {
     display: grid;
-    grid-template-columns: 8px 1fr auto;
+    grid-template-columns: 8px minmax(0, 1fr) auto;
     align-items: center;
     gap: 10px;
 }
@@ -159,10 +159,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-}
-
-.nextClassMetaDot {
-    color: var(--h18-text-faint);
 }
 
 .nextClassLoc {

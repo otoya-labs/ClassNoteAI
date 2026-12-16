@@ -80,11 +80,11 @@ describe('HomeLayout actions', () => {
     });
     afterEach(() => { vi.useRealTimers(); });
 
-    it('starts the next class on the inclusive last day of the course', async () => {
+    it('prepares the next class on the inclusive last day of the course', async () => {
         const actions = await renderHome('A');
         expect(screen.getByTitle('計算機網路 · 09:00-10:00')).toBeInTheDocument();
         expect(screen.getByText('今天 · 12/14 · 09:00-10:00')).toBeInTheDocument();
-        fireEvent.click(screen.getByTitle('開始這堂課的錄音'));
+        fireEvent.click(screen.getByRole('button', { name: /下一堂課.*準備錄音/ }));
         expect(actions.onStartNewLecture).toHaveBeenCalledWith('net', {
             scheduledDate: new Date(2026, 11, 14, 9),
         });
@@ -97,7 +97,7 @@ describe('HomeLayout actions', () => {
         ]);
         expect(screen.queryByTitle('計算機網路 · 09:00-10:00')).not.toBeInTheDocument();
         expect(screen.getByText('7 天後 · 12/21 · 09:00-10:00')).toBeInTheDocument();
-        fireEvent.click(screen.getByTitle('開始這堂課的錄音'));
+        fireEvent.click(screen.getByRole('button', { name: /下一堂課.*準備錄音/ }));
         expect(actions.onStartNewLecture).toHaveBeenCalledWith('db', {
             scheduledDate: new Date(2026, 11, 14, 10),
         });
@@ -110,7 +110,7 @@ describe('HomeLayout actions', () => {
             syllabus_info: { time: '週一、週三 09:00-10:00', end_date: '2026-12-16' },
         }]);
         expect(screen.getByText('2 天後 · 12/16 · 09:00-10:00')).toBeInTheDocument();
-        fireEvent.click(screen.getByTitle('開始這堂課的錄音'));
+        fireEvent.click(screen.getByRole('button', { name: /下一堂課.*準備錄音/ }));
         expect(actions.onStartNewLecture).toHaveBeenCalledWith('net', {
             scheduledDate: new Date(2026, 11, 16, 9),
         });
@@ -120,20 +120,28 @@ describe('HomeLayout actions', () => {
         vi.setSystemTime(new Date(2026, 11, 14, 10));
         await renderHome('A', [courses[0]]);
         expect(screen.queryByText('下一堂')).not.toBeInTheDocument();
-        expect(screen.queryByTitle('開始這堂課的錄音')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /準備錄音/ })).not.toBeInTheDocument();
     });
 
-    it('updates both reminders when the home page stays open past the start time', async () => {
+    it('keeps the current class available until its end alongside the upcoming class', async () => {
         vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
         vi.setSystemTime(new Date(2026, 11, 14, 9));
         const actions = await renderHome('A');
         expect(screen.getByText('今天 · 12/14 · 09:00-10:00')).toBeInTheDocument();
         act(() => { vi.advanceTimersByTime(60_000); });
-        expect(screen.queryByText('下一堂')).not.toBeInTheDocument();
-        fireEvent.click(screen.getByTitle('開始這堂課的錄音'));
+        expect(screen.getByText('本堂進行中')).toBeInTheDocument();
+        expect(screen.queryByText(/開始錄音/)).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /正在上課.*計算機網路.*準備錄音/ }));
+        expect(actions.onStartNewLecture).toHaveBeenCalledWith('net', {
+            scheduledDate: new Date(2026, 11, 14, 9),
+        });
+        fireEvent.click(screen.getByRole('button', { name: /下一堂課.*準備錄音/ }));
         expect(actions.onStartNewLecture).toHaveBeenCalledWith('db', {
             scheduledDate: new Date(2026, 11, 14, 10),
         });
+        act(() => { vi.advanceTimersByTime(59 * 60_000); });
+        expect(screen.queryByText('本堂進行中')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /正在上課.*資料庫原理.*準備錄音/ })).toBeInTheDocument();
     });
 
     it.each(['A', 'B', 'C'] as const)('%s opens the announcement in its own course and restores the previous view', async (variant) => {

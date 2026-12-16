@@ -5,7 +5,7 @@ import { setDefaultProvider } from '../defaultProvider';
 import { resolveActiveProvider } from '../registry';
 import {
   DEFAULT_LOCAL_ENDPOINT, discoverLocalModels, LOCAL_PROVIDER_ID,
-  readLocalConnection, saveLocalConnection,
+  LocalOpenAIProvider, readLocalConnection, saveLocalConnection, testLocalChat,
 } from '../providers/local-openai';
 import { chat, chatStream, extractSyllabus, generateQA } from '../tasks';
 import { remoteOcrService } from '../../remoteOcrService';
@@ -30,6 +30,46 @@ describe('local OpenAI-compatible provider', () => {
     http.mockReset();
   });
 
+  it('tests the draft with a bounded, synthetic request without changing saved settings', async () => {
+    configure();
+    http.mockResolvedValueOnce(completion('OK'));
+    const result = await testLocalChat({ endpoint: 'http://localhost:7654/v1', model: 'other' });
+    expect(result.ok).toBe(true);
+    expect(http).toHaveBeenCalledTimes(1);
+    const [url, init] = http.mock.calls[0];
+    expect(url).toBe('http://127.0.0.1:7654/v1/chat/completions');
+    expect(init?.method).toBe('POST');
+    expect(init?.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(init?.maxRedirections).toBe(0);
+    expect(init?.signal).toBeTruthy();
+    expect(JSON.parse(init!.body as string)).toEqual({
+      model: 'other', stream: false, max_tokens: 128, messages: [{ role: 'user', content: '請只回覆 OK。' }],
+    });
+    expect(readLocalConnection()).toEqual({ endpoint, model });
+  });
+
+  it.each([401, 403])('explains HTTP %i on testConnection without displaying the server body', async (status) => {
+    configure();
+    http.mockResolvedValueOnce(new Response('private response', { status }));
+    const result = await new LocalOpenAIProvider().testConnection();
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('HTTP ' + status);
+    expect(result.message).toContain('僅支援免金鑰');
+    expect(result.message).not.toContain('private response');
+    expect(http.mock.calls[0][0]).toBe(endpoint + '/chat/completions');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects blank replies, discovery payloads and timeouts', async () => {
+    configure();
+    const provider = new LocalOpenAIProvider();
+    http.mockResolvedValueOnce(completion('   ')).mockResolvedValueOnce(Response.json({ data: [{ id: model }] }))
+      .mockRejectedValueOnce(new Error('AbortError'));
+    expect((await provider.testConnection()).ok).toBe(false);
+    expect((await provider.testConnection()).ok).toBe(false);
+    expect((await provider.testConnection()).message).toContain('逾時');
+  });
+
   it('discovers distinct chat models over loopback without credentials or redirects', async () => {
     http.mockResolvedValueOnce(Response.json({
       data: [{ id: 'text-embedding-test' }, { id: model }, {}, { id: 'small' }, { id: model }],
@@ -48,6 +88,7 @@ describe('local OpenAI-compatible provider', () => {
   ])('rejects unsafe discovery and restored endpoints without cloud fallback: %s', async (url) => {
     configure();
     await expect(discoverLocalModels(url)).rejects.toThrow();
+    expect((await testLocalChat({ endpoint: url, model })).ok).toBe(false);
     keyStore.set(LOCAL_PROVIDER_ID, 'connection', JSON.stringify({ endpoint: url, model }));
     expect(await resolveActiveProvider()).toBeNull();
     await expect(chat([{ role: 'user', content: 'CS 101' }])).rejects.toMatchObject({ kind: 'auth' });

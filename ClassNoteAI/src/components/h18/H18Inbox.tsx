@@ -21,7 +21,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Inbox } from 'lucide-react';
 import type { Course } from '../../types';
-import { calendarDate } from '../../utils/calendarDate';
+import { courseMeetings } from './weekParse';
 import {
     useAggregatedCanvasInbox,
     type InboxItem,
@@ -57,144 +57,15 @@ export interface H18InboxProps {
     ) => void;
 }
 
-/* ────────── next class helper ──────────
- * Walk forward day-by-day across all courses with parseable `time`,
- * return the earliest upcoming class meeting.
- */
-const CN_WEEKDAY: Record<string, number> = {
-    '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7,
-};
-const EN_WEEKDAY: Record<string, number> = {
-    mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7,
-};
-
-interface NextClassInfo {
-    course: Course;
-    courseColor: string;
-    date: Date;
-    location?: string;
-    timeRange: string; // "14:00-15:50"
-}
-
-function parseClassTime(time: string): {
-    weekdays: Set<number>;
-    startHour: number;
-    startMin: number;
-    endHour: number;
-    endMin: number;
-} | null {
-    if (!time) return null;
-    const days = new Set<number>();
-    let m: RegExpExecArray | null;
-    const cnRe = /(?:週|周|星期)\s*([一二三四五六日天])/g;
-    while ((m = cnRe.exec(time))) {
-        const w = CN_WEEKDAY[m[1]];
-        if (w) days.add(w);
-    }
-    const enRe = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/gi;
-    while ((m = enRe.exec(time))) {
-        const w = EN_WEEKDAY[m[1].toLowerCase()];
-        if (w) days.add(w);
-    }
-    const tm = time.match(/(\d{1,2}):(\d{2})\s*[-–~]\s*(\d{1,2}):(\d{2})/);
-    if (!tm || days.size === 0) return null;
-    return {
-        weekdays: days,
-        startHour: parseInt(tm[1], 10),
-        startMin: parseInt(tm[2], 10),
-        endHour: parseInt(tm[3], 10),
-        endMin: parseInt(tm[4], 10),
-    };
-}
-
-function findNextClass(courses: Course[]): NextClassInfo | null {
-    let best: NextClassInfo | null = null;
+function homeMeetings(courses: Course[]) {
     const now = new Date();
-    for (const c of courses) {
-        const t = c.syllabus_info?.time;
-        if (!t) continue;
-        const parsed = parseClassTime(t);
-        if (!parsed) continue;
-        const startBound = c.syllabus_info?.start_date
-            ? calendarDate(c.syllabus_info.start_date)
-            : null;
-        const endBound = c.syllabus_info?.end_date
-            ? calendarDate(c.syllabus_info.end_date)
-            : null;
-        const cur = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        for (let i = 0; i < 14; i++) {
-            const day = new Date(cur);
-            day.setDate(cur.getDate() + i);
-            if (
-                startBound &&
-                day <
-                    new Date(
-                        startBound.getFullYear(),
-                        startBound.getMonth(),
-                        startBound.getDate(),
-                    )
-            )
-                continue;
-            if (
-                endBound &&
-                day >
-                    new Date(
-                        endBound.getFullYear(),
-                        endBound.getMonth(),
-                        endBound.getDate(),
-                    )
-            )
-                break;
-            const wd = day.getDay() === 0 ? 7 : day.getDay();
-            if (!parsed.weekdays.has(wd)) continue;
-            const meeting = new Date(
-                day.getFullYear(),
-                day.getMonth(),
-                day.getDate(),
-                parsed.startHour,
-                parsed.startMin,
-                0,
-                0,
-            );
-            if (meeting < now) continue;
-            const candidate: NextClassInfo = {
-                course: c,
-                courseColor: '',
-                date: meeting,
-                location: c.syllabus_info?.location,
-                timeRange: `${String(parsed.startHour).padStart(2, '0')}:${String(parsed.startMin).padStart(2, '0')}-${String(parsed.endHour).padStart(2, '0')}:${String(parsed.endMin).padStart(2, '0')}`,
-            };
-            if (!best || candidate.date < best.date) best = candidate;
-            break;
-        }
-    }
-    return best;
-}
-
-function describeNextClassWhen(date: Date, now: Date): string {
-    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const dayOfDate = new Date(
-        date.getFullYear(),
-        date.getMonth(),
-        date.getDate(),
-    );
-    const days = Math.round(
-        (dayOfDate.getTime() - today0.getTime()) / (1000 * 60 * 60 * 24),
-    );
-    const hh = String(date.getHours()).padStart(2, '0');
-    const mm = String(date.getMinutes()).padStart(2, '0');
-    if (days === 0) {
-        const minsUntil = Math.round(
-            (date.getTime() - now.getTime()) / (1000 * 60),
-        );
-        if (minsUntil < 60) return `今天 ${hh}:${mm} · ${minsUntil} 分鐘後`;
-        return `今天 ${hh}:${mm}`;
-    }
-    if (days === 1) return `明天 ${hh}:${mm}`;
-    if (days < 7) return `${days} 天後 · ${hh}:${mm}`;
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
-    return `${m}/${d} ${hh}:${mm}`;
+    const meetings = courses
+        .flatMap(course => courseMeetings(course, now))
+        .filter(meeting => meeting.timeRange)
+        .sort((a, b) => a.date.getTime() - b.date.getTime());
+    const next = meetings.find(meeting => !meeting.current);
+    const current = meetings.filter(meeting => meeting.current);
+    return next ? [...current, next] : current;
 }
 
 /* ────────── filter ────────── */
@@ -302,7 +173,7 @@ export default function H18Inbox({
         };
     }, []);
 
-    const nextClass = useMemo(() => findNextClass(courses), [courses, stateTick]);
+    const meetings = useMemo(() => homeMeetings(courses), [courses, stateTick]);
 
     /* Resolve effective state for every item; recomputed when items
      * change OR stateTick fires (state event / 60s lazy expiry). */
@@ -400,65 +271,33 @@ export default function H18Inbox({
             </div>
 
             <div className={s.body}>
-                {nextClass && onStartNextLecture && filter === 'all' && (
+                {onStartNextLecture && filter === 'all' && meetings.map(({ course, date, current, daysAway, timeRange }) => (
                     <button
+                        key={course.id + date.getTime()}
                         type="button"
                         className={s.nextClass}
-                        onClick={() =>
-                            onStartNextLecture(nextClass.course.id, {
-                                // S1.8 / N1 — pass the parsed Canvas
-                                // meeting time so the new lecture row's
-                                // `date` field reflects the schedule
-                                // rather than the wall-clock instant of
-                                // the click.
-                                scheduledDate: nextClass.date,
-                            })
-                        }
-                        title="開始這堂課的錄音"
+                        onClick={() => onStartNextLecture(course.id, { scheduledDate: date })}
+                        title={`進入「${course.title}」準備錄音，確認後才會開啟麥克風`}
                     >
-                        <span className={s.nextClassEyebrow}>下一堂課</span>
+                        <span className={s.nextClassEyebrow}>{current ? '正在上課' : '下一堂課'}</span>
                         <div className={s.nextClassRow}>
-                            <span
-                                className={s.nextClassDot}
-                                style={{
-                                    background: courseColor(
-                                        nextClass.course.id,
-                                    ),
-                                }}
-                            />
+                            <span className={s.nextClassDot} style={{ background: courseColor(course.id) }} />
                             <div className={s.nextClassMain}>
                                 <div className={s.nextClassTitle}>
-                                    {nextClass.course.title}
+                                    {course.title}
                                 </div>
                                 <div className={s.nextClassMeta}>
-                                    {describeNextClassWhen(
-                                        nextClass.date,
-                                        new Date(),
-                                    )}
-                                    {nextClass.timeRange && (
-                                        <>
-                                            <span className={s.nextClassMetaDot}>
-                                                ·
-                                            </span>
-                                            <span>{nextClass.timeRange}</span>
-                                        </>
-                                    )}
-                                    {nextClass.location && (
-                                        <>
-                                            <span className={s.nextClassMetaDot}>
-                                                ·
-                                            </span>
-                                            <span className={s.nextClassLoc}>
-                                                {nextClass.location}
-                                            </span>
-                                        </>
+                                    {daysAway === 0 ? '今天' : daysAway === 1 ? '明天' : `${date.getMonth() + 1}/${date.getDate()}`}
+                                    {' · '}{timeRange}
+                                    {course.syllabus_info?.location && (
+                                        <span className={s.nextClassLoc}>· {course.syllabus_info.location}</span>
                                     )}
                                 </div>
                             </div>
-                            <span className={s.nextClassCta}>● 開始錄音</span>
+                            <span className={s.nextClassCta}>準備錄音 →</span>
                         </div>
                     </button>
-                )}
+                ))}
 
                 {filtered.length === 0 && !isFetching && (
                     filter === 'all' && !hasAnyConfigured ? (

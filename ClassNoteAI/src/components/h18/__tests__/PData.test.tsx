@@ -24,6 +24,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import * as core from '@tauri-apps/api/core';
 import type { Course, Lecture } from '../../../types';
 
@@ -109,13 +110,15 @@ function setupInvoke(opts: {
     lecturesError?: unknown;
     /** Optional restore_course return — count of restored lectures. */
     restoreCourseCount?: number;
+    failCourseRestore?: boolean;
+    failLectureRestore?: string;
     /** cp75.27 — lectures still in trash AFTER restore_course runs.
      *  Defaults to [] (success path). Tests for the warning toast
      *  pass a non-empty list. */
     remainingAfterRestore?: Lecture[];
 }) {
     return vi.spyOn(core, 'invoke').mockImplementation(
-        async (cmd: string, _args?: unknown) => {
+        async (cmd: string, args?: unknown) => {
             if (cmd === 'list_trashed_lectures') {
                 if (opts.lecturesError) throw opts.lecturesError;
                 return (opts.trashedLectures ?? []) as unknown as never;
@@ -125,6 +128,7 @@ function setupInvoke(opts: {
                 return (opts.trashedCourses ?? []) as unknown as never;
             }
             if (cmd === 'restore_course') {
+                if (opts.failCourseRestore) throw new Error('course unavailable');
                 return (opts.restoreCourseCount ?? 0) as unknown as never;
             }
             if (cmd === 'list_trashed_lectures_in_course') {
@@ -134,6 +138,9 @@ function setupInvoke(opts: {
                 return (opts.remainingAfterRestore ?? []) as unknown as never;
             }
             if (cmd === 'restore_lecture') {
+                if (opts.failLectureRestore && (args as { id: string }).id === opts.failLectureRestore) {
+                    throw new Error('cannot restore lecture');
+                }
                 return null as unknown as never;
             }
             return null as unknown as never;
@@ -158,6 +165,97 @@ async function flush(times = 4) {
 }
 
 describe('PData · S3f trash bin', () => {
+    it('offers retry when the course list fails instead of treating the parent as active', async () => {
+        const user = userEvent.setup();
+        const responses = { trashedLectures: [makeLecture()], trashedCourses: [makeCourse()], coursesError: true };
+        setupInvoke(responses);
+        render(<PData />);
+        expect(await screen.findByRole('alert')).toHaveTextContent('無法讀取回收桶');
+        expect(screen.queryByText('回收桶空空。')).toBeNull();
+        expect(screen.queryByRole('button', { name: '還原' })).toBeNull();
+        responses.coursesError = false;
+        await user.click(screen.getByRole('button', { name: '重新讀取' }));
+        expect(await screen.findByText('Course One')).toBeVisible();
+        expect(screen.getByText('Lecture 1')).toBeVisible();
+    });
+
+    it('also restores an independently deleted lecture when using its own restore button', async () => {
+        const user = userEvent.setup();
+        const lecture = makeLecture();
+        const spy = setupInvoke({
+            trashedCourses: [makeCourse()], trashedLectures: [lecture], remainingAfterRestore: [lecture],
+        });
+        render(<PData />);
+        const buttons = await screen.findAllByRole('button', { name: '還原' });
+        await user.click(buttons[1]);
+        expect(spy.mock.calls.filter(([cmd]) => cmd.startsWith('restore_'))).toEqual([
+            ['restore_course', { id: 'course-1', userId: 'default_user' }],
+            ['restore_lecture', { id: 'lec-1', userId: 'default_user' }],
+        ]);
+        expect(mockToast.success).toHaveBeenCalledWith('已還原', expect.stringContaining('Lecture 1'));
+    });
+
+    it('asks before adding a deleted parent and lets the user cancel or retry', async () => {
+        const user = userEvent.setup();
+        const spy = setupInvoke({ trashedCourses: [makeCourse()], trashedLectures: [makeLecture()] });
+        render(<PData />);
+        const checkbox = await screen.findByLabelText('選取課堂 Lecture 1');
+        await user.click(checkbox);
+        mockConfirm.ask.mockResolvedValueOnce(false);
+        await user.click(screen.getByRole('button', { name: '還原選取' }));
+        expect(mockConfirm.ask).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('Course One') }));
+        expect(spy.mock.calls.map(([cmd]) => cmd)).not.toContain('restore_course');
+        expect(checkbox).toBeChecked();
+        expect(mockToast.success).not.toHaveBeenCalled();
+        await user.click(screen.getByRole('button', { name: '還原選取' }));
+        expect(spy).toHaveBeenCalledWith('restore_course', { id: 'course-1', userId: 'default_user' });
+        expect(spy.mock.calls.map(([cmd]) => cmd)).not.toContain('restore_lecture');
+        expect(mockToast.success).toHaveBeenCalledWith('批次還原完成', '已還原 1 個選取項目。');
+    });
+
+    it('restores a selected independently deleted lecture after its parent', async () => {
+        const user = userEvent.setup();
+        const separate = makeLecture();
+        const spy = setupInvoke({
+            trashedCourses: [makeCourse()],
+            trashedLectures: [separate, makeLecture({ id: 'other', title: 'Other' })],
+            remainingAfterRestore: [separate],
+        });
+        render(<PData />);
+        await user.click(await screen.findByRole('button', { name: '全選' }));
+        await user.click(screen.getByRole('button', { name: '還原選取' }));
+        expect(spy.mock.calls.filter(([cmd]) => cmd.startsWith('restore_'))).toEqual([
+            ['restore_course', { id: 'course-1', userId: 'default_user' }],
+            ['restore_lecture', { id: 'lec-1', userId: 'default_user' }],
+        ]);
+        expect(mockConfirm.ask).not.toHaveBeenCalled();
+    });
+
+    it('keeps the failed item selected when its parent could not be restored', async () => {
+        const user = userEvent.setup();
+        const spy = setupInvoke({ trashedCourses: [makeCourse()], trashedLectures: [makeLecture()], failCourseRestore: true });
+        render(<PData />);
+        const checkbox = await screen.findByLabelText('選取課堂 Lecture 1');
+        await user.click(checkbox);
+        await user.click(screen.getByRole('button', { name: '還原選取' }));
+        expect(checkbox).toBeChecked();
+        expect(mockToast.error).toHaveBeenCalledWith('還原失敗', expect.stringContaining('1 項失敗'));
+        expect(mockToast.success).not.toHaveBeenCalled();
+        expect(spy.mock.calls.map(([cmd]) => cmd)).not.toContain('restore_lecture');
+    });
+
+    it('reports partial failure and only keeps unsuccessful rows selected', async () => {
+        const user = userEvent.setup();
+        setupInvoke({ trashedLectures: [makeLecture(), makeLecture({ id: 'other', title: 'Other' })], failLectureRestore: 'other' });
+        render(<PData />);
+        await user.click(await screen.findByRole('button', { name: '全選' }));
+        await user.click(screen.getByRole('button', { name: '還原選取' }));
+        expect(mockToast.warning).toHaveBeenCalledWith('部分項目未還原', expect.stringContaining('已還原 1 項，1 項失敗'));
+        expect(mockToast.success).not.toHaveBeenCalled();
+        expect(screen.getByLabelText('選取課堂 Lecture 1')).not.toBeChecked();
+        expect(screen.getByLabelText('選取課堂 Other')).toBeChecked();
+    });
+
     it('1. mount → invoke list_trashed_lectures + courses with the logged-in user_id (cp75.19)', async () => {
         // cp75.19 — pre-fix the load path passed `userId: null` which
         // the Rust handler defaults to `'default_user'`. Multi-user

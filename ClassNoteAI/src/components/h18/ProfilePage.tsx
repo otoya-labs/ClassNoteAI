@@ -73,7 +73,7 @@ const PERSONAL: NavItem[] = [
 const SETTINGS: NavItem[] = [
     { id: 'transcribe', label: '本地轉錄', hint: 'Nemotron · 英語' },
     { id: 'translate', label: '翻譯', hint: 'Gemma · Google' },
-    { id: 'cloud', label: '雲端 AI 助理', hint: '摘要 · Q&A · OCR' },
+    { id: 'cloud', label: 'AI 服務', hint: '本機與雲端' },
     { id: 'appearance', label: '介面與顯示', hint: '主題 · 版面' },
     { id: 'audio', label: '音訊與字幕', hint: '麥克風 · 字幕' },
     { id: 'keyboard', label: '鍵盤', hint: '快捷鍵綁定' },

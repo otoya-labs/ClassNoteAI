@@ -422,6 +422,21 @@
     font-family: var(--h18-font-mono);
 }
 
+.transcriptHint,
+.missingTranslation {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--h18-text-mid);
+}
+
+.missingTranslation {
+    display: inline-block;
+    margin-inline: 3px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--h18-surface2);
+}
+
 .toggleRow {
     display: flex;
     gap: 0;
@@ -622,7 +637,7 @@
 }
 
 .tabBtn {
-    flex: 1;
+    flex: 1 0 auto;
     padding: 10px 8px;
     font-size: 11px;
     font-weight: 700;
@@ -857,6 +872,24 @@
     margin-bottom: 4px;
     font-family: var(--h18-font-mono);
     letter-spacing: 0.06em;
+}
+
+.qaJump {
+    border: 0;
+    background: transparent;
+    padding: 3px 0;
+    cursor: pointer;
+}
+
+.qaJump:hover:not(:disabled) {
+    text-decoration: underline;
+}
+
+.qaJump:disabled,
+.sectionTime:disabled,
+.tocRow:disabled {
+    color: var(--h18-text-dim);
+    cursor: default;
 }
 
 .qaAnswer {

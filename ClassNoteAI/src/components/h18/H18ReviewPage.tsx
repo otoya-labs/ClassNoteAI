@@ -87,6 +87,19 @@ function fmtTime(sec: number): string {
     return `${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
 }
 
+function translationOf(sub: Subtitle) {
+    return sub.fine_translation?.trim() || sub.text_zh?.trim();
+}
+
+function translatedCaption(sub: Subtitle, lang: Lang) {
+    return translationOf(sub) || (
+        <>
+            {lang === 'zh' && <span>{sub.fine_text || sub.text_en}</span>}
+            <span className={s.missingTranslation}>尚無譯文</span>
+        </>
+    );
+}
+
 function fmtSavedTime(ts: number): string {
     const d = new Date(ts);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
@@ -204,9 +217,9 @@ export default function H18ReviewPage({
     const [audioSrc, setAudioSrc] = useState<string | null>(null);
     const [audioErr, setAudioErr] = useState<string | null>(null);
     const [currentSec, setCurrentSec] = useState(0);
-    const [seekTo, setSeekTo] = useState<{ seconds: number } | null>(null);
+    const [seekTo, setSeekTo] = useState<{ seconds: number; subtitleId?: string } | null>(null);
     const [autoFollow, setAutoFollow] = useState(true);
-    const [activeSubId, setActiveSubId] = useState<string | null>(null);
+    const lastSeek = useRef(seekTo);
 
     // Phase 7 S1.5 — thin reader of the recording singleton. Lets us
     // overlay an "active recording" badge / "saving…" hint when the
@@ -521,31 +534,29 @@ export default function H18ReviewPage({
         [subs, note?.sections],
     );
 
-    // Track which subtitle is active during playback (smallest timestamp <= currentSec)
-    useEffect(() => {
-        if (subs.length === 0) {
-            setActiveSubId(null);
-            return;
+    const sortedSubs = useMemo(
+        () => [...subs].sort((a, b) => a.timestamp - b.timestamp),
+        [subs],
+    );
+    const activeSubId = useMemo(() => {
+        if (!audioSrc && seekTo?.subtitleId) return seekTo.subtitleId;
+        let current: Subtitle | undefined;
+        for (const sub of sortedSubs) {
+            if (sub.timestamp > currentSec) break;
+            current = sub;
         }
-        const sorted = [...subs].sort((a, b) => a.timestamp - b.timestamp);
-        let current: Subtitle | null = null;
-        for (const sub of sorted) {
-            if (sub.timestamp <= currentSec) current = sub;
-            else break;
-        }
-        setActiveSubId(current?.id ?? null);
-    }, [currentSec, subs]);
+        return current?.id ?? (seekTo && !audioSrc ? sortedSubs[0]?.id : undefined);
+    }, [sortedSubs, currentSec, audioSrc, seekTo]);
 
-    // Auto-follow: scroll active subtitle into view
+    // An explicit jump must work even when automatic following is off,
+    // including a second click on an already highlighted timestamp.
     useEffect(() => {
-        if (!autoFollow || !activeSubId || !transcriptRef.current) return;
-        const el = transcriptRef.current.querySelector<HTMLElement>(
-            `[data-sub-id="${activeSubId}"]`,
-        );
-        if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-    }, [activeSubId, autoFollow]);
+        const manual = seekTo && seekTo !== lastSeek.current;
+        lastSeek.current = seekTo;
+        if ((!autoFollow && !manual) || !activeSubId) return;
+        transcriptRef.current?.querySelector<HTMLElement>('[data-sub-id][aria-current="true"]')
+            ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, [activeSubId, autoFollow, seekTo, lang, grouping, pdfOpenFor]);
 
     if (loading) {
         return (
@@ -582,16 +593,20 @@ export default function H18ReviewPage({
     const courseAccent = courseColor(courseId);
     const sectionsForToc = note?.sections || [];
 
-    const examCount = (note?.qa_records?.length ?? 0) + examMarks.length;
+    const qaLabel = `Q&A · ${note?.qa_records?.length ?? 0} 題／${examMarks.length} 考點`;
 
     const pdfPath = lecture.id === lectureId ? lecture.pdf_path : undefined;
     const showPdf = !!pdfPath && (pdfOpenFor === lectureId || subs.length === 0);
-    const startSeek = (sec: number) => {
+    const canSeek = !!audioSrc || subs.length > 0;
+    const startSeek = (sec: number, subtitleId?: string) => {
         if (subs.length > 0) setPdfOpenFor(undefined);
-        // Each click is a new request, including replaying the same mark.
-        setSeekTo({ seconds: sec });
-        // open audio bar if user wants to hear it
+        setCurrentSec(sec);
+        setSeekTo({ seconds: sec, subtitleId });
         if (audioSrc && !audioOpen) setAudioOpen(true);
+    };
+    const jumpToSection = (section: Section) => {
+        const first = paragraphs.find(p => p.section === section)?.items[0];
+        startSeek(section.timestamp, first?.id);
     };
 
     // Phase 7 S1.5 — recording-singleton overlays for this lecture.
@@ -738,7 +753,15 @@ export default function H18ReviewPage({
                     </span>
                     <button
                         type="button"
-                        onClick={() => setAudioOpen((o) => !o)}
+                        onClick={() => {
+                            if (!audioOpen) {
+                                // Restore the playhead without overriding the student's scroll position.
+                                lastSeek.current = { seconds: currentSec };
+                                setSeekTo(lastSeek.current);
+                            }
+                            setAudioOpen(!audioOpen);
+                        }}
+                        aria-expanded={audioOpen && !!audioSrc}
                         disabled={!audioSrc}
                         title={
                             audioErr ||
@@ -746,20 +769,16 @@ export default function H18ReviewPage({
                         }
                         className={`${s.audioToggle} ${audioOpen ? s.audioToggleActive : ''}`}
                     >
-                        {audioOpen
-                            ? `▶ 回放中 · ${fmtTime(currentSec)}`
-                            : audioSrc
-                              ? '▶ 回放錄音'
-                              : '✗ 無音訊'}
+                        {audioSrc ? (audioOpen ? '關閉播放器' : '展開播放器') : '無音訊'}
                     </button>
                     {hasProvider === false && subs.length > 0 ? (
                         <button
                             type="button"
                             onClick={openCloudSettings}
                             className={s.cloudSetup}
-                            title="選擇用來整理逐字稿的雲端 AI 服務"
+                            title="選擇用來整理逐字稿的 AI 服務"
                         >
-                            ✦ 設定雲端 AI
+                            ✦ 設定 AI 服務
                         </button>
                     ) : (
                         <RegenerateMenu
@@ -848,7 +867,8 @@ export default function H18ReviewPage({
                                 <button
                                     key={`${sec.timestamp}-${i}`}
                                     type="button"
-                                    onClick={() => startSeek(sec.timestamp)}
+                                    onClick={() => jumpToSection(sec)}
+                                    disabled={!canSeek}
                                     className={`${s.tocRow} ${isActive ? s.tocRowActive : ''}`}
                                     title={sec.title}
                                 >
@@ -917,14 +937,17 @@ export default function H18ReviewPage({
                             ))}
                         </div>
 
-                        <button
+                        {audioSrc ? <button
                             type="button"
                             onClick={() => setAutoFollow((v) => !v)}
+                            aria-pressed={autoFollow}
                             className={`${s.followBtn} ${autoFollow ? s.followBtnActive : ''}`}
                             title="播放時自動捲到當前字幕"
                         >
                             {autoFollow ? '◉' : '○'} 自動跟隨
-                        </button>
+                        </button> : (
+                            <span className={s.transcriptHint}>無原始錄音，點時間可定位逐字稿。</span>
+                        )}
                     </div>}
 
                     {subs.length === 0 ? (
@@ -950,7 +973,7 @@ export default function H18ReviewPage({
                                         type="button"
                                         className={s.paraTime}
                                         onClick={() =>
-                                            startSeek(p.section?.timestamp ?? p.items[0]?.timestamp ?? 0)
+                                            startSeek(p.section?.timestamp ?? p.items[0]?.timestamp ?? 0, p.items[0]?.id)
                                         }
                                         style={{ color: courseAccent }}
                                     >
@@ -961,25 +984,20 @@ export default function H18ReviewPage({
                                     </span>
                                     <span className={s.paraCount}>{p.items.length} 句</span>
                                 </div>
-                                {/* Phase 7 cp74.1: prefer LLM-refined `fine_*`
-                                    when available, fall back to rough.
-                                    text_zh empty → fall back to (rough)
-                                    text_en so the reader still sees content
-                                    in zh-only mode. */}
-                                {(lang === 'both' || lang === 'zh') && (
+                                {lang === 'both' && !p.items.some(translationOf) ? (
+                                    <span className={s.missingTranslation}>尚無譯文</span>
+                                ) : lang !== 'en' && (
                                     <div className={s.paraZh}>
                                         {p.items.map((it) => (
                                             <span
                                                 key={`zh-${it.id}`}
                                                 data-sub-id={it.id}
+                                                aria-current={it.id === activeSubId && (lang === 'zh' || !!translationOf(it))}
                                                 className={
                                                     it.id === activeSubId ? s.paraSubActive : ''
                                                 }
                                             >
-                                                {it.fine_translation ||
-                                                    it.text_zh ||
-                                                    it.fine_text ||
-                                                    it.text_en}{' '}
+                                                {translatedCaption(it, lang)}{' '}
                                             </span>
                                         ))}
                                     </div>
@@ -993,7 +1011,8 @@ export default function H18ReviewPage({
                                         {p.items.map((it) => (
                                             <span
                                                 key={`en-${it.id}`}
-                                                data-sub-id={it.id + '-en'}
+                                                data-sub-id={it.id}
+                                                aria-current={it.id === activeSubId && (lang === 'en' || !translationOf(it))}
                                                 className={
                                                     it.id === activeSubId ? s.paraSubActive : ''
                                                 }
@@ -1006,35 +1025,25 @@ export default function H18ReviewPage({
                             </div>
                         ))
                     ) : (
-                        [...subs]
-                            .sort((a, b) => a.timestamp - b.timestamp)
-                            .map((sub) => (
-                                <div
-                                    key={sub.id}
-                                    data-sub-id={sub.id}
-                                    onClick={() => startSeek(sub.timestamp)}
-                                    className={`${s.sent} ${sub.id === activeSubId ? s.sentActive : ''}`}
-                                >
-                                    <div className={s.sentHead}>
-                                        <span className={s.sentTime}>
-                                            {fmtTime(sub.timestamp)}
-                                        </span>
-                                    </div>
-                                    {/* Phase 7 cp74.1: prefer fine_* over rough. */}
-                                    {(lang === 'zh' ||
-                                        (lang === 'both' && (sub.fine_translation || sub.text_zh))) && (
-                                            <div className={s.sentZh}>
-                                                {sub.fine_translation || sub.text_zh ||
-                                                    sub.fine_text || sub.text_en}
-                                            </div>
-                                        )}
-                                    {(lang === 'both' || lang === 'en') && (
-                                        <div className={s.sentEn}>
-                                            {sub.fine_text || sub.text_en}
-                                        </div>
-                                    )}
+                        sortedSubs.map((sub) => (
+                            <div
+                                key={sub.id}
+                                data-sub-id={sub.id}
+                                aria-current={sub.id === activeSubId}
+                                onClick={() => startSeek(sub.timestamp, sub.id)}
+                                className={`${s.sent} ${sub.id === activeSubId ? s.sentActive : ''}`}
+                            >
+                                <div className={s.sentHead}>
+                                    <span className={s.sentTime}>{fmtTime(sub.timestamp)}</span>
                                 </div>
-                            ))
+                                {lang !== 'en' && (
+                                    <div className={s.sentZh}>{translatedCaption(sub, lang)}</div>
+                                )}
+                                {lang !== 'zh' && (
+                                    <div className={s.sentEn}>{sub.fine_text || sub.text_en}</div>
+                                )}
+                            </div>
+                        ))
                     )}
                 </div>
                 )}
@@ -1063,7 +1072,7 @@ export default function H18ReviewPage({
                             [
                                 { k: 'notes' as const, label: '筆記' },
                                 { k: 'summary' as const, label: 'AI 摘要' },
-                                { k: 'qa' as const, label: `Q&A · ${examCount}` },
+                                { k: 'qa' as const, label: qaLabel },
                             ] as const
                         ).map((o) => (
                             <button
@@ -1137,7 +1146,8 @@ export default function H18ReviewPage({
                                                     <button
                                                         type="button"
                                                         className={s.sectionTime}
-                                                        onClick={() => startSeek(sec.timestamp)}
+                                                        onClick={() => jumpToSection(sec)}
+                                                        disabled={!canSeek}
                                                     >
                                                         {fmtTime(sec.timestamp)}
                                                     </button>
@@ -1265,7 +1275,7 @@ export default function H18ReviewPage({
                                     {subs.length === 0
                                         ? '有逐字稿後，就能生成課堂摘要。'
                                         : hasProvider === false
-                                          ? '如需摘要，請按右上角「設定雲端 AI」。生成摘要時，逐字稿會傳送給你選擇的服務。'
+                                          ? '如需摘要，請按右上角「設定 AI 服務」。生成摘要時，逐字稿會傳送給你選擇的服務。'
                                           : hasProvider
                                             ? '按右上角「生成摘要」，從逐字稿整理課堂重點。'
                                             : '正在讀取設定…'}
@@ -1278,7 +1288,7 @@ export default function H18ReviewPage({
                         <div className={s.tabPane}>
                             <div className={s.tabHead}>
                                 <span className={s.tabHeadEyebrow}>
-                                    Q&A · {examCount}
+                                    {qaLabel}
                                 </span>
                             </div>
 
@@ -1301,11 +1311,12 @@ export default function H18ReviewPage({
                                             key={`${m.elapsedSec}-${m.markedAtMs}`}
                                             type="button"
                                             onClick={() => startSeek(m.elapsedSec)}
+                                            disabled={!canSeek}
                                             className={s.qaRow}
                                             style={{
                                                 textAlign: 'left',
                                                 width: '100%',
-                                                cursor: 'pointer',
+                                                cursor: canSeek ? 'pointer' : 'default',
                                                 background: 'transparent',
                                                 border: '1px dashed var(--h18-border-soft)',
                                             }}
@@ -1346,9 +1357,15 @@ export default function H18ReviewPage({
                                     )}
                                     {note.qa_records.map((qa, i) => (
                                         <div key={i} className={s.qaRow}>
-                                            <div className={s.qaQuestion}>
+                                            <button
+                                                type="button"
+                                                className={`${s.qaQuestion} ${s.qaJump}`}
+                                                onClick={() => startSeek(qa.timestamp)}
+                                                title="跳到這個時間點"
+                                                disabled={!canSeek}
+                                            >
                                                 Q · {fmtTime(qa.timestamp)}
-                                            </div>
+                                            </button>
                                             {/* cp75.36 — question stays plain
                                                 text (it's typically a short
                                                 "What is X?" prompt; we don't
