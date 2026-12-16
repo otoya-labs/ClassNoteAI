@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { authService } from '../authService';
 import { bm25Service } from '../bm25Service';
 import { generateLocalEmbeddingsBatch } from '../embeddingService';
@@ -63,6 +63,18 @@ function slides(...pages: string[]): ArrayBuffer {
     pdf += `trailer\n<< /Root 1 0 R /Size ${objects.length + 1} >>\nstartxref\n${start}\n%%EOF\n`;
     return new TextEncoder().encode(pdf).buffer;
 }
+
+// Load PDF.js and its in-process worker once, outside the first race test's
+// five-second budget. Do not seed the index or serialize the two writes.
+beforeAll(async () => {
+    const { getDocument } = await import('pdfjs-dist');
+    const task = getDocument({ data: slides('Parser setup') });
+    try {
+        expect((await task.promise).numPages).toBe(1);
+    } finally {
+        await task.destroy();
+    }
+}, 30_000);
 
 beforeEach(() => {
     settings.clear();
