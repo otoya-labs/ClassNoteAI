@@ -9,6 +9,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { storageService } from '../../services/storageService';
 import type { Course, Lecture } from '../../types';
 import { courseColor } from './courseColor';
+import { courseMeetings } from './weekParse';
 import { useAppSettings } from './useAppSettings';
 import {
     fetchAnnouncementsFeed,
@@ -63,86 +64,6 @@ function formatDuration(seconds?: number): string {
     const m = Math.floor(seconds / 60);
     if (m < 60) return `${m}m`;
     return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`;
-}
-
-const WEEKDAY_TABLE_CN: Record<string, number> = {
-    '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7,
-};
-const WEEKDAY_TABLE_EN: Record<string, number> = {
-    mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7,
-};
-
-function parseWeekdaysFromTime(time?: string): Set<number> {
-    const days = new Set<number>();
-    if (!time) return days;
-    const cnRe = /(?:週|周|星期)\s*([一二三四五六日天])/g;
-    const enRe = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/gi;
-    let m: RegExpExecArray | null;
-    while ((m = cnRe.exec(time))) {
-        const d = WEEKDAY_TABLE_CN[m[1]];
-        if (d) days.add(d);
-    }
-    while ((m = enRe.exec(time))) {
-        const d = WEEKDAY_TABLE_EN[m[1].toLowerCase()];
-        if (d) days.add(d);
-    }
-    return days;
-}
-
-interface NextLecture {
-    date: Date;
-    daysAway: number;
-}
-
-function computeNextLecture(course: Course, now: Date): NextLecture | null {
-    const sy = course.syllabus_info;
-    if (!sy?.time) return null;
-    const weekdays = parseWeekdaysFromTime(sy.time);
-    if (weekdays.size === 0) return null;
-
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const timeRange = extractTimeRange(sy.time);
-
-    let endLimit: Date | null = null;
-    if (sy.end_date) {
-        const end = calendarDate(sy.end_date);
-        if (!isNaN(end.getTime())) {
-            endLimit = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-        }
-    }
-
-    let startLimit: Date | null = null;
-    if (sy.start_date) {
-        const start = calendarDate(sy.start_date);
-        if (!isNaN(start.getTime())) {
-            startLimit = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-        }
-    }
-
-    // Walk forward up to 14 days looking for the next class meeting day
-    for (let i = 0; i < 14; i++) {
-        const cur = new Date(today);
-        cur.setDate(today.getDate() + i);
-        if (startLimit && cur < startLimit) continue;
-        if (endLimit && cur > endLimit) return null;
-        const internal = cur.getDay() === 0 ? 7 : cur.getDay();
-        if (weekdays.has(internal)) {
-            // Match the inbox's start-time cutoff. Keep weekday-only schedules usable.
-            if (i === 0 && timeRange) {
-                const [hour, minute] = timeRange.split('-')[0].split(':').map(Number);
-                cur.setHours(hour, minute);
-                if (cur < now) continue;
-            }
-            return { date: cur, daysAway: i };
-        }
-    }
-    return null;
-}
-
-function describeNextLecture(next: NextLecture): string {
-    if (next.daysAway === 0) return '今天';
-    if (next.daysAway === 1) return '明天';
-    return `${next.daysAway} 天後`;
 }
 
 export default function H18Preview(props: H18PreviewProps) {
@@ -210,7 +131,7 @@ function CoursePreview({
         return () => clearInterval(timer);
     }, [course?.syllabus_info?.time]);
     const nextLecture = useMemo(
-        () => (course ? computeNextLecture(course, now) : null),
+        () => (course ? courseMeetings(course, now)[0] : null),
         [course, now],
     );
 
@@ -320,14 +241,12 @@ function CoursePreview({
                     {nextLecture && (
                         <div className={s.todoRow}>
                             <span className={s.todoIcon}>●</span>
-                            <span className={s.todoTitle}>下一堂</span>
+                            <span className={s.todoTitle}>{nextLecture.current ? '本堂進行中' : '下一堂'}</span>
                             <span className={s.todoMeta}>
-                                {describeNextLecture(nextLecture)} ·{' '}
+                                {nextLecture.daysAway === 0 ? '今天' : nextLecture.daysAway === 1 ? '明天' : `${nextLecture.daysAway} 天後`} ·{' '}
                                 {String(nextLecture.date.getMonth() + 1).padStart(2, '0')}/
                                 {String(nextLecture.date.getDate()).padStart(2, '0')}
-                                {course.syllabus_info?.time && (
-                                    <> · {extractTimeRange(course.syllabus_info.time)}</>
-                                )}
+                                {nextLecture.timeRange && <> · {nextLecture.timeRange}</>}
                             </span>
                         </div>
                     )}
@@ -505,11 +424,6 @@ function CoursePreview({
             )}
         </div>
     );
-}
-
-function extractTimeRange(timeStr: string): string {
-    const m = timeStr.match(/(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})/);
-    return m ? `${m[1]}-${m[2]}` : '';
 }
 
 function formatCalendarDue(ev: CanvasCalendarEvent): string {

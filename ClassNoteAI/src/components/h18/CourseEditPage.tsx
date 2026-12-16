@@ -19,8 +19,10 @@
  * (broadcast classnote-course-updated)，本頁監聽事件 reload。
  */
 
-import { calendarDate } from '../../utils/calendarDate';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { calendarDate, scheduleDatePrefix } from '../../utils/calendarDate';
+import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from 'react';
+import { parseWeekdaysFromTime } from './weekParse';
+import { confirmService } from '../../services/confirmService';
 import {
     storageService,
     getCourseSyllabusState,
@@ -52,32 +54,12 @@ interface GradingRow {
     percentage: string;
 }
 
-/**
- * 從 syllabus_info.time 字串解析出上課的 weekday set
- * (Mon=1, Tue=2, ..., Sun=7)。對齊 weekParse.ts 的格式假設：
- * 中文「週X / 周X / 星期X」、英文 "Mon / Tue / Wed / Thu / Fri / Sat / Sun"。
- */
-function parseWeekdaysFromTime(time: string): Set<number> {
-    const days = new Set<number>();
-    if (!time) return days;
-    const cnTable: Record<string, number> = {
-        '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7,
-    };
-    const enTable: Record<string, number> = {
-        mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6, sun: 7,
-    };
-    const cnRe = /(?:週|周|星期)\s*([一二三四五六日天])/g;
-    let m: RegExpExecArray | null;
-    while ((m = cnRe.exec(time))) {
-        const d = cnTable[m[1]];
-        if (d) days.add(d);
-    }
-    const enRe = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/gi;
-    while ((m = enRe.exec(time))) {
-        const d = enTable[m[1].toLowerCase()];
-        if (d) days.add(d);
-    }
-    return days;
+// AI results may arrive while the user types. Only untouched fields follow the database.
+function useDraftField<T>(saved: T): [T, (change: SetStateAction<T>) => void] {
+    const [draft, setDraft] = useState<T>();
+    return [draft ?? saved, change => setDraft(previous =>
+        typeof change === 'function' ? (change as (old: T) => T)(previous ?? saved) : change,
+    )];
 }
 
 function parseLegacyTAs(s?: string): TeachingPerson[] {
@@ -94,7 +76,11 @@ function joinTANames(list: TeachingPerson[]): string | undefined {
     return names.length > 0 ? names.join('、') : undefined;
 }
 
-export default function CourseEditPage({
+export default function CourseEditPage(props: CourseEditPageProps) {
+    return <CourseEditor key={props.courseId} {...props} />;
+}
+
+function CourseEditor({
     courseId,
     onBack,
 }: CourseEditPageProps) {
@@ -104,24 +90,30 @@ export default function CourseEditPage({
     const [regenerating, setRegenerating] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    // form state — basics
-    const [title, setTitle] = useState('');
-    const [description, setDescription] = useState('');
-    const [keywords, setKeywords] = useState('');
-    const [time, setTime] = useState('');
-    const [location, setLocation] = useState('');
-    const [startDate, setStartDate] = useState('');
-    const [endDate, setEndDate] = useState('');
-    const [canvasAnnouncementsRss, setCanvasAnnouncementsRss] = useState('');
-
-    // instructor
-    const [instructor, setInstructor] = useState<TeachingPerson>({ name: '' });
-    // tas
-    const [tas, setTas] = useState<TeachingPerson[]>([]);
-    const [taOfficeHours, setTaOfficeHours] = useState('');
-    // grading + schedule
-    const [grading, setGrading] = useState<GradingRow[]>([]);
-    const [schedule, setSchedule] = useState<string[]>([]);
+    const sy = original?.syllabus_info ?? {};
+    const [title, setTitle] = useDraftField(original?.title ?? '');
+    const [topic, setTopic] = useDraftField(sy.topic ?? '');
+    const [description, setDescription] = useDraftField(sy.overview || original?.description || '');
+    const [keywords, setKeywords] = useDraftField(original?.keywords || '');
+    const [time, setTime] = useDraftField(sy.time || '');
+    const [location, setLocation] = useDraftField(sy.location || '');
+    const [startDate, setStartDate] = useDraftField(sy.start_date || '');
+    const [endDate, setEndDate] = useDraftField(sy.end_date || '');
+    const [canvasAnnouncementsRss, setCanvasAnnouncementsRss] = useDraftField(sy.canvas_announcements_rss || '');
+    const [teacherEdits, setTeacherEdits] = useDraftField<Partial<TeachingPerson>>({});
+    const instructor: TeachingPerson = {
+        name: sy.instructor || '', email: sy.instructor_email,
+        office_hours: sy.instructor_office_hours || sy.office_hours || '', ...teacherEdits,
+    };
+    const [tas, setTas] = useDraftField<TeachingPerson[]>(
+        sy.teaching_assistant_list?.length ? sy.teaching_assistant_list : parseLegacyTAs(sy.teaching_assistants),
+    );
+    const [taOfficeHours, setTaOfficeHours] = useDraftField(sy.ta_office_hours || '');
+    const [grading, setGrading] = useDraftField<GradingRow[]>(sy.grading ?? []);
+    const [schedule, setSchedule] = useDraftField<string[]>(sy.schedule ?? []);
+    const [scheduleMessage, setScheduleMessage] = useState('');
+    useEffect(() => setScheduleMessage(''), [time, startDate, endDate]);
+    const fields = useRef<HTMLDivElement>(null);
 
     // cp75.2: re-import section (paste text / upload PDF / fetch URL).
     // Mirrors AddCourseDialog's three source modes so editing a course
@@ -133,70 +125,34 @@ export default function CourseEditPage({
     const [reimporting, setReimporting] = useState(false);
 
     /* ────────── load ────────── */
-    const loadCourse = (id: string) => {
-        setLoading(true);
-        return storageService
-            .getCourse(id)
-            .then((c) => {
-                if (!c) return;
-                setOriginal(c);
-                setTitle(c.title || '');
-                // Prefer the AI-organized overview when available; only fall
-                // back to the raw user-pasted description if AI hasn't run.
-                setDescription(c.syllabus_info?.overview || c.description || '');
-                setKeywords(c.keywords || '');
-                const sy = c.syllabus_info || {};
-                setTime(sy.time || '');
-                setLocation(sy.location || '');
-                setStartDate(sy.start_date || '');
-                setEndDate(sy.end_date || '');
-                setCanvasAnnouncementsRss(sy.canvas_announcements_rss || '');
-                setInstructor({
-                    name: sy.instructor || '',
-                    email: sy.instructor_email,
-                    office_hours:
-                        sy.instructor_office_hours || sy.office_hours || '',
-                });
-                const taList =
-                    sy.teaching_assistant_list && sy.teaching_assistant_list.length > 0
-                        ? sy.teaching_assistant_list.map((t) => ({ ...t }))
-                        : parseLegacyTAs(sy.teaching_assistants);
-                setTas(taList);
-                setTaOfficeHours(sy.ta_office_hours || '');
-                setGrading(sy.grading?.length ? [...sy.grading] : []);
-                setSchedule(sy.schedule?.length ? [...sy.schedule] : []);
-            })
-            .catch((err) => {
+    useEffect(() => {
+        let revision = 0;
+        const loadCourse = async () => {
+            const request = ++revision;
+            try {
+                const course = await storageService.getCourse(courseId);
+                if (request === revision) setOriginal(course);
+            } catch (err) {
                 console.warn('[CourseEditPage] load failed:', err);
-                setError('載入課程失敗');
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let cancelled = false;
-        void loadCourse(courseId).then(() => {
-            if (cancelled) return;
-        });
-        return () => {
-            cancelled = true;
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [courseId]);
-
-    // listen for AI completion → reload
-    useEffect(() => {
-        const onCourseUpdated = (e: Event) => {
-            const detail = (e as CustomEvent<{ courseId?: string }>).detail;
-            if (detail?.courseId === courseId) {
-                void loadCourse(courseId);
-                setRegenerating(false);
+                if (request === revision) setError('載入課程失敗');
+            } finally {
+                if (request === revision) {
+                    setLoading(false);
+                    setRegenerating(false);
+                }
             }
         };
+        const onCourseUpdated = (e: Event) => {
+            if ((e as CustomEvent<{ courseId?: string }>).detail?.courseId === courseId) {
+                void loadCourse();
+            }
+        };
+        void loadCourse();
         window.addEventListener('classnote-course-updated', onCourseUpdated);
-        return () =>
+        return () => {
+            revision++;
             window.removeEventListener('classnote-course-updated', onCourseUpdated);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        };
     }, [courseId]);
 
     const syllabusState = original ? getCourseSyllabusState(original.syllabus_info) : 'idle';
@@ -229,42 +185,39 @@ export default function CourseEditPage({
         }
     }, [syllabusState]);
 
-    const missingFields: string[] = (() => {
-        if (!original) return [];
-        const sy = original.syllabus_info || {};
-        const list: string[] = [];
-        if (!sy.topic?.trim()) list.push('課程主題');
-        if (!sy.overview?.trim()) list.push('課程簡介');
-        if (!sy.time?.trim()) list.push('上課時間');
-        if (!sy.location?.trim()) list.push('上課地點');
-        if (!sy.start_date?.trim()) list.push('開始日期');
-        if (!sy.end_date?.trim()) list.push('結束日期');
-        if (!sy.instructor?.trim()) list.push('授課老師');
-        if (!sy.instructor_email?.trim()) list.push('老師 Email');
-        if (!sy.instructor_office_hours?.trim() && !sy.office_hours?.trim()) {
-            list.push('老師 Office Hours');
-        }
-        const taList = sy.teaching_assistant_list || [];
-        if (taList.length === 0 && !sy.teaching_assistants?.trim()) {
-            list.push('助教');
-        } else {
-            const taMissingEmail = taList.filter((t) => !t.email?.trim()).length;
-            const taMissingOH = taList.filter(
-                (t) => !t.office_hours?.trim(),
-            ).length;
-            if (taMissingEmail > 0) list.push(`助教 Email (${taMissingEmail} 位)`);
-            if (taMissingOH > 0 && !sy.ta_office_hours?.trim()) {
-                list.push(`助教 Office Hours (${taMissingOH} 位)`);
-            }
-        }
-        if (!sy.grading || sy.grading.length === 0) list.push('評分組成');
-        if (!sy.schedule || sy.schedule.length === 0) list.push('課程堂數');
-        return list;
-    })();
+    const missingFields: { label: string; field: string }[] = [];
+    const check = (label: string, field: string, value?: string) => {
+        if (!value?.trim()) missingFields.push({ label, field });
+    };
+    check('課程主題', 'topic', topic);
+    check('課程描述', 'description', description);
+    check('上課時間', 'time', time);
+    check('上課地點', 'location', location);
+    check('開始日期', 'start', startDate);
+    check('結束日期', 'end', endDate);
+    check('授課老師', 'teacher-name', instructor.name);
+    check('老師 Email', 'teacher-email', instructor.email);
+    check('老師 Office Hours', 'teacher-hours', instructor.office_hours);
+    if (!tas.length) check('助教', 'add-ta');
+    for (const [index, ta] of tas.entries()) {
+        check(`助教 ${index + 1} 姓名`, `ta-${index}-name`, ta.name);
+        check(`助教 ${index + 1} Email`, `ta-${index}-email`, ta.email);
+        if (!taOfficeHours.trim()) check(`助教 ${index + 1} Office Hours`, `ta-${index}-hours`, ta.office_hours);
+    }
+    if (!grading.length) check('評分組成', 'add-grading');
+    if (!schedule.length) check('課程堂數', 'add-lecture');
+
+    const focusMissing = (field: string) => {
+        const target = fields.current?.querySelector<HTMLElement>(`[data-field="${field}"]`);
+        if (!target) return;
+        setShowMissingCard(false);
+        target.focus();
+        target.scrollIntoView?.({ block: 'center' });
+    };
 
     /* ────────── handlers ────────── */
     const updateInstructor = (patch: Partial<TeachingPerson>) =>
-        setInstructor((cur) => ({ ...cur, ...patch }));
+        setTeacherEdits((cur) => ({ ...cur, ...patch }));
 
     const updateTA = (i: number, patch: Partial<TeachingPerson>) =>
         setTas((cur) => cur.map((t, idx) => (idx === i ? { ...t, ...patch } : t)));
@@ -301,28 +254,63 @@ export default function CourseEditPage({
      * 沒有主題就只放日期，使用者之後再補。
      */
     const canAutoGenLectures = !!(startDate && endDate && time.trim());
-    const autoGenLectures = () => {
+    const autoGenLectures = async () => {
         if (!canAutoGenLectures) return;
         const start = calendarDate(startDate);
         const end = calendarDate(endDate);
-        if (isNaN(start.getTime()) || isNaN(end.getTime()) || end < start) return;
+        setError(null);
+        if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+            setScheduleMessage('請填寫有效的開始及結束日期。');
+            return;
+        }
+        if (end < start) {
+            setScheduleMessage('結束日期不可早於開始日期。');
+            return;
+        }
         const weekdays = parseWeekdaysFromTime(time);
-        if (weekdays.size === 0) return;
+        if (weekdays.size === 0) {
+            setScheduleMessage('請在上課時間填寫星期，例如「週二 14:00-15:50」。');
+            return;
+        }
 
         const lectures: string[] = [];
         const cur = new Date(start);
-        while (cur <= end && lectures.length < 200) {
+        while (cur <= end) {
             // JS getDay(): Sun=0, Mon=1, ..., Sat=6
             // Our internal: Mon=1, ..., Sun=7
             const internal = cur.getDay() === 0 ? 7 : cur.getDay();
             if (weekdays.has(internal)) {
+                if (lectures.length === 200) {
+                    setScheduleMessage('此範圍超過 200 堂課，請縮短日期範圍。');
+                    return;
+                }
                 const mm = String(cur.getMonth() + 1).padStart(2, '0');
                 const dd = String(cur.getDate()).padStart(2, '0');
-                lectures.push(`(${mm}/${dd}) `);
+                const existing = schedule[lectures.length]?.replace(scheduleDatePrefix, '') ?? '';
+                lectures.push(`(${mm}/${dd}) ${existing}`);
             }
             cur.setDate(cur.getDate() + 1);
         }
+        if (!lectures.length) {
+            setScheduleMessage('這段日期內沒有符合的上課日，請確認星期和日期範圍。');
+            return;
+        }
+        if (schedule.slice(lectures.length).some(row => row.replace(scheduleDatePrefix, '').trim())) {
+            setScheduleMessage(`日期只夠排 ${lectures.length} 堂。為保留其餘主題，請先延長日期範圍或調整堂數。`);
+            return;
+        }
+        if (schedule.some(row => row.trim())) {
+            const preview = lectures.slice(0, 3).map(row => row.trim().slice(0, 48)).join('\n');
+            const confirmed = await confirmService.ask({
+                title: '重新安排課堂日期？',
+                message: `共 ${lectures.length} 堂，原有主題會按目前順序保留。按「儲存」後才會更新課程。\n\n${preview}${lectures.length > 3 ? '\n…' : ''}`,
+                confirmLabel: '重新安排',
+                cancelLabel: '保留原排程',
+            });
+            if (!confirmed) return;
+        }
         setSchedule(lectures);
+        setScheduleMessage(`已排入 ${lectures.length} 堂課，請確認後按「儲存」。`);
     };
 
     const handleRegenerate = async () => {
@@ -381,7 +369,6 @@ export default function CourseEditPage({
             await storageService.saveCourseWithSyllabus(next, {
                 forceRegenerate: true,
             });
-            setDescription(trimmed);
             setReimportText('');
             toastService.success(
                 '已套用新文字，AI 重新解析中…',
@@ -481,6 +468,7 @@ export default function CourseEditPage({
 
             const nextSyllabus: SyllabusInfo = {
                 ...(original.syllabus_info || {}),
+                topic: topic.trim() || undefined,
                 time: time.trim() || undefined,
                 location: location.trim() || undefined,
                 start_date: startDate.trim() || undefined,
@@ -595,7 +583,7 @@ export default function CourseEditPage({
                             <span>
                                 AI 正在解析這門課的 PDF / 課綱…
                                 <span className={s.bannerHint}>
-                                    完成後欄位會自動更新。期間可以先離開、過幾秒回來。
+                                    你仍可編輯。AI 只會更新未修改的欄位，完成後請按「儲存」。
                                 </span>
                             </span>
                         </>
@@ -641,10 +629,11 @@ export default function CourseEditPage({
                         AI 從課綱裡沒有找到這幾個欄位，要不要自己補一下？
                     </div>
                     <div className={s.missingChips}>
-                        {missingFields.map((f) => (
-                            <span key={f} className={s.missingChip}>
-                                {f}
-                            </span>
+                        {missingFields.map(({ field, label }) => (
+                            <button key={field} type="button" className={s.missingChip}
+                                onClick={() => focusMissing(field)}>
+                                {label}
+                            </button>
                         ))}
                     </div>
                     <div className={s.missingActions}>
@@ -657,7 +646,7 @@ export default function CourseEditPage({
                         </button>
                         <button
                             type="button"
-                            onClick={() => setShowMissingCard(false)}
+                            onClick={() => focusMissing(missingFields[0].field)}
                             className={s.missingFillBtn}
                         >
                             好，我來填
@@ -682,14 +671,14 @@ export default function CourseEditPage({
                 </div>
             )}
 
-            <div className={s.body}>
+            <div className={s.body} ref={fields}>
                 {/* 重新匯入 (cp75.2) — symmetric with AddCourseDialog */}
                 <Card
                     title="重新匯入課綱"
                     eyebrow="RE-IMPORT"
                 >
                     <div className={s.reimportHint}>
-                        貼新文字或上傳 PDF，讓 AI 補齊課綱空白欄位。從網址匯入會更新解析出的欄位。
+                        可貼上文字、上傳 PDF 或從網址匯入。已手動修改的欄位會保留，請在離開前儲存。
                     </div>
                     <div className={s.reimportSrcRow}>
                         {REIMPORT_OPTS.map((o) => (
@@ -811,11 +800,16 @@ export default function CourseEditPage({
                             placeholder="e.g. 機器學習導論"
                         />
                     </Field>
+                    <Field label="課程主題">
+                        <input type="text" data-field="topic" value={topic} className={s.input}
+                            onChange={(e) => setTopic(e.target.value)} placeholder="用一句話說明這門課的主題" />
+                    </Field>
                     <Field
                         label="課程描述"
                         hint="一兩段話介紹這門課，會出現在首頁卡片跟全域搜尋。"
                     >
                         <textarea
+                            data-field="description"
                             value={description}
                             onChange={(e) => setDescription(e.target.value)}
                             className={s.textarea}
@@ -830,6 +824,7 @@ export default function CourseEditPage({
                         >
                             <input
                                 type="text"
+                                data-field="time"
                                 value={time}
                                 onChange={(e) => setTime(e.target.value)}
                                 className={s.input}
@@ -839,6 +834,7 @@ export default function CourseEditPage({
                         <Field label="上課地點">
                             <input
                                 type="text"
+                                data-field="location"
                                 value={location}
                                 onChange={(e) => setLocation(e.target.value)}
                                 className={s.input}
@@ -853,6 +849,7 @@ export default function CourseEditPage({
                         >
                             <input
                                 type="date"
+                                data-field="start"
                                 value={startDate}
                                 onChange={(e) => setStartDate(e.target.value)}
                                 className={s.input}
@@ -861,6 +858,7 @@ export default function CourseEditPage({
                         <Field label="結束日期" hint="學期最後一天。">
                             <input
                                 type="date"
+                                data-field="end"
                                 value={endDate}
                                 onChange={(e) => setEndDate(e.target.value)}
                                 className={s.input}
@@ -885,6 +883,7 @@ export default function CourseEditPage({
                 >
                     <PersonForm
                         person={instructor}
+                        fieldPrefix="teacher"
                         onChange={updateInstructor}
                         roleLabel="老師"
                         accent={accent}
@@ -896,7 +895,7 @@ export default function CourseEditPage({
                     title="助教"
                     eyebrow="TEACHING ASSISTANTS"
                     actions={
-                        <button type="button" onClick={addTA} className={s.smallAddBtn}>
+                        <button type="button" data-field="add-ta" onClick={addTA} className={s.smallAddBtn}>
                             + 新增助教
                         </button>
                     }
@@ -910,6 +909,7 @@ export default function CourseEditPage({
                         <PersonForm
                             key={i}
                             person={ta}
+                            fieldPrefix={`ta-${i}`}
                             onChange={(patch) => updateTA(i, patch)}
                             roleLabel={`TA ${i + 1}`}
                             accent={accent}
@@ -976,7 +976,7 @@ export default function CourseEditPage({
                             </button>
                         </div>
                     ))}
-                    <button type="button" onClick={addGrading} className={s.addBtn}>
+                    <button type="button" data-field="add-grading" onClick={addGrading} className={s.addBtn}>
                         + 新增評分項目
                     </button>
                 </Card>
@@ -1013,6 +1013,7 @@ export default function CourseEditPage({
                             </>
                         )}
                     </p>
+                    {scheduleMessage && <p className={s.scheduleMessage} role="status">{scheduleMessage}</p>}
                     {schedule.length === 0 && (
                         <div className={s.empty}>
                             還沒有 lecture 大綱 — 按下方加入第 1 堂。
@@ -1061,7 +1062,7 @@ export default function CourseEditPage({
                             </button>
                         </div>
                     ))}
-                    <button type="button" onClick={addSchedule} className={s.addBtn}>
+                    <button type="button" data-field="add-lecture" onClick={addSchedule} className={s.addBtn}>
                         + 新增 Lecture {schedule.length + 1}
                     </button>
                 </Card>
@@ -1142,12 +1143,14 @@ function Field({
 
 function PersonForm({
     person,
+    fieldPrefix,
     onChange,
     roleLabel,
     accent,
     onRemove,
 }: {
     person: TeachingPerson;
+    fieldPrefix: string;
     onChange: (patch: Partial<TeachingPerson>) => void;
     roleLabel: string;
     accent: string;
@@ -1181,6 +1184,7 @@ function PersonForm({
                 <Field label="姓名">
                     <input
                         type="text"
+                        data-field={`${fieldPrefix}-name`}
                         value={person.name}
                         onChange={(e) => onChange({ name: e.target.value })}
                         className={s.input}
@@ -1190,6 +1194,7 @@ function PersonForm({
                 <Field label="Email">
                     <input
                         type="email"
+                        data-field={`${fieldPrefix}-email`}
                         value={person.email || ''}
                         onChange={(e) => onChange({ email: e.target.value })}
                         className={s.input}
@@ -1203,6 +1208,7 @@ function PersonForm({
             >
                 <input
                     type="text"
+                    data-field={`${fieldPrefix}-hours`}
                     value={person.office_hours || ''}
                     onChange={(e) => onChange({ office_hours: e.target.value })}
                     className={s.input}

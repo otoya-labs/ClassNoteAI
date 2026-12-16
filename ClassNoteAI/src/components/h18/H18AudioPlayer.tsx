@@ -74,11 +74,14 @@ export default function H18AudioPlayer({
     onClose,
 }: H18AudioPlayerProps) {
     const audioRef = useRef<HTMLAudioElement | null>(null);
-    const [isPlaying, setIsPlaying] = useState(false);
+    const [status, setStatus] = useState<'idle' | 'playing' | 'waiting' | 'blocked' | 'failed'>('idle');
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
     const [speed, setSpeed] = useState<(typeof SPEED_OPTIONS)[number]>(1);
-    const [error, setError] = useState<string | null>(null);
+    const canPause = status === 'playing' || status === 'waiting';
+    const failed = status === 'failed';
+    const error = failed ? '音訊載入失敗 — 檔案可能被刪除或路徑無法解析'
+        : status === 'blocked' ? '無法開始播放，請再按一次播放' : null;
 
     // Wire <audio> element events
     useEffect(() => {
@@ -89,27 +92,28 @@ export default function H18AudioPlayer({
             onTimeUpdate?.(a.currentTime);
         };
         const onDur = () => setDuration(a.duration || 0);
-        const onPlay = () => setIsPlaying(true);
-        const onPause = () => setIsPlaying(false);
-        const onEnded = () => setIsPlaying(false);
-        const onErr = () => {
-            setError('音訊載入失敗 — 檔案可能被刪除或路徑無法解析');
-            setIsPlaying(false);
-        };
+        const onPlay = () => setStatus('playing');
+        const onWait = () => setStatus('waiting');
+        const onPause = () => setStatus(a.error ? 'failed' : 'idle');
+        const onErr = () => setStatus('failed');
         a.addEventListener('timeupdate', onTime);
         a.addEventListener('loadedmetadata', onDur);
         a.addEventListener('durationchange', onDur);
-        a.addEventListener('play', onPlay);
+        a.addEventListener('playing', onPlay);
+        a.addEventListener('play', onWait);
+        a.addEventListener('waiting', onWait);
         a.addEventListener('pause', onPause);
-        a.addEventListener('ended', onEnded);
+        a.addEventListener('ended', onPause);
         a.addEventListener('error', onErr);
         return () => {
             a.removeEventListener('timeupdate', onTime);
             a.removeEventListener('loadedmetadata', onDur);
             a.removeEventListener('durationchange', onDur);
-            a.removeEventListener('play', onPlay);
+            a.removeEventListener('playing', onPlay);
+            a.removeEventListener('play', onWait);
+            a.removeEventListener('waiting', onWait);
             a.removeEventListener('pause', onPause);
-            a.removeEventListener('ended', onEnded);
+            a.removeEventListener('ended', onPause);
             a.removeEventListener('error', onErr);
         };
     }, [onTimeUpdate]);
@@ -134,8 +138,9 @@ export default function H18AudioPlayer({
         if (!a) return;
         if (a.paused) {
             void a.play().catch((err) => {
+                if (err?.name === 'AbortError') return;
                 console.warn('[H18AudioPlayer] play() rejected:', err);
-                setError('播放被拒絕 — 點擊一次以授權');
+                setStatus(a.error ? 'failed' : 'blocked');
             });
         } else {
             a.pause();
@@ -168,7 +173,9 @@ export default function H18AudioPlayer({
             <audio ref={audioRef} src={src} preload="metadata" />
 
             <div className={s.context}>
-                <div className={s.contextEyebrow}>▶ NOW PLAYING</div>
+                <div className={s.contextEyebrow}>
+                    {error ? '播放失敗' : status === 'playing' ? '播放中' : status === 'waiting' ? '緩衝中' : '錄音播放器'}
+                </div>
                 <div className={s.contextTitle} title={lectureTitle}>
                     {lectureTitle}
                 </div>
@@ -180,7 +187,7 @@ export default function H18AudioPlayer({
                 className={s.btnSm}
                 title="倒退 10 秒"
                 aria-label="倒退"
-                disabled={!!error}
+                disabled={failed}
             >
                 <IconSkipBack />
             </button>
@@ -189,11 +196,11 @@ export default function H18AudioPlayer({
                 type="button"
                 onClick={togglePlay}
                 className={s.btnPlay}
-                title={isPlaying ? '暫停' : '播放'}
-                aria-label={isPlaying ? '暫停' : '播放'}
-                disabled={!!error}
+                title={canPause ? '暫停' : '播放'}
+                aria-label={canPause ? '暫停' : '播放'}
+                disabled={failed}
             >
-                {isPlaying ? <IconPause /> : <IconPlay />}
+                {canPause ? <IconPause /> : <IconPlay />}
             </button>
 
             <button
@@ -202,7 +209,7 @@ export default function H18AudioPlayer({
                 className={s.btnSm}
                 title="前進 10 秒"
                 aria-label="前進"
-                disabled={!!error}
+                disabled={failed}
             >
                 <IconSkipForward />
             </button>

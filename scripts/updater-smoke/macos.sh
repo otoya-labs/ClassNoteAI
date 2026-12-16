@@ -9,7 +9,7 @@ fetch() { curl -fsSL --retry 3 --max-time 120 "$1" -o "$2"; }
 extract() {
   local version=$1 dir=$2 file="ClassNoteAI_${1}_aarch64.app.tar.gz"
   fetch "$base/download/v$version/$file" "$dir/$file"
-  node current/scripts/verify-updater-signatures.cjs "$version" darwin-aarch64 "$dir"
+  node scripts/verify-updater-signatures.cjs "$version" darwin-aarch64 "$dir"
   tar -xzf "$dir/$file" -C "$dir"
   [[ "$(version_of "$dir")" == "$version" ]]
 }
@@ -17,51 +17,44 @@ version_of() {
   /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/ClassNoteAI.app/Contents/Info.plist"
 }
 mkdir "$work/old" "$work/new"
-fetch "$base/download/v0.7.1/latest.json" "$work/old/latest.json"
-extract 0.7.1 "$work/old"
+baseline=$SMOKE_BASELINE
+expected=$SMOKE_TARGET
+node -e '
+  const [a,b] = process.argv.slice(1);
+  const version = v => {
+    if (!/^\d+\.\d+\.\d+$/.test(v)) throw new Error("Expected a stable release");
+    return v.split(".").map(Number);
+  };
+  const newer = (left,right) => left.reduce((cmp,n,i) => cmp || n-right[i],0) > 0;
+  if (!newer(version(b),version(a)) || newer([0,7,2],version(a))) throw new Error("Invalid upgrade range");
+' "$baseline" "$expected"
+fetch "$base/download/v$baseline/latest.json" "$work/old/latest.json"
+extract "$baseline" "$work/old"
 app="$work/old/ClassNoteAI.app"
 exe=$( /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" )
 [[ "$exe" == classnoteai ]]
 binary="$app/Contents/MacOS/$exe"
 
-python3 current/scripts/updater-smoke/backport.py old
-(
-  cd old/ClassNoteAI
-  bash src-tauri/scripts/bootstrap-vendor.sh
-  bash src-tauri/scripts/fetch-onnxruntime.sh
-  mkdir -p src-tauri/resources/binaries
-  cp -R "$app/Contents/Resources/binaries/." src-tauri/resources/binaries/
-  npm ci
-  npm run build
-  cd src-tauri
-  cargo build --locked --features tauri/custom-protocol --bin classnoteai
-  install -m 755 target/debug/classnoteai "$binary"
-)
-# Re-sign only this disposable instrumented copy. Leave the OS security policy intact.
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
-
-for ((i=0;i<180;i++)); do
+codesign --verify --deep --strict "$app"
+for ((i=0;i<32;i++)); do
   if fetch "$base/latest/download/latest.json" "$work/new/latest.json" &&
-     expected=$(node -e 'const v=require(process.argv[1]).version;
-       if(!/^\d+\.\d+\.\d+$/.test(v)) process.exit(1);
-       const [a,b,c]=v.split(".").map(Number);
-       if(!a && (b<7 || (b===7 && c<=1))) process.exit(1); console.log(v)' "$work/new/latest.json"); then
+     node -e 'process.exit(require(process.argv[1]).version===process.argv[2] ? 0 : 1)' "$work/new/latest.json" "$expected"; then
     break
   fi
   sleep 15
 done
-[[ -n "${expected:-}" ]]
+[[ $i -lt 32 ]] || { echo "::error::Stable $expected unavailable"; exit 1; }
+# Keep the reference archive separate. Only the published baseline may start.
 extract "$expected" "$work/new"
 reference="$work/new/ClassNoteAI.app/Contents/MacOS/$exe"
 codesign --verify --deep --strict "$work/new/ClassNoteAI.app"
 [[ ! -e "$HOME/Library/Application Support/com.classnoteai" ]]
 if pgrep -x "$exe" >/dev/null; then exit 1; fi
 
-# Only launch the backported baseline. Its normal startup performs the entire update.
+# Only launch the unmodified baseline. Its normal startup performs the entire update.
 "$binary" >"$work/app.log" 2>&1 &
 original=$!
-echo "Launched 0.7.1 PID $original"
+echo "Launched original $baseline PID $original"
 for ((i=0;i<100;i++)); do
   sleep 3
   if kill -0 "$original" 2>/dev/null; then continue; fi
@@ -73,7 +66,7 @@ for ((i=0;i<100;i++)); do
   codesign --verify --deep --strict "$app"
   sleep 12
   [[ "$(ps -p "$pid" -o comm=)" == "$binary" ]]
-  result="macOS arm64 backported 0.7.1 (PID $original) automatically upgraded to $expected (PID $pid). Both signatures verified, binary matched, alive after 12s."
+  result="macOS arm64 original $baseline (PID $original) automatically upgraded to $expected (PID $pid). Both signatures verified, binary matched, alive after 12s."
   echo "$result" | tee -a "$GITHUB_STEP_SUMMARY"
   exit 0
 done

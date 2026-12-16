@@ -43,12 +43,19 @@ import {
 import {
     matchesEvent as kbdMatches,
     formatComboLabel,
+    sameCombo,
 } from '../utils/kbd';
 
 // Re-export the contract bits callers commonly need so import sites only
 // have to know about `services/keymapService`.
 export type { KeymapService, ActionId };
 export { DEFAULT_KEYMAP, SHORTCUTS_CHANGE_EVENT };
+
+export class ShortcutConflictError extends Error {
+    constructor(readonly occupiedBy: ActionId) {
+        super(`快捷鍵已被 ${occupiedBy} 佔用`);
+    }
+}
 
 class KeymapServiceImpl implements KeymapService {
     private overrides: Partial<Record<ActionId, string>> = {};
@@ -70,19 +77,17 @@ class KeymapServiceImpl implements KeymapService {
 
     // ─── Public write API ──────────────────────────────────────────────
 
-    set(actionId: ActionId, combo: string): void {
-        // Conflict check: scan every other action and reject if its
-        // current effective combo matches `combo`. Comparison is on the
-        // raw DSL string (already case-normalised because callers always
-        // build combos via `comboFromEvent`).
+    private checkConflict(actionId: ActionId, combo: string): void {
         for (const id of Object.keys(DEFAULT_KEYMAP) as ActionId[]) {
             if (id === actionId) continue;
-            if (this.getCombo(id) === combo) {
-                throw new Error(
-                    `Combo "${combo}" 已被 action "${id}" 佔用，請先解綁`,
-                );
+            if (sameCombo(this.getCombo(id), combo)) {
+                throw new ShortcutConflictError(id);
             }
         }
+    }
+
+    set(actionId: ActionId, combo: string): void {
+        this.checkConflict(actionId, combo);
         this.overrides[actionId] = combo;
         this.notify();
         this.persist();
@@ -90,6 +95,7 @@ class KeymapServiceImpl implements KeymapService {
 
     reset(actionId: ActionId): void {
         if (!(actionId in this.overrides)) return; // nothing to do
+        this.checkConflict(actionId, DEFAULT_KEYMAP[actionId]);
         delete this.overrides[actionId];
         this.notify();
         this.persist();

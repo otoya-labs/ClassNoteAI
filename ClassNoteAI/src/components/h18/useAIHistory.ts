@@ -103,6 +103,8 @@ function loadHistory(key: string): AIMsg[] {
 interface Conversation {
     key: string;
     msgs: AIMsg[];
+    // Only the mounted conversation shares unsent text. Never persist it.
+    draft: string;
     listeners: Set<() => void>;
     request?: AbortController;
 }
@@ -114,7 +116,7 @@ const conversations = new Map<string, Conversation>();
 function conversation(key: string): Conversation {
     let current = conversations.get(key);
     if (!current) {
-        current = { key, msgs: loadHistory(key), listeners: new Set() };
+        current = { key, msgs: loadHistory(key), draft: '', listeners: new Set() };
         conversations.set(key, current);
     }
     return current;
@@ -143,6 +145,12 @@ export function useAIHistory(context?: AIContext) {
         };
     }, [key, current]);
     const msgs = useSyncExternalStore(subscribe, () => current.msgs);
+    const draft = useSyncExternalStore(subscribe, () => current.draft);
+    const setDraft = useCallback((next: string) => {
+        if (current.draft === next) return;
+        current.draft = next;
+        current.listeners.forEach(notify => notify());
+    }, [current]);
 
     useEffect(() => {
         if (current.msgs === DEFAULT_INTRO) safeSetItem(key, JSON.stringify(DEFAULT_INTRO));
@@ -160,6 +168,7 @@ export function useAIHistory(context?: AIContext) {
         if (chat.request) return;
         const request = new AbortController();
         chat.request = request;
+        chat.draft = '';
         const valid = () => chat.request === request && authService.getUserIdSegment() === owner;
         const global = !ctx || ctx.kind === 'global';
         const personal = asksForNotes(trimmed);
@@ -245,8 +254,9 @@ export function useAIHistory(context?: AIContext) {
     const clear = useCallback(() => {
         current.request?.abort();
         current.request = undefined;
+        current.draft = '';
         publish(current, DEFAULT_INTRO);
     }, [current]);
 
-    return { msgs, streaming: !!msgs[msgs.length - 1]?.streaming, send, clear, scopeKey: key };
+    return { msgs, draft, setDraft, streaming: !!msgs[msgs.length - 1]?.streaming, send, clear, scopeKey: key };
 }

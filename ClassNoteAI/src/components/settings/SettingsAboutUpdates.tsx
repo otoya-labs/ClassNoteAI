@@ -24,6 +24,7 @@ import {
   buildGithubIssueUrl,
 } from "../../services/logDiagnostics";
 import type { ReleaseChannel } from "../../services/updateService";
+import { updateFailureMessage } from "../../utils/updateMessage";
 import type { Lecture } from "../../types";
 
 interface Props {
@@ -159,7 +160,7 @@ export default function SettingsAboutUpdates({ appVersion }: Props) {
       const result = await updateService.checkForUpdates();
       setUpdateInfo(result);
     } catch (error) {
-      setUpdateError(error instanceof Error ? error.message : "檢查更新失敗");
+      setUpdateError(updateFailureMessage(error, "check"));
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -175,7 +176,7 @@ export default function SettingsAboutUpdates({ appVersion }: Props) {
         setDownloadProgress(progress.percentage);
       }, updateInfo);
     } catch (error) {
-      setUpdateError(error instanceof Error ? error.message : "下載更新失敗");
+      setUpdateError(updateFailureMessage(error));
     } finally {
       setIsDownloading(false);
     }

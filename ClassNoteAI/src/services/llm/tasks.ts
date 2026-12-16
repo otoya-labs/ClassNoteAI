@@ -97,7 +97,7 @@ async function activeProviderAndModel(
   const provider = await resolveActiveProvider(await readPreferredProviderId());
   if (!provider) {
     throw new LLMError(
-      '尚未設定 AI，請到「個人頁 → 雲端 AI 助理」選擇本機或雲端模型。',
+      '尚未設定 AI，請到「個人頁 → AI 服務」選擇本機或雲端模型。',
       'auth'
     );
   }
