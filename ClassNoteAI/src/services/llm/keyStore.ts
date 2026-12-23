@@ -109,29 +109,54 @@ class MarkerNotPersisted extends Error {
  * holds for them (background load pending, or store not answering).
  * Their credentials are removed as soon as the store can be read — this
  * launch or a later one — and are never put into the cache meanwhile.
- * Holds user ids only, no secrets.
+ *
+ * A logout only covers what was stored BEFORE it. So each record also
+ * lists the keys that user has saved again since (confirmed written to
+ * the store, which replaced any pre-logout value): those are exempt from
+ * the sweep, while everything else of that user still goes. Without the
+ * list a restart — which empties the cache — could not tell a fresh key
+ * from a stale one.
+ *
+ * Persisted as `{ [userId]: string[] }` — user ids and key names only,
+ * no secrets. (The first version stored a plain array of user ids; that
+ * is read as "no exemptions".)
  */
 const PENDING_SWEEPS_KEY = 'classnote-credential-store-pending-logout';
-const pendingSweeps = new Set<string>();
+const pendingSweeps = new Map<string, Set<string>>();
 
 function loadPendingSweeps(): void {
     try {
         const raw = localStorage.getItem(PENDING_SWEEPS_KEY);
-        const ids: unknown = raw ? JSON.parse(raw) : [];
-        if (Array.isArray(ids)) {
-            for (const id of ids) if (typeof id === 'string') pendingSweeps.add(id);
+        const parsed: unknown = raw ? JSON.parse(raw) : null;
+        if (Array.isArray(parsed)) {
+            for (const id of parsed) {
+                if (typeof id === 'string' && !pendingSweeps.has(id)) pendingSweeps.set(id, new Set());
+            }
+        } else if (parsed && typeof parsed === 'object') {
+            for (const [id, keys] of Object.entries(parsed as Record<string, unknown>)) {
+                if (pendingSweeps.has(id)) continue;
+                const exempt = Array.isArray(keys) ? keys.filter((k): k is string => typeof k === 'string') : [];
+                pendingSweeps.set(id, new Set(exempt));
+            }
         }
     } catch {
         /* unreadable → nothing recorded */
     }
 }
 
-function savePendingSweeps(): void {
+/** Returns false when the record could not be persisted (it still holds for this session). */
+function savePendingSweeps(): boolean {
     try {
-        if (pendingSweeps.size === 0) localStorage.removeItem(PENDING_SWEEPS_KEY);
-        else localStorage.setItem(PENDING_SWEEPS_KEY, JSON.stringify([...pendingSweeps]));
+        if (pendingSweeps.size === 0) {
+            localStorage.removeItem(PENDING_SWEEPS_KEY);
+        } else {
+            const record: Record<string, string[]> = {};
+            for (const [id, exempt] of pendingSweeps) record[id] = [...exempt];
+            localStorage.setItem(PENDING_SWEEPS_KEY, JSON.stringify(record));
+        }
+        return true;
     } catch {
-        /* still honoured for this session from memory */
+        return false;
     }
 }
 
@@ -149,11 +174,30 @@ function isUserCredentialKey(userId: string, key: string): boolean {
         && /^[^.]+\.[^.]+$/.test(suffix);
 }
 
+/** Must a recorded logout remove `key` from the store? */
 function isPendingSweepKey(key: string): boolean {
-    for (const userId of pendingSweeps) {
-        if (isUserCredentialKey(userId, key)) return true;
+    for (const [userId, savedSince] of pendingSweeps) {
+        if (isUserCredentialKey(userId, key) && !savedSince.has(key)) return true;
     }
     return false;
+}
+
+/**
+ * `key` was just confirmed written to the store. If its owner has a
+ * logout on record, note that this key is newer than that logout.
+ * Returns false if that note could not be persisted — the caller must
+ * then not report the key as durably saved, because the next launch
+ * would sweep it.
+ */
+function exemptFromPendingSweep(key: string): boolean {
+    let touched = false;
+    for (const [userId, savedSince] of pendingSweeps) {
+        if (isUserCredentialKey(userId, key) && !savedSince.has(key)) {
+            savedSince.add(key);
+            touched = true;
+        }
+    }
+    return touched ? savePendingSweeps() : true;
 }
 
 function announceKeysChanged(): void {
@@ -307,6 +351,11 @@ async function persistPut(k: string, value: string): Promise<boolean> {
             // the store, so the key would be saved yet appear lost.
             if (!markStoreInUse()) throw new MarkerNotPersisted();
             await invoke('secure_store_put', { entries: { [k]: value } });
+            // Saved after a still-pending logout of this user: record that,
+            // or the next launch would delete it as part of that logout.
+            if (!exemptFromPendingSweep(k)) {
+                throw new Error('could not record that this key is newer than a pending logout');
+            }
             stored = true;
             if (status === 'idle') status = 'secure';
             if (cache.get(k) === value) unsaved.delete(k);
@@ -629,8 +678,10 @@ export async function clearAll(): Promise<void> {
     // load still running, or the store is not answering). Record the
     // logout so those keys are deleted — not handed back to the cache —
     // the moment the store can be read, even if that is a later launch.
-    if (status === 'pending' || status === 'unavailable') {
-        pendingSweeps.add(userId);
+    // A fresh record (no exemptions): this logout also covers anything the
+    // user saved since an earlier, still unfinished one.
+    if (status === 'pending' || status === 'unavailable' || pendingSweeps.has(userId)) {
+        pendingSweeps.set(userId, new Set());
         savePendingSweeps();
     }
 

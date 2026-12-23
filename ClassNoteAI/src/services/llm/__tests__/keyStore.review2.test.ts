@@ -186,6 +186,115 @@ describe('logout while the background load is still pending', () => {
         expect(vault.has('llm.someone.openai.apiKey')).toBe(true);
     });
 
+    // Review round 3: the persisted "pending logout" record only named the
+    // user, so after a restart (empty cache) it also deleted the key that
+    // user had saved AFTER logging back in.
+    describe('initial load failed → logout → same user saves a new key → restart', () => {
+        const PENDING = 'classnote-credential-store-pending-logout';
+
+        /** The store cannot be read this session, but writes go through. */
+        function installUnreadableVault(vault: Vault) {
+            installVault(vault);
+            const working = vi.mocked(invoke).getMockImplementation()!;
+            vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+                if (cmd === 'secure_store_load') throw new Error('load unavailable');
+                return working(cmd, args as never);
+            });
+        }
+
+        it('the new key survives; what was there before the logout is removed', async () => {
+            const vault = stored();
+            installUnreadableVault(vault);
+            makeStorageEnumerable({ [MARKER]: '1' });
+
+            const first = await load();
+            await first.initKeyStore();
+            expect(first.getKeyStoreStatus()).toBe('unavailable');
+            await first.clearAll(); // logout
+            first.keyStore.set('openai', 'apiKey', 'new-key-not-real'); // same user, back in
+            await first.__flushKeyStoreWrites();
+            expect(vault.get('llm.default_user.openai.apiKey')).toBe('new-key-not-real');
+
+            installVault(vault); // next launch: the store answers
+            const second = await relaunch();
+            await second.initKeyStore();
+            await second.__flushKeyStoreWrites();
+
+            expect(vault.get('llm.default_user.openai.apiKey')).toBe('new-key-not-real');
+            expect(second.keyStore.get('openai', 'apiKey')).toBe('new-key-not-real');
+            // Saving one new key must not cancel the logout for the rest.
+            expect(vault.has('llm.default_user.chatgpt-oauth.refreshToken')).toBe(false);
+            expect(second.keyStore.has('chatgpt-oauth', 'refreshToken')).toBe(false);
+            expect(vault.get('llm.someone.openai.apiKey')).toBe('other-user-not-real');
+            expect(localStorage.getItem(PENDING)).toBeNull(); // record consumed
+        });
+
+        it('a key whose save did NOT reach the store is not exempted (the old value must go)', async () => {
+            const vault = stored();
+            installVault(vault);
+            const working = vi.mocked(invoke).getMockImplementation()!;
+            vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+                if (cmd === 'secure_store_load') throw new Error('load unavailable');
+                if (cmd === 'secure_store_put') throw new Error('write unavailable');
+                return working(cmd, args as never);
+            });
+            makeStorageEnumerable({ [MARKER]: '1' });
+
+            const first = await load();
+            await first.initKeyStore();
+            await first.clearAll();
+            first.keyStore.set('openai', 'apiKey', 'new-key-not-real'); // never stored
+            await first.__flushKeyStoreWrites();
+            expect(vault.get('llm.default_user.openai.apiKey')).toBe(FAKE); // pre-logout value still there
+
+            installVault(vault);
+            const second = await relaunch();
+            await second.initKeyStore();
+            await second.__flushKeyStoreWrites();
+
+            expect(vault.has('llm.default_user.openai.apiKey')).toBe(false);
+            expect(second.keyStore.has('openai', 'apiKey')).toBe(false);
+        });
+
+        it('a second logout also removes the key saved in between', async () => {
+            const vault = stored();
+            installUnreadableVault(vault);
+            makeStorageEnumerable({ [MARKER]: '1' });
+
+            const first = await load();
+            await first.initKeyStore();
+            await first.clearAll();
+            first.keyStore.set('openai', 'apiKey', 'new-key-not-real');
+            await first.__flushKeyStoreWrites();
+            // Simulate the in-session delete failing, so only the record can finish the job.
+            const working = vi.mocked(invoke).getMockImplementation()!;
+            vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+                if (cmd === 'secure_store_remove') throw new Error('delete unavailable');
+                return working(cmd, args as never);
+            });
+            await first.clearAll(); // logs out again
+            expect(vault.get('llm.default_user.openai.apiKey')).toBe('new-key-not-real');
+
+            installVault(vault);
+            const second = await relaunch();
+            await second.initKeyStore();
+            await second.__flushKeyStoreWrites();
+            expect(vault.has('llm.default_user.openai.apiKey')).toBe(false);
+        });
+
+        it('still honours a record written by the previous build (plain list of users)', async () => {
+            const vault = stored();
+            installVault(vault);
+            makeStorageEnumerable({ [MARKER]: '1', [PENDING]: JSON.stringify(['default_user']) });
+
+            const { initKeyStore, __flushKeyStoreWrites } = await load();
+            await initKeyStore();
+            await __flushKeyStoreWrites();
+            expect(vault.has('llm.default_user.openai.apiKey')).toBe(false);
+            expect(vault.has('llm.someone.openai.apiKey')).toBe(true);
+        });
+    });
+
     it('keeps a key the same user saves again after logging back in', async () => {
         const vault = stored();
         let release: () => void = () => {};
