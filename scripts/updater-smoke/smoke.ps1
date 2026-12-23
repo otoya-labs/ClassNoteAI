@@ -69,6 +69,41 @@ function Wait-Window([string]$Path, [int]$ExcludeId, [datetime]$Deadline) {
     } while ((Get-Date) -lt $Deadline)
 }
 
+# After the real check has passed, reopen the verified app and sign in so the
+# run keeps a picture of the home page. The setup marker only skips the model
+# download. Nothing here can fail the run.
+function Save-HomeScreenshot([System.Diagnostics.Process]$Running, [string]$Name) {
+    try {
+        Stop-Process -Id $Running.Id -Force
+        $Running.WaitForExit(15000) | Out-Null
+        Set-Content -LiteralPath "$profileDir\setup_complete.json" -Encoding ASCII -Value '{"complete":true}'
+        $bridge = "$profileDir\agent-bridge.json"
+        Remove-Item -LiteralPath $bridge -ErrorAction SilentlyContinue
+        $env:CNAI_AGENT_BRIDGE = '1'
+        $env:CNAI_AGENT_BRIDGE_PORT = '0'
+        $home1 = Start-Process -FilePath $appPath -WorkingDirectory $appDir -PassThru
+        $deadline = (Get-Date).AddMinutes(2)
+        while (!(Test-Path -LiteralPath $bridge) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+        if (!(Test-Path -LiteralPath $bridge)) { throw 'The app bridge did not start.' }
+        $cli = "$PSScriptRoot\..\..\ClassNoteAI\scripts\cnai-agent.mjs"
+        node $cli ui wait-for --target auth.username --timeout-ms 60000 --json | Out-Null
+        node $cli ui type --target auth.username --text smoke --json | Out-Null
+        node $cli ui click --target auth.submit --json | Out-Null
+        node $cli ui wait-for --text Inbox --timeout-ms 60000 --json | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'The home page did not appear.' }
+        Start-Sleep -Seconds 3
+        Save-Screenshot $Name
+        Write-Host 'Home page reached after sign-in.'
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Home page screenshot: $Name.png"
+        Stop-Process -Id $home1.Id -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Home page screenshot skipped: $($_.Exception.Message)"
+    } finally {
+        $env:CNAI_AGENT_BRIDGE = '0'
+        $env:CNAI_AGENT_BRIDGE_PORT = $null
+    }
+}
+
 if (Test-Path -LiteralPath $appDir) { throw 'Refusing to overwrite an existing installation.' }
 New-Item -ItemType Directory -Path $scratch | Out-Null
 $shots = Join-Path $scratch 'screenshots'
@@ -103,6 +138,7 @@ if ($mode -eq 'fresh') {
         $result = "Windows x64 $variant fresh install of $expected (PID $($app.Id)). Verified installer signature, silent installation, responsive first window and new database."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
+        Save-HomeScreenshot $app "fresh-$variant-home-$expected"
         return
     } finally {
         $log = Join-Path $env:LOCALAPPDATA 'com.classnoteai\logs\classnoteai.log'
@@ -203,6 +239,7 @@ try {
         $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
+        Save-HomeScreenshot $app "upgrade-$variant-3-home-$expected"
         return
     } while ((Get-Date) -lt $deadline)
     throw "No responsive upgraded window. Expected $expected, found $(Get-AppVersion $appPath)."
