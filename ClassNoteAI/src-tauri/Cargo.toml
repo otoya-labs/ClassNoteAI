@@ -22,6 +22,11 @@ default = ["candle-embed", "speaker-diarization"]
 # Candle embedding - 使用 Candle 框架進行文本 Embedding（預設啟用）
 candle-embed = ["candle-core", "candle-nn", "candle-transformers", "hf-hub"]
 nmt-local = []
+# 測試用：讓「CNAI_ALLOW_MULTI_INSTANCE=1 略過單一實例鎖」在正式版（release）
+# 建置也有效。預設關閉，所以發行的正式版不認這個環境變數；除錯版一律認。
+# 要用正式版同時開多個各自獨立資料夾的測試實例時：
+#   npx tauri build --no-bundle --features test-multi-instance
+test-multi-instance = []
 speaker-diarization = ["parakeet-rs/sortformer"]
 gpu-directml = ["ort/directml", "parakeet-rs/directml"]
 gpu-coreml = ["ort/coreml", "parakeet-rs/coreml"]
