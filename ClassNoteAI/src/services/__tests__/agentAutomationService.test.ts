@@ -56,6 +56,29 @@ describe('agentAutomationService', () => {
     expect(changed).toBe(true);
   });
 
+  it('picks a select option by its visible text and dispatches change', async () => {
+    const seen: string[] = [];
+    document.body.innerHTML = `
+      <select data-agent-id="rec.cap">
+        <option value="1 小時">1 小時</option>
+        <option value="4 小時" selected>4 小時</option>
+      </select>`;
+    const select = document.querySelector('select') as HTMLSelectElement;
+    select.addEventListener('change', () => seen.push(select.value));
+
+    const result = await performAgentUiAction({
+      actionId: 'a4',
+      kind: 'type',
+      target: 'rec.cap',
+      text: '1 小時',
+      clear: true,
+    });
+
+    expect(result.status).toBe('ok');
+    expect(select.value).toBe('1 小時');
+    expect(seen).toEqual(['1 小時']);
+  });
+
   it('waits for text to appear in the document', async () => {
     setTimeout(() => {
       document.body.innerHTML = '<section>Ready</section>';
