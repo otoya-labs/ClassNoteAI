@@ -206,7 +206,9 @@ export function useAgentAutomationBridge() {
       }).catch(() => undefined);
       updateState();
     }).then((dispose) => {
-      unlisten = dispose;
+      // StrictMode (and fast remounts) clean up before listen() resolves.
+      if (disposed) dispose();
+      else unlisten = dispose;
     }).catch(() => undefined);
 
     updateState();
