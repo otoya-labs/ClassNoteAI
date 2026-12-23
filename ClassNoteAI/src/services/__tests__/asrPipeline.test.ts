@@ -258,6 +258,87 @@ describe('pause boundaries inside a lecture', () => {
   });
 });
 
+describe('暫停再續錄的時間軸（長時間錄音）', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('暫停兩次（其中一次很久），字幕時間仍接在已錄音訊上，不含暫停的時間', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-01T09:00:00Z'));
+    vi.spyOn(translationPipeline, 'enqueue').mockImplementation(() => {});
+
+    const sentences = [
+      'First part of the lecture ends here.',
+      'Second part continues after a short break.',
+      'Third part continues after a very long break.',
+    ];
+    const nativeIds: string[] = [];
+    invoke.mockImplementation(async (cmd: string, args?: { sessionId: string }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_start_session') nativeIds.push(args!.sessionId);
+      // 每個解碼器的時鐘都從 0 起算；結束時回傳這一段的全文。
+      if (cmd === 'asr_end_session') return sentences[nativeIds.indexOf(args!.sessionId)];
+      return null;
+    });
+
+    const SEC = 16000;
+    await asrPipeline.start();
+
+    // 第一段：錄 60 秒 → 暫停 30 秒。
+    await asrPipeline.pushAudio(new Int16Array(60 * SEC));
+    await asrPipeline.pause();
+    vi.setSystemTime(Date.now() + 30_000);
+
+    // 第二段：錄 120 秒 → 暫停 45 分鐘。
+    await asrPipeline.pushAudio(new Int16Array(120 * SEC));
+    await asrPipeline.pause();
+    vi.setSystemTime(Date.now() + 45 * 60_000);
+
+    // 第三段：錄 30 秒 → 結束。
+    await asrPipeline.pushAudio(new Int16Array(30 * SEC));
+    await asrPipeline.stop();
+
+    // 每次續錄都開新的解碼器，但整堂課只有一個字幕串流。
+    expect(nativeIds).toHaveLength(3);
+    expect(new Set(nativeIds).size).toBe(3);
+    expect(captured.filter(e => e.kind === 'session_started')).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'session_ended')).toHaveLength(1);
+
+    const committed = captured.filter(e => e.kind === 'sentence_committed');
+    expect(committed).toMatchObject([
+      { textEn: sentences[0], audioStartSec: 0, audioEndSec: 60 },
+      { textEn: sentences[1], audioStartSec: 60, audioEndSec: 180 },
+      { textEn: sentences[2], audioStartSec: 180, audioEndSec: 210 },
+    ]);
+    // 總共只錄了 210 秒；暫停的 45 分 30 秒不該出現在任何字幕時間裡。
+    for (const event of committed) {
+      if (event.kind === 'sentence_committed') expect(event.audioEndSec).toBeLessThanOrEqual(210);
+    }
+  });
+
+  it('暫停後沒有新聲音就結束，不會多開解碼器，也不會把時間往後推', async () => {
+    vi.spyOn(translationPipeline, 'enqueue').mockImplementation(() => {});
+    const starts: string[] = [];
+    invoke.mockImplementation(async (cmd: string, args?: { sessionId: string }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_start_session') starts.push(args!.sessionId);
+      if (cmd === 'asr_end_session') return 'Only one part was recorded today.';
+      return null;
+    });
+
+    await asrPipeline.start();
+    await asrPipeline.pushAudio(new Int16Array(16000 * 10));
+    await asrPipeline.pause();
+    await asrPipeline.stop();
+
+    expect(starts).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'sentence_committed')).toMatchObject([
+      { audioStartSec: 0, audioEndSec: 10 },
+    ]);
+  });
+});
+
 describe('asrPipeline.stop — tail-loss regression (#R1)', () => {
   it('keeps the asr-text listener attached across asr_end_session so tail deltas reach the stream', async () => {
     // Wire invoke so that asr_end_session FIRES tail asr-text events
