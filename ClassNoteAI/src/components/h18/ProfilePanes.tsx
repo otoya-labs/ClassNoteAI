@@ -768,6 +768,8 @@ export function PTranslate() {
     // TopBar TaskIndicator (S2.5) renders the same progress without a second
     // bar inside this pane.
     const [downloading, setDownloading] = useState(false);
+    // 2.5 GB 的下載要好幾分鐘，按鈕上也顯示百分比，不然只有一句「下載中…」。
+    const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number }>();
     // Tracker id is kept in a ref so the listen() callback can read the
     // current id without re-creating the closure each render.
     const downloadTaskIdRef = useRef<string | null>(null);
@@ -835,6 +837,7 @@ export function PTranslate() {
                 speed_mbps: number;
                 eta_seconds: number | null;
             }>('gemma-download-progress', (e) => {
+                setDownloadProgress({ downloaded: e.payload.downloaded, total: e.payload.total });
                 const pct = e.payload.total > 0
                     ? Math.max(0, Math.min(1, e.payload.percent / 100))
                     : 0;
@@ -860,6 +863,7 @@ export function PTranslate() {
             if (unlisten) unlisten();
             downloadTaskIdRef.current = null;
             setDownloading(false);
+            setDownloadProgress(undefined);
         }
     };
 
@@ -971,6 +975,7 @@ export function PTranslate() {
                                 active={v.present && (selected?.variant === v.variant || !canManage || sidecarBusy !== 'idle')}
                                 activeLabel={selected?.variant === v.variant ? '已選擇' : '已安裝'}
                                 downloading={downloading && v.variant === '4b'}
+                                progress={downloading && v.variant === '4b' ? downloadProgress : undefined}
                                 onSelect={() => handleStartSidecar(v.variant)}
                                 onDownload={v.variant === '4b' ? handleDownload : undefined}
                             />
@@ -985,6 +990,7 @@ export function PTranslate() {
                             active={!!gemmaStatus?.model_present}
                             activeLabel="已選擇"
                             downloading={downloading}
+                            progress={downloading ? downloadProgress : undefined}
                             onDownload={handleDownload}
                         />
                     )}
