@@ -820,6 +820,7 @@ export default function CourseDetailPage({
                 )}
 
                 <div className={s.rightHead}>這堂課的提醒</div>
+                <div className={s.remindersBox}>
                 <CanvasRemindersPanel
                     course={course}
                     onOpenIntegrations={() => window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
@@ -833,6 +834,7 @@ export default function CourseDetailPage({
                     }
                     onEditCourse={onEditCourse}
                 />
+                </div>
 
                 {keywords.length > 0 && (
                     <>
