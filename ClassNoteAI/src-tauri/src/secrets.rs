@@ -1,0 +1,642 @@
+//! Secure credential vault backed by the OS credential store.
+//!
+//! macOS: Keychain Services · Windows: Credential Manager, through
+//! `keyring-core` and its native store crates. Other platforms have no
+//! store wired up and report "unavailable" (the frontend then keeps keys
+//! in memory for the session and tells the user). Replaces the plaintext localStorage
+//! `llm.*` entries flagged by CodeQL `js/clear-text-storage-of-sensitive-data`.
+//!
+//! All secrets live in ONE logical vault (a JSON map `name -> value`) so
+//! that
+//!   * macOS asks for keychain access at most once (per item ACL), and
+//!   * enumeration ("which keys does user X have?") needs no extra index.
+//!
+//! Windows caps a credential blob at 2560 bytes (1280 UTF-16 units), which
+//! one ChatGPT OAuth token alone can exceed — so the serialized vault is
+//! split across numbered entries when it doesn't fit. Layout:
+//!
+//! ```text
+//!   account "vault"          = "1|<json>"            (inline)
+//!                            | "2|<gen>|<count>"     (chunked)
+//!   account "vault.<gen>.<i>" = i-th chunk of <json>
+//! ```
+//!
+//! A chunked write stores the new generation's chunks first, flips the
+//! header, then removes the previous generation — a crash at any point
+//! leaves either the old or the new vault fully readable.
+//!
+//! Secret values are never logged.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex};
+
+const HEADER_ACCOUNT: &str = "vault";
+const RELEASE_SERVICE: &str = "com.classnoteai.secrets";
+const DEBUG_SERVICE: &str = "com.classnoteai.secrets.dev";
+
+/// Max UTF-16 units per stored entry. Windows' hard limit is 1280; stay
+/// well under it. Other platforms have no practical limit, and on macOS
+/// every extra item would be one more keychain-access prompt.
+#[cfg(windows)]
+const CHUNK_LIMIT: usize = 1000;
+#[cfg(not(windows))]
+const CHUNK_LIMIT: usize = usize::MAX;
+
+pub trait Backend: Send {
+    fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+/// Register the platform's credential store with keyring-core (once).
+fn native_store_ready() -> Result<(), String> {
+    static INIT: LazyLock<Result<(), String>> = LazyLock::new(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let store = apple_native_keyring_store::keychain::Store::new()
+                .map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let store =
+                windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Err("no OS credential store is available on this platform".to_string())
+        }
+    });
+    INIT.clone()
+}
+
+/// The real OS credential store.
+pub struct KeyringBackend {
+    service: String,
+}
+
+impl KeyringBackend {
+    pub fn new(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+
+    fn entry(&self, account: &str) -> Result<keyring_core::Entry, String> {
+        native_store_ready()?;
+        keyring_core::Entry::new(&self.service, account).map_err(|e| e.to_string())
+    }
+}
+
+impl Backend for KeyringBackend {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        match self.entry(account)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        self.entry(account)?
+            .set_password(value)
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match self.entry(account)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Backend used when the credential store is switched off (debug builds
+/// with `CLASSNOTEAI_SECRETS_BACKEND=off`). Every call fails, so the
+/// frontend takes its explicit "credential store unavailable" path.
+struct DisabledBackend;
+
+impl Backend for DisabledBackend {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("credential store disabled by CLASSNOTEAI_SECRETS_BACKEND=off".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("credential store disabled by CLASSNOTEAI_SECRETS_BACKEND=off".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("credential store disabled by CLASSNOTEAI_SECRETS_BACKEND=off".into())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layout {
+    Empty,
+    Inline,
+    Chunked { generation: u64, count: usize },
+}
+
+pub struct Vault<B: Backend> {
+    backend: B,
+    chunk_limit: usize,
+    /// `None` until the first successful load.
+    state: Option<(BTreeMap<String, String>, Layout)>,
+}
+
+fn chunk_account(generation: u64, index: usize) -> String {
+    format!("{HEADER_ACCOUNT}.{generation}.{index}")
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Split on char boundaries so every piece is at most `limit` UTF-16 units.
+fn split_chunks(s: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let w = ch.len_utf16();
+        if units + w > limit && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+            units = 0;
+        }
+        current.push(ch);
+        units += w;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+impl<B: Backend> Vault<B> {
+    pub fn new(backend: B, chunk_limit: usize) -> Self {
+        Self {
+            backend,
+            // Room for the "1|" prefix and at least a few characters.
+            chunk_limit: chunk_limit.max(16),
+            state: None,
+        }
+    }
+
+    fn read(&self) -> Result<(BTreeMap<String, String>, Layout), String> {
+        let Some(header) = self.backend.get(HEADER_ACCOUNT)? else {
+            return Ok((BTreeMap::new(), Layout::Empty));
+        };
+        if let Some(json) = header.strip_prefix("1|") {
+            let map = serde_json::from_str(json)
+                .map_err(|_| "credential vault is corrupt (inline payload)".to_string())?;
+            return Ok((map, Layout::Inline));
+        }
+        if let Some(rest) = header.strip_prefix("2|") {
+            let parsed = rest.split_once('|').and_then(|(g, n)| {
+                Some((g.parse::<u64>().ok()?, n.parse::<usize>().ok()?))
+            });
+            let Some((generation, count)) = parsed else {
+                return Err("credential vault is corrupt (header)".into());
+            };
+            let mut json = String::new();
+            for i in 0..count {
+                // A missing chunk must NOT read as "empty vault": the
+                // next write would then overwrite the surviving secrets.
+                let part = self
+                    .backend
+                    .get(&chunk_account(generation, i))?
+                    .ok_or_else(|| "credential vault is corrupt (missing chunk)".to_string())?;
+                json.push_str(&part);
+            }
+            let map = serde_json::from_str(&json)
+                .map_err(|_| "credential vault is corrupt (chunked payload)".to_string())?;
+            return Ok((map, Layout::Chunked { generation, count }));
+        }
+        Err("credential vault is corrupt (unknown format)".into())
+    }
+
+    fn ensure_loaded(&mut self) -> Result<(), String> {
+        if self.state.is_none() {
+            self.state = Some(self.read()?);
+        }
+        Ok(())
+    }
+
+    /// Every stored secret. Loads from the credential store on first use.
+    pub fn load(&mut self) -> Result<BTreeMap<String, String>, String> {
+        self.ensure_loaded()?;
+        Ok(self.state.as_ref().map(|s| s.0.clone()).unwrap_or_default())
+    }
+
+    fn write(&mut self, map: BTreeMap<String, String>) -> Result<(), String> {
+        let old_layout = self.state.as_ref().map(|s| s.1).unwrap_or(Layout::Empty);
+        let new_layout = if map.is_empty() {
+            self.backend.delete(HEADER_ACCOUNT)?;
+            Layout::Empty
+        } else {
+            let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+            if utf16_len(&json) + 2 <= self.chunk_limit {
+                self.backend.set(HEADER_ACCOUNT, &format!("1|{json}"))?;
+                Layout::Inline
+            } else {
+                let generation = match old_layout {
+                    Layout::Chunked { generation, .. } => generation + 1,
+                    _ => 1,
+                };
+                let chunks = split_chunks(&json, self.chunk_limit);
+                for (i, chunk) in chunks.iter().enumerate() {
+                    self.backend.set(&chunk_account(generation, i), chunk)?;
+                }
+                self.backend.set(
+                    HEADER_ACCOUNT,
+                    &format!("2|{generation}|{}", chunks.len()),
+                )?;
+                Layout::Chunked {
+                    generation,
+                    count: chunks.len(),
+                }
+            }
+        };
+
+        // Confirm the store really holds what we just wrote before any
+        // caller deletes its own copy (the localStorage migration does).
+        let (stored, _) = self.read()?;
+        if stored != map {
+            return Err("credential store did not retain the written secrets".into());
+        }
+        self.state = Some((map, new_layout));
+
+        // The header no longer references the previous generation, so
+        // these are garbage — failure to remove them is not an error.
+        if let Layout::Chunked { generation, count } = old_layout {
+            if new_layout != old_layout {
+                for i in 0..count {
+                    let _ = self.backend.delete(&chunk_account(generation, i));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert or replace entries. All-or-nothing from the caller's view:
+    /// on error the previously stored vault is still intact.
+    pub fn put(&mut self, entries: HashMap<String, String>) -> Result<(), String> {
+        self.ensure_loaded()?;
+        let mut map = self.state.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let mut changed = false;
+        for (k, v) in entries {
+            if map.get(&k) != Some(&v) {
+                map.insert(k, v);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.write(map)
+    }
+
+    pub fn remove(&mut self, keys: &[String]) -> Result<(), String> {
+        self.ensure_loaded()?;
+        let mut map = self.state.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let before = map.len();
+        for k in keys {
+            map.remove(k);
+        }
+        if map.len() == before {
+            return Ok(());
+        }
+        self.write(map)
+    }
+}
+
+fn service_name() -> String {
+    if cfg!(debug_assertions) {
+        // Dev builds never share a vault with the installed app. The env
+        // override lets automated checks use a throwaway service name.
+        std::env::var("CLASSNOTEAI_SECRETS_SERVICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEBUG_SERVICE.to_string())
+    } else {
+        RELEASE_SERVICE.to_string()
+    }
+}
+
+fn make_backend() -> Box<dyn Backend> {
+    if cfg!(debug_assertions)
+        && std::env::var("CLASSNOTEAI_SECRETS_BACKEND").as_deref() == Ok("off")
+    {
+        return Box::new(DisabledBackend);
+    }
+    Box::new(KeyringBackend::new(service_name()))
+}
+
+impl Backend for Box<dyn Backend> {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        (**self).get(account)
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        (**self).set(account, value)
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        (**self).delete(account)
+    }
+}
+
+static VAULT: LazyLock<Mutex<Vault<Box<dyn Backend>>>> =
+    LazyLock::new(|| Mutex::new(Vault::new(make_backend(), CHUNK_LIMIT)));
+
+async fn with_vault<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Vault<Box<dyn Backend>>) -> Result<T, String> + Send + 'static,
+{
+    // Keychain calls can block on an OS permission prompt — keep them off
+    // the main thread and the async runtime's worker threads.
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut vault = VAULT.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut vault)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// All secrets, for the frontend's in-memory cache.
+#[tauri::command]
+pub async fn secure_store_load() -> Result<BTreeMap<String, String>, String> {
+    with_vault(|v| v.load()).await
+}
+
+/// Emitted (payload: the originating window's label) after every change
+/// so other windows — each has its own in-memory cache — can refresh.
+pub const CHANGED_EVENT: &str = "secure-store-changed";
+
+fn announce_change(window: &tauri::Window) {
+    use tauri::Emitter;
+    let _ = window.emit(CHANGED_EVENT, window.label());
+}
+
+#[tauri::command]
+pub async fn secure_store_put(
+    window: tauri::Window,
+    entries: HashMap<String, String>,
+) -> Result<(), String> {
+    with_vault(move |v| v.put(entries)).await?;
+    announce_change(&window);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn secure_store_remove(window: tauri::Window, keys: Vec<String>) -> Result<(), String> {
+    with_vault(move |v| v.remove(&keys)).await?;
+    announce_change(&window);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct MemState {
+        items: BTreeMap<String, String>,
+        /// Fail the Nth `set` call from now (1-based); 0 = never.
+        fail_set_at: usize,
+        sets: usize,
+        max_units: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct Mem(Arc<Mutex<MemState>>);
+
+    impl Mem {
+        fn limited(max_units: usize) -> Self {
+            let m = Mem::default();
+            m.0.lock().unwrap().max_units = max_units;
+            m
+        }
+        fn items(&self) -> BTreeMap<String, String> {
+            self.0.lock().unwrap().items.clone()
+        }
+    }
+
+    impl Backend for Mem {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().items.get(account).cloned())
+        }
+        fn set(&self, account: &str, value: &str) -> Result<(), String> {
+            let mut s = self.0.lock().unwrap();
+            s.sets += 1;
+            if s.fail_set_at != 0 && s.sets == s.fail_set_at {
+                return Err("injected failure".into());
+            }
+            if s.max_units != 0 && utf16_len(value) > s.max_units {
+                return Err("too long".into());
+            }
+            s.items.insert(account.to_string(), value.to_string());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.0.lock().unwrap().items.remove(account);
+            Ok(())
+        }
+    }
+
+    fn entries(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn put_load_remove_roundtrip_inline() {
+        let mem = Mem::default();
+        let mut v = Vault::new(mem.clone(), usize::MAX);
+        assert!(v.load().unwrap().is_empty());
+        v.put(entries(&[("llm.a.openai.apiKey", "test-key-not-real-123")]))
+            .unwrap();
+        assert_eq!(mem.items().len(), 1, "small vault is a single entry");
+
+        // A fresh process sees the same data.
+        let mut v2 = Vault::new(mem.clone(), usize::MAX);
+        assert_eq!(
+            v2.load().unwrap().get("llm.a.openai.apiKey").map(String::as_str),
+            Some("test-key-not-real-123")
+        );
+
+        v2.remove(&["llm.a.openai.apiKey".to_string()]).unwrap();
+        assert!(mem.items().is_empty(), "empty vault leaves no entry behind");
+    }
+
+    #[test]
+    fn large_values_are_chunked_under_the_entry_limit() {
+        // Mimics Windows: the backend rejects anything over 64 units.
+        let mem = Mem::limited(64);
+        let mut v = Vault::new(mem.clone(), 64);
+        let token = "x".repeat(500) + "🙂é";
+        v.put(entries(&[
+            ("llm.a.chatgpt-oauth.accessToken", token.as_str()),
+            ("llm.a.openai.apiKey", "k"),
+        ]))
+        .unwrap();
+        assert!(mem.items().len() > 2);
+        assert!(mem.items().values().all(|s| utf16_len(s) <= 64));
+
+        let mut v2 = Vault::new(mem.clone(), 64);
+        let loaded = v2.load().unwrap();
+        assert_eq!(loaded["llm.a.chatgpt-oauth.accessToken"], token);
+        assert_eq!(loaded["llm.a.openai.apiKey"], "k");
+    }
+
+    #[test]
+    fn rewrite_drops_previous_generation_chunks() {
+        let mem = Mem::limited(64);
+        let mut v = Vault::new(mem.clone(), 64);
+        v.put(entries(&[("a", &"1".repeat(300))])).unwrap();
+        let first = mem.items().len();
+        v.put(entries(&[("a", &"2".repeat(300))])).unwrap();
+        assert_eq!(mem.items().len(), first, "old chunks are cleaned up");
+        // Shrinking back to inline removes every chunk.
+        v.put(entries(&[("a", "s")])).unwrap();
+        assert_eq!(mem.items().len(), 1);
+        v.remove(&["a".to_string()]).unwrap();
+        assert!(mem.items().is_empty());
+    }
+
+    #[test]
+    fn failed_chunked_write_keeps_the_old_vault_readable() {
+        let mem = Mem::limited(64);
+        let mut v = Vault::new(mem.clone(), 64);
+        v.put(entries(&[("keep", &"k".repeat(200))])).unwrap();
+
+        // Fail in the middle of writing the next generation's chunks.
+        {
+            let mut s = mem.0.lock().unwrap();
+            s.fail_set_at = s.sets + 2;
+        }
+        let err = v.put(entries(&[("new", &"n".repeat(200))]));
+        assert!(err.is_err());
+
+        // Both this instance and a fresh one still see the old data.
+        assert_eq!(v.load().unwrap()["keep"], "k".repeat(200));
+        assert!(!v.load().unwrap().contains_key("new"));
+        let mut fresh = Vault::new(mem.clone(), 64);
+        let loaded = fresh.load().unwrap();
+        assert_eq!(loaded["keep"], "k".repeat(200));
+        assert!(!loaded.contains_key("new"));
+
+        // And a retry succeeds.
+        v.put(entries(&[("new", &"n".repeat(200))])).unwrap();
+        let mut fresh = Vault::new(mem.clone(), 64);
+        assert_eq!(fresh.load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn missing_chunk_is_an_error_not_an_empty_vault() {
+        let mem = Mem::limited(64);
+        let mut v = Vault::new(mem.clone(), 64);
+        v.put(entries(&[("a", &"1".repeat(300))])).unwrap();
+        mem.0.lock().unwrap().items.remove("vault.1.1");
+
+        let mut fresh = Vault::new(mem.clone(), 64);
+        assert!(fresh.load().is_err());
+        assert!(
+            fresh.put(entries(&[("b", "2")])).is_err(),
+            "must not overwrite a vault it could not read"
+        );
+    }
+
+    #[test]
+    fn unreadable_store_reports_an_error() {
+        struct Broken;
+        impl Backend for Broken {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                Err("no keyring".into())
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("no keyring".into())
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Err("no keyring".into())
+            }
+        }
+        let mut v = Vault::new(Broken, usize::MAX);
+        assert!(v.load().is_err());
+        assert!(v.put(entries(&[("a", "b")])).is_err());
+        assert!(v.remove(&["a".to_string()]).is_err());
+    }
+
+    #[test]
+    fn store_that_silently_drops_writes_is_detected() {
+        struct Dropping;
+        impl Backend for Dropping {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut v = Vault::new(Dropping, usize::MAX);
+        assert!(v.put(entries(&[("a", "b")])).is_err());
+    }
+
+    /// Talks to the REAL OS credential store under a throwaway service
+    /// name and removes everything it created. Not part of the default
+    /// run (CI keychains may be locked / absent):
+    ///
+    ///   cargo test --lib secrets::tests::real_credential_store -- --ignored --nocapture
+    #[test]
+    #[ignore = "touches the real OS credential store"]
+    fn real_credential_store_roundtrip() {
+        let service = format!("com.classnoteai.secrets.selftest-{}", std::process::id());
+        let fake = "test-key-not-real-123";
+        // Longer than Windows' 1280-UTF-16-unit blob limit, like an OAuth JWT.
+        let long_token = format!("test-token-not-real-{}", "t".repeat(5000));
+
+        let mut v = Vault::new(KeyringBackend::new(&service), CHUNK_LIMIT);
+        assert!(v.load().expect("credential store readable").is_empty());
+        v.put(entries(&[
+            ("llm.selftest.openai.apiKey", fake),
+            ("llm.selftest.chatgpt-oauth.accessToken", &long_token),
+        ]))
+        .expect("write to credential store");
+
+        // A second instance = a fresh app launch.
+        let mut again = Vault::new(KeyringBackend::new(&service), CHUNK_LIMIT);
+        let loaded = again.load().expect("read back");
+        assert_eq!(loaded["llm.selftest.openai.apiKey"], fake);
+        assert_eq!(loaded["llm.selftest.chatgpt-oauth.accessToken"], long_token);
+
+        again
+            .remove(&["llm.selftest.chatgpt-oauth.accessToken".to_string()])
+            .expect("delete one");
+        again
+            .remove(&["llm.selftest.openai.apiKey".to_string()])
+            .expect("delete last");
+
+        // Nothing left behind under the throwaway service.
+        let backend = KeyringBackend::new(&service);
+        assert_eq!(backend.get(HEADER_ACCOUNT).unwrap(), None);
+        for generation in 1..4 {
+            for i in 0..8 {
+                assert_eq!(backend.get(&chunk_account(generation, i)).unwrap(), None);
+            }
+        }
+        println!("real credential store roundtrip ok (service {service}, chunk limit {CHUNK_LIMIT})");
+    }
+
+    #[test]
+    fn split_chunks_respects_utf16_width() {
+        let parts = split_chunks("a🙂b🙂c", 3);
+        assert_eq!(parts.concat(), "a🙂b🙂c");
+        assert!(parts.iter().all(|p| utf16_len(p) <= 3));
+    }
+}

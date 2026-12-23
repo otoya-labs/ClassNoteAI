@@ -133,6 +133,10 @@ dirs = "5"
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 tauri-plugin-http = "2"
 tauri-plugin-process = "2"
+# OS credential store for LLM API keys + OAuth tokens — see src/secrets.rs.
+# keyring-core is the API; the platform stores are target-specific deps
+# below (macOS Keychain, Windows Credential Manager).
+keyring-core = "1.1"
 # Stay on `load-dynamic`: tried `download-binaries` on 2026-04-25
 # (now that ct2rs / sentencepiece-sys are gone) but tokenizers'
 # transitive `esaxx-rs` is built with /MT (static CRT) while ort's
@@ -190,8 +194,10 @@ tempfile = "3.8"
 candle-core = { version = "0.9", optional = true, features = ["metal"] }
 candle-nn = { version = "0.9", optional = true, features = ["metal"] }
 candle-transformers = { version = "0.9", optional = true, features = ["metal"] }
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
 # Win32 LibraryLoader APIs (`AddDllDirectory`, `SetDefaultDllDirectories`).
 # Used by `utils::onnx::init_onnx` to make Windows' transitive-dep search
 # look in the bundled-DLL directory FIRST, before the legacy
