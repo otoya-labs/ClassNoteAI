@@ -171,6 +171,23 @@
     text-overflow: ellipsis;
 }
 
+/* 逐字稿命中的那一句 */
+.rowSnippet {
+    font-size: 11px;
+    color: var(--h18-text-mid);
+    margin-top: 3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.snippetTime {
+    font-family: var(--h18-font-mono);
+    font-size: 10px;
+    color: var(--h18-accent);
+    margin-right: 6px;
+}
+
 .rowRight {
     display: flex;
     align-items: center;

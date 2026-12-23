@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { FileText, BookOpen } from 'lucide-react';
 import type { AppSettings, Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
@@ -365,6 +365,7 @@ export default function H18RecordingPage({
                     follow={followMode}
                     mode={settings?.subtitle?.display_mode ?? 'both'}
                     fontSize={settings?.subtitle?.font_size}
+                    translation={settings?.translation}
                 />
             </div>
 
@@ -563,9 +564,52 @@ interface SubPaneProps {
     follow: boolean;
     mode: AppSettings['subtitle']['display_mode'];
     fontSize?: number;
+    translation?: AppSettings['translation'];
 }
 
-function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
+/**
+ * 自動翻譯開著、用的是預設的本機 TranslateGemma，但模型沒下載、服務也沒在跑
+ * → 字幕只會出英文。翻譯管線把這當成「可選功能沒裝」默默略過，使用者不會
+ * 知道原因，所以在字幕列上提示一次並帶去設定頁。
+ */
+function useLocalTranslationMissing(
+    translation: AppSettings['translation'],
+    status: string,
+): boolean {
+    const [missing, setMissing] = useState(false);
+    const enabled = translation?.enabled !== false;
+    const provider = translation?.provider ?? 'gemma';
+    const customEndpoint = Boolean(translation?.gemma_endpoint?.trim());
+    useEffect(() => {
+        if (!enabled || provider !== 'gemma' || customEndpoint) {
+            setMissing(false);
+            return;
+        }
+        let cancelled = false;
+        void invoke<{ model_present: boolean; sidecar_running: boolean }>('get_gemma_status')
+            .then((st) => {
+                if (!cancelled) setMissing(st?.model_present === false && st.sidecar_running === false);
+            })
+            .catch(() => {
+                if (!cancelled) setMissing(false);
+            });
+        return () => { cancelled = true; };
+        // status：開始／結束錄音時重查一次，剛下載完回來就會消失。
+    }, [enabled, provider, customEndpoint, status]);
+    return missing;
+}
+
+function SubPane({ session: liveSession, focus, follow, mode, fontSize, translation }: SubPaneProps) {
+    // 結束錄音時服務會清空共用的字幕清單，之後遲到的辨識結果還會冒出半句
+    // 「即時轉錄」。儲存完成的卡片還蓋在這一頁上時，背景不該變成「0 句」加
+    // 一句殘字，所以結束後改顯示停止前最後看到的那份字幕。
+    const lastSegmentsRef = useRef(liveSession.segments);
+    const ended = liveSession.status === 'stopping' || liveSession.status === 'stopped';
+    if (!ended || liveSession.segments.length > 0) lastSegmentsRef.current = liveSession.segments;
+    const session = ended && liveSession.segments.length === 0
+        ? { ...liveSession, segments: lastSegmentsRef.current, currentText: '' }
+        : liveSession;
+    const translationMissing = useLocalTranslationMissing(translation, liveSession.status);
     const last = session.segments[session.segments.length - 1];
     // Translation updates can also republish the last committed source
     // as the interim transcript. Show it only once, in the selected mode.
@@ -586,6 +630,18 @@ function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
                 <span className={s.subHeadEyebrow}>
                     即時字幕
                 </span>
+                {translationMissing && (
+                    <button
+                        type="button"
+                        className={s.subHeadHint}
+                        title="自動翻譯已開啟，但這台電腦還沒有翻譯模型，所以字幕只會有英文。"
+                        onClick={() => window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
+                            detail: { target: { kind: 'profile', tab: 'translate' } },
+                        }))}
+                    >
+                        翻譯模型未安裝 · 前往設定
+                    </button>
+                )}
                 <span className={s.subHeadCount}>{session.segments.length} 句</span>
             </div>
             <div

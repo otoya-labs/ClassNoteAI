@@ -19,12 +19,35 @@ installConsoleRedaction();
 // macOS show a password prompt and the call blocks until it is answered.
 void initKeyStore();
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <BrowserRouter>
-      <AuthProvider>
-        <App />
-      </AuthProvider>
-    </BrowserRouter>
-  </React.StrictMode>,
-);
+function render() {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <BrowserRouter>
+        <AuthProvider>
+          <App />
+        </AuthProvider>
+      </BrowserRouter>
+    </React.StrictMode>,
+  );
+}
+
+// 開發用：VITE_CNAI_DEV_AUDIO_FILE 有設時，錄音來源改成音檔（不開實體
+// 麥克風）。只在 vite dev 生效；正式版建置時這段和 ./dev/audioFileSource
+// 整個被移除。先裝好再 render，確保沒有任何元件搶先碰到真的麥克風。
+const devAudioFile = import.meta.env.DEV
+  ? (import.meta.env.VITE_CNAI_DEV_AUDIO_FILE as string | undefined)
+  : undefined;
+
+if (import.meta.env.DEV && devAudioFile) {
+  import("./dev/audioFileSource")
+    .then((m) =>
+      m.installDevAudioFileSource(
+        devAudioFile,
+        import.meta.env.VITE_CNAI_DEV_AUDIO_LOOP !== "0",
+      ),
+    )
+    .catch((error) => console.error("[DevAudioFileSource] 安裝失敗:", error))
+    .finally(render);
+} else {
+  render();
+}

@@ -70,7 +70,7 @@ export type AgentUiState = {
 
 type AgentUiAction = {
   actionId: string;
-  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for';
+  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for' | 'query';
   target?: string;
   selector?: string;
   text?: string;
@@ -80,13 +80,25 @@ type AgentUiAction = {
   timeoutMs?: number;
 };
 
+type AgentUiQueryMatch = {
+  tag: string;
+  className: string;
+  text: string;
+  html: string;
+  visible: boolean;
+  bounds: { x: number; y: number; width: number; height: number };
+};
+
 type AgentActionResult = {
   status: 'ok' | 'failed' | 'timeout';
   message?: string;
   state?: AgentUiState;
+  matches?: AgentUiQueryMatch[];
+  matchCount?: number;
 };
 
 const autoIds = new WeakMap<Element, string>();
+let autoIdSeq = 0;
 
 export function collectAgentUiState(doc: Document = document): AgentUiState {
   const elements = Array.from(doc.querySelectorAll(INTERACTIVE_SELECTOR))
@@ -139,6 +151,10 @@ export async function performAgentUiAction(action: AgentUiAction, doc: Document 
 
     if (action.kind === 'wait-for') {
       return waitForAction(action, doc);
+    }
+
+    if (action.kind === 'query') {
+      return queryAction(action, doc);
     }
 
     if (action.kind === 'key') {
@@ -282,7 +298,14 @@ function getAgentId(element: Element, index: number): string {
     || element.textContent
     || '',
   ).slice(0, 32).replace(/[^a-z0-9]+/giu, '-').replace(/^-|-$/gu, '').toLowerCase();
-  const id = `auto:${tag}:${index}${label ? `:${label}` : ''}`;
+  // Number from a counter, not from the element's position in this snapshot:
+  // ids are remembered per element, so a button that appears later could be
+  // handed a position another live element already owns. Two different
+  // buttons then shared one id and `ui click --target` hit the wrong one
+  // (labels are stripped to ASCII, so Chinese-labelled buttons collide often).
+  void index;
+  autoIdSeq += 1;
+  const id = `auto:${tag}:${autoIdSeq}${label ? `:${label}` : ''}`;
   autoIds.set(element, id);
   element.setAttribute('data-agent-auto-id', id);
   return id;
@@ -386,4 +409,42 @@ function cssEscape(value: string): string {
     return CSS.escape(value);
   }
   return value.replace(/["\\]/gu, '\\$&');
+}
+
+const QUERY_MATCH_LIMIT = 40;
+const QUERY_TEXT_LIMIT = 4000;
+const QUERY_HTML_LIMIT = 1500;
+
+/**
+ * Read-only DOM query for agents: returns text / markup of every element
+ * matching a CSS selector, so non-interactive content (subtitles, notes,
+ * status text, CSS classes) can be asserted without a screenshot.
+ */
+function queryAction(action: AgentUiAction, doc: Document): AgentActionResult {
+  if (!action.selector) {
+    return failed('query requires --selector');
+  }
+  let nodes: Element[];
+  try {
+    nodes = Array.from(doc.querySelectorAll(action.selector));
+  } catch {
+    return failed(`invalid selector: ${action.selector}`);
+  }
+  const matches = nodes.slice(0, QUERY_MATCH_LIMIT).map((node) => {
+    const rect = node.getBoundingClientRect();
+    return {
+      tag: node.tagName.toLowerCase(),
+      className: typeof node.className === 'string' ? node.className : '',
+      text: normalizeText((node as HTMLElement).innerText || node.textContent || '').slice(0, QUERY_TEXT_LIMIT),
+      html: node.outerHTML.slice(0, QUERY_HTML_LIMIT),
+      visible: node instanceof HTMLElement ? isVisible(node) : rect.width > 0 && rect.height > 0,
+      bounds: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  });
+  return { status: 'ok', matches, matchCount: nodes.length };
 }

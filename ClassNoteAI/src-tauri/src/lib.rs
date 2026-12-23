@@ -24,6 +24,7 @@ pub mod paths;
 // 統一下載管理模塊
 pub mod diagnostics;
 pub mod agent_bridge;
+mod agent_bridge_capture;
 pub mod downloads;
 // 同步模塊
 // Localhost OAuth callback listener (for ChatGPT OAuth sign-in)

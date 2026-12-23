@@ -881,7 +881,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 );
             } else {
                 toast.success(
-                    '✓ 錄音已儲存',
+                    '錄音已儲存',
                     '字幕已儲存，可在任務清單查看背景處理進度。',
                 );
             }

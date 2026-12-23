@@ -264,6 +264,18 @@ export const videoImportService = {
             await persistNow('saving', '保存字幕...', true);
             await persistChain;
 
+            // 匯入的課堂也要記下長度，不然課程頁的清單只會顯示「—」，
+            // 「已錄」的總時數也不會算到它。
+            const durationSec = Math.round(pcm.duration_sec);
+            if (durationSec > 0) {
+                const latest = await storageService.getLecture(lectureId).catch(() => null);
+                if (latest && !(latest.duration > 0)) {
+                    await storageService
+                        .saveLecture({ ...latest, duration: durationSec, updated_at: new Date().toISOString() })
+                        .catch((err) => console.warn('[videoImport] save duration failed:', err));
+                }
+            }
+
             report({
                 stage: 'done',
                 message: audioOnly ? '錄音檔匯入完成' : '影片匯入完成',

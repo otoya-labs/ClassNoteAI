@@ -94,11 +94,13 @@ Usage:
   node scripts/cnai-agent.mjs workflow summarize --json [--lecture-id ID|--content TEXT] [--language zh|en] [--write-note] [--dry-run]
   node scripts/cnai-agent.mjs ui snapshot [--json]
   node scripts/cnai-agent.mjs ui tree [--json]
+  node scripts/cnai-agent.mjs ui screenshot --output PATH [--json]
   node scripts/cnai-agent.mjs ui click --target ID [--json]
   node scripts/cnai-agent.mjs ui type --target ID --text TEXT [--clear] [--json]
   node scripts/cnai-agent.mjs ui key --key KEY [--json]
   node scripts/cnai-agent.mjs ui navigate --path PATH [--json]
   node scripts/cnai-agent.mjs ui wait-for [--target ID|--selector CSS|--text TEXT] [--timeout-ms N] [--json]
+  node scripts/cnai-agent.mjs ui query --selector CSS [--json]
   node scripts/cnai-agent.mjs call raw <command> [--json]
   node scripts/cnai-agent.mjs smoke [--profile quick|frontend|release|app-bridge] [--json|--ndjson] [--dry-run] [--launch-app] [--keep-app] [--timeout-ms N] [--ui-flow --isolated-home DIR]
 
@@ -116,11 +118,13 @@ Commands:
   workflow list   Print known workflow command contracts.
   ui snapshot     Ask the app bridge for a visual snapshot.
   ui tree         Ask the app bridge for a semantic UI tree.
+  ui screenshot   Save a PNG of the app webview (macOS; no screen-recording permission needed).
   ui click        Click a renderer UI element by stable id or selector.
   ui type         Type text into an input/textarea/contenteditable target.
   ui key          Send a keyboard event to the focused element.
   ui navigate     Push a renderer route/path.
   ui wait-for     Wait until text or a target appears in the renderer UI.
+  ui query        Read text and markup of elements matching a CSS selector.
   call raw        Ask the bridge to invoke a raw app command.
   smoke           Run a deterministic local smoke profile for agents/CI.
 
@@ -1661,7 +1665,19 @@ async function handleUiCommand(options) {
     return code;
   }
 
-  if (!['click', 'type', 'key', 'navigate', 'wait-for'].includes(subcommand)) {
+  if (subcommand === 'screenshot') {
+    if (!options.output) {
+      throw new UsageError('ui screenshot requires --output PATH');
+    }
+    const { code, payload } = await requestBridgeJson('ui_screenshot', options, '/v1/ui/screenshot', {
+      method: 'POST',
+      body: { path: resolve(options.output) },
+    });
+    printPayload(payload, options.format);
+    return code;
+  }
+
+  if (!['click', 'type', 'key', 'navigate', 'wait-for', 'query'].includes(subcommand)) {
     throw new UsageError(`Unknown ui command: ${subcommand ?? ''}`);
   }
 
@@ -1708,6 +1724,13 @@ function uiActionBody(subcommand, options) {
       throw new UsageError('ui key requires --key');
     }
     return { key: options.key ?? options.text };
+  }
+
+  if (subcommand === 'query') {
+    if (!options.selector) {
+      throw new UsageError('ui query requires --selector');
+    }
+    return { selector: options.selector };
   }
 
   if (subcommand === 'navigate') {
