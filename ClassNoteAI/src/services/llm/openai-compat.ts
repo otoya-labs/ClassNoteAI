@@ -7,7 +7,7 @@
  * helpers for the wire-level work.
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from '../httpClient';
 import { parseSSE } from './sse';
 import { LLMError, LLMErrorKind, LLMMessage, LLMRequest, LLMResponse, LLMStreamChunk } from './types';
 
@@ -104,7 +104,7 @@ export async function completeOpenAICompatible(
   let body = buildBody(request, false);
   if (config.transformBody) body = config.transformBody(body, request);
 
-  const res = await fetch(config.endpoint, {
+  const res = await httpFetch(config.endpoint, {
     method: 'POST',
     headers: config.headers,
     maxRedirections: config.maxRedirections,
@@ -141,7 +141,7 @@ export async function* streamOpenAICompatible(
   let body = buildBody(request, true);
   if (config.transformBody) body = config.transformBody(body, request);
 
-  const res = await fetch(config.endpoint, {
+  const res = await httpFetch(config.endpoint, {
     method: 'POST',
     headers: config.headers,
     maxRedirections: config.maxRedirections,
@@ -202,7 +202,7 @@ export async function smokeTestOpenAICompatible(
       });
     }
 
-    const res = await fetch(config.endpoint, {
+    const res = await httpFetch(config.endpoint, {
       method: 'POST',
       headers: config.headers,
       maxRedirections: config.maxRedirections,

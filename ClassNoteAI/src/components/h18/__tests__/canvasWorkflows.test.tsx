@@ -91,7 +91,8 @@ it('rejects login pages and keeps private feed URLs out of errors', async () => 
         await expect(fetcher(url)).rejects.toThrow('無法辨識');
         vi.mocked(http).mockResolvedValueOnce(new Response('', { status: 403 }));
         await expect(fetcher(url)).rejects.toThrow(/^Canvas feed HTTP 403$/);
-        vi.mocked(http).mockRejectedValueOnce(new Error(url));
+        // Every attempt of the retried GET fails.
+        for (let i = 0; i < 3; i++) vi.mocked(http).mockRejectedValueOnce(new Error(url));
         await expect(fetcher(url)).rejects.toThrow(/^無法連線至 Canvas/);
     }
 });

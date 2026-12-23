@@ -737,7 +737,8 @@
     cursor: pointer;
     transition: border-color var(--h18-duration-fast) var(--h18-ease-out);
 }
-.fileDrop:hover:not(:disabled) {
+.fileDrop:hover:not(:disabled),
+.fileDropActive {
     border-color: var(--h18-accent);
     color: var(--h18-text);
 }

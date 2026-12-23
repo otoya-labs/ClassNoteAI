@@ -10,7 +10,7 @@
  * instead of shipping a stale hardcoded list.
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from '../../httpClient';
 import { keyStore } from '../keyStore';
 import {
   completeOpenAICompatible,
@@ -157,7 +157,7 @@ export class GitHubModelsProvider implements LLMProvider {
     if (!pat) return { ok: false, message: 'No PAT saved.' };
 
     try {
-      const res = await fetch(CATALOG_ENDPOINT, {
+      const res = await httpFetch(CATALOG_ENDPOINT, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${pat}`,
@@ -199,7 +199,7 @@ export class GitHubModelsProvider implements LLMProvider {
     if (!pat) return FALLBACK_MODELS;
 
     try {
-      const res = await fetch(CATALOG_ENDPOINT, {
+      const res = await httpFetch(CATALOG_ENDPOINT, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${pat}`,

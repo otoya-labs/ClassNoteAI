@@ -94,7 +94,7 @@ export function htmlToText(html: string, options: HtmlToTextOptions = {}): strin
             }
         }
     };
-    walk(root);
+    if (root) walk(root);
     return out;
 }
 
