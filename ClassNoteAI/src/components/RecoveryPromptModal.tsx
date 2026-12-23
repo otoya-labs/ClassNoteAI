@@ -50,12 +50,16 @@ export default function RecoveryPromptModal({
             // 還原完對話框就關了，使用者要知道還原到哪一堂、去哪裡聽。
             window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
             const seconds = Math.round(session.durationSeconds);
-            toastService.success(
-                '錄音已還原',
-                `「${session.lecture.title || '未命名課堂'}」的 ${
+            // Stays up long enough to read and click: it is the only pointer to
+            // where the recording went once the dialog has closed.
+            toastService.show({
+                type: 'success',
+                message: '錄音已還原',
+                detail: `「${session.lecture.title || '未命名課堂'}」的 ${
                     seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
                 }錄音可以回放了。`,
-                {
+                durationMs: 15_000,
+                action: {
                     label: '開啟課堂',
                     navRequest: {
                         kind: 'lecture',
@@ -63,7 +67,7 @@ export default function RecoveryPromptModal({
                         lectureId: session.lectureId,
                     },
                 },
-            );
+            });
             if (sessions.length === 1) onAllResolved();
         } catch (err) {
             setActionState(session.lectureId, {
