@@ -390,6 +390,95 @@ describe('字幕落後偵測（getBacklogSec）', () => {
   });
 });
 
+describe('長時間錄音：定期換解碼器，累積全文不會無限變長', () => {
+  const sentence = (i: number) =>
+    `Sentence number ${i} explains one more idea about operating systems in plain words.`;
+
+  function wire() {
+    const starts: string[] = [];
+    const ends: string[] = [];
+    vi.spyOn(translationPipeline, 'enqueue').mockImplementation(() => {});
+    invoke.mockImplementation(async (cmd: string, args?: { sessionId: string }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_start_session') starts.push(args!.sessionId);
+      if (cmd === 'asr_end_session') {
+        ends.push(args!.sessionId);
+        return '';
+      }
+      return null;
+    });
+    return { starts, ends };
+  }
+
+  it('全文超過上限且剛好講完一句時，收掉舊解碼器；下一塊聲音開新的，時間接續', async () => {
+    const { starts, ends } = wire();
+    await asrPipeline.start();
+    const first = starts[0];
+
+    // 模擬連續講課：每句約 80 字，累積到超過 6000 字。
+    let transcript = '';
+    let pushed = 0;
+    for (let i = 1; i <= 90; i += 1) {
+      await asrPipeline.pushAudio(new Int16Array(16000 * 5));
+      pushed += 5;
+      transcript = [transcript, sentence(i)].filter(Boolean).join(' ');
+      fireAsrText({ session_id: first, transcript, delta: sentence(i), audio_end_sec: pushed });
+      if (ends.length) break;
+      await Promise.resolve();
+    }
+    await vi.waitFor(() => expect(ends).toEqual([first]));
+    expect(transcript.length).toBeGreaterThanOrEqual(6000);
+    expect(transcript.length).toBeLessThan(6200);
+    // 舊解碼器收掉的那一刻，已錄音訊的長度（收尾時會發一個空的即時字幕）。
+    const cleared = captured.filter(e => e.kind === 'partial_text' && e.text === '').pop();
+    const switchedAt = cleared && cleared.kind === 'partial_text' ? cleared.audioEndSec : -1;
+    expect(switchedAt).toBeGreaterThan(0);
+    expect(switchedAt).toBeLessThanOrEqual(pushed);
+
+    // 舊解碼器遲到的事件不再處理。
+    const before = captured.filter(e => e.kind === 'sentence_committed').length;
+    fireAsrText({ session_id: first, transcript: transcript + ' Late text.', delta: 'Late text.', audio_end_sec: pushed });
+    expect(captured.filter(e => e.kind === 'sentence_committed')).toHaveLength(before);
+
+    // 下一塊聲音：開新的解碼器，新段的時鐘從 0 起算，但字幕時間接在已錄音訊後面。
+    await asrPipeline.pushAudio(new Int16Array(16000 * 5));
+    expect(starts).toHaveLength(2);
+    expect(ends).toHaveLength(1);
+    const second = starts[1];
+    expect(second).not.toBe(first);
+    fireAsrText({
+      session_id: second,
+      transcript: 'After the switch the lecture simply continues with a new idea.',
+      delta: 'After the switch the lecture simply continues with a new idea.',
+      audio_end_sec: 5,
+    });
+    const committed = captured.filter(e => e.kind === 'sentence_committed');
+    const last = committed[committed.length - 1];
+    expect(last).toMatchObject({ textEn: 'After the switch the lecture simply continues with a new idea.' });
+    if (last.kind === 'sentence_committed') {
+      expect(last.audioStartSec).toBe(switchedAt);
+      expect(last.audioEndSec).toBe(switchedAt + 5);
+    }
+    // 整堂課仍是同一個字幕串流。
+    expect(captured.filter(e => e.kind === 'session_started')).toHaveLength(1);
+    expect(captured.filter(e => e.kind === 'session_ended')).toHaveLength(0);
+  });
+
+  it('短的錄音不會換解碼器', async () => {
+    const { starts, ends } = wire();
+    await asrPipeline.start();
+    let transcript = '';
+    for (let i = 1; i <= 20; i += 1) {
+      await asrPipeline.pushAudio(new Int16Array(16000 * 5));
+      transcript = [transcript, sentence(i)].filter(Boolean).join(' ');
+      fireAsrText({ session_id: starts[0], transcript, delta: sentence(i), audio_end_sec: i * 5 });
+    }
+    await Promise.resolve();
+    expect(ends).toHaveLength(0);
+    expect(starts).toHaveLength(1);
+  });
+});
+
 describe('asrPipeline.stop — tail-loss regression (#R1)', () => {
   it('keeps the asr-text listener attached across asr_end_session so tail deltas reach the stream', async () => {
     // Wire invoke so that asr_end_session FIRES tail asr-text events
