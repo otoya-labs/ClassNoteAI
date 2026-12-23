@@ -40,6 +40,7 @@ export type ToastNavTarget =
   | { kind: 'home' }
   | { kind: 'profile'; tab?: ProfileTabId }
   | { kind: 'course'; courseId: string }
+  | { kind: 'lecture'; courseId: string; lectureId: string }
   | { kind: 'course-edit'; courseId: string };
 
 /** Keep in sync with ProfilePage.ProfileTab. Strings only here to avoid

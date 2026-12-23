@@ -203,7 +203,9 @@
 
 /* ─── Requirements list ─────────────────────────────────── */
 .requirements-list {
-    max-height: 320px;
+    /* five rows (two checks + three models) without clipping the last one;
+       the card itself scrolls on short windows */
+    max-height: 360px;
     overflow-y: auto;
     margin-bottom: 18px;
 }
@@ -322,6 +324,12 @@
     width: 14px;
     height: 14px;
     accent-color: var(--h18-accent);
+}
+
+.setup-hardware-note {
+    margin: 4px 0 10px;
+    font-size: 12px;
+    color: var(--h18-text-dim);
 }
 
 /* ─── Form controls (language select, consent checkbox) ─── */

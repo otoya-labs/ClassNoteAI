@@ -109,6 +109,28 @@ const STOP_FINALIZE_STEP_TIMEOUT_MS = 10_000;
 // A stalled IPC must still leave the user with a warning and an exit path.
 const SAVE_TIMEOUT_MS = 120_000;
 
+/** How long 「開始錄音」 waits for the transcription engine before giving up. */
+export const START_ENGINE_TIMEOUT_MS = 30_000;
+
+async function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    reject(new Error(
+                        `轉錄引擎 ${START_ENGINE_TIMEOUT_MS / 1000} 秒內沒有回應，沒有開始錄音。` +
+                            '請重新啟動 ClassNoteAI 再試；若仍然發生，到「個人頁 → 本地轉錄」確認模型已安裝。',
+                    ));
+                }, START_ENGINE_TIMEOUT_MS);
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
 async function withStopTimeout<T>(
     promise: Promise<T>,
     label: string,
@@ -304,7 +326,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             } catch {
                 /* fields may not exist in test stubs; tolerate */
             }
-            await transcriptionService.start();
+            // The transcription engine is native; if it never answers (model
+            // failed to load, runtime missing) the page used to sit on
+            // 「準備錄音中…」 forever. Give up with an explanation instead.
+            await withStartTimeout(transcriptionService.start());
 
             // Bring up the recorder. Lazy-construct so test runs that
             // never call start() don't pay the AudioContext cost.
@@ -404,7 +429,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 /* swallow */
             }
             try {
-                await transcriptionService.stop();
+                // Bounded: if the engine is the thing that hung, its stop()
+                // may never answer either, and the error must still surface.
+                await withStopTimeout(transcriptionService.stop(), 'transcription stop after failed start', 3_000);
             } catch {
                 /* swallow */
             }

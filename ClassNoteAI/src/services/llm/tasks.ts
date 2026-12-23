@@ -9,6 +9,13 @@
  */
 
 import { HttpError } from '../httpClient';
+import {
+  fieldsToTraditionalChinese,
+  settledLength,
+  streamToTraditionalChinese,
+  toTraditionalChinese,
+  wantsTraditionalChinese,
+} from './traditionalChinese';
 import { resolveActiveProvider } from './registry';
 import { readPreferredProviderId } from './providerState';
 import type { LLMMessage } from './types';
@@ -417,7 +424,7 @@ export interface SummarizeStreamEvent {
  * a 90-minute class — the existing single-shot `summarize()` did
  * exactly that.
  */
-export async function* summarizeStream(
+async function* summarizeStreamRaw(
   params: SummarizeParams,
 ): AsyncGenerator<SummarizeStreamEvent, void, void> {
   // Cancel-before-start: if the caller already aborted (e.g. user
@@ -854,7 +861,7 @@ function parseSegmenterOutput(raw: string, durationSec: number): Section[] {
     const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
     if (!Number.isFinite(ts) || !title) continue;
     out.push({
-      title: title.slice(0, 30),
+      title: clampSectionTitle(title),
       content: summary.slice(0, 500),
       // cp75.23 — `durationSec || ts` short-circuits when durationSec === 0
       // (recovered lecture, mock test): the formula collapses to
@@ -887,7 +894,7 @@ function parseSegmenterOutput(raw: string, durationSec: number): Section[] {
  *  Throws on outright failure (auth / persistent transient / parse
  *  error after retries) — caller should fall back to extracting
  *  `## heading` lines from the summary markdown. */
-export async function segmentSections(params: SegmentSectionsParams): Promise<Section[]> {
+async function segmentSectionsRaw(params: SegmentSectionsParams): Promise<Section[]> {
   throwIfAborted(params.signal);
   if (!params.transcript.trim()) return [];
 
@@ -1086,7 +1093,7 @@ function parseQAOutput(raw: string): QARecord[] {
  *  single high-tier LLM call. Returns [] on empty input or on a model
  *  output we can't salvage; throws only on persistent transient failures
  *  or fatal auth errors (caller's `.catch()` should fall back to []). */
-export async function generateQA(params: GenerateQAParams): Promise<QARecord[]> {
+async function generateQARaw(params: GenerateQAParams): Promise<QARecord[]> {
   throwIfAborted(params.signal);
   if (!params.transcript.trim()) return [];
 
@@ -1281,7 +1288,7 @@ function parseActionItemsOutput(raw: string, durationSec: number): ActionItem[] 
  *  Returns [] on empty input or unparseable model output (graceful
  *  degradation — like generateQA, action items are value-add and must
  *  not crash the background pipeline). */
-export async function extractActionItems(
+async function extractActionItemsRaw(
   params: ExtractActionItemsParams,
 ): Promise<ActionItem[]> {
   throwIfAborted(params.signal);
@@ -1630,7 +1637,7 @@ function normaliseSyllabus(s: SyllabusInfo, existing?: SyllabusInfo): SyllabusIn
   return out;
 }
 
-export async function chat(
+async function chatRaw(
   messages: LLMMessage[],
   options: { signal?: AbortSignal } = {},
 ): Promise<string> {
@@ -1795,7 +1802,7 @@ export async function refineTranscripts(batch: RoughSegment[]): Promise<FineRefi
  *   `chatStream`. The AI 助教 chat panel should do the same on
  *   navigation-away.
  */
-export async function* chatStream(
+async function* chatStreamRaw(
   messages: LLMMessage[],
   options: { signal?: AbortSignal } = {},
 ): AsyncGenerator<string, void, void> {
@@ -1824,4 +1831,109 @@ export async function* chatStream(
   if (!hasText) {
     throw new LLMError('模型未回傳回答，請重試或檢查模型設定。', 'provider', provider!.descriptor.id);
   }
+}
+
+/** Longest chapter title kept as-is. The prompt asks for ≤ 15 characters /
+ *  words; English titles routinely run to 35–50 letters, so the old hard
+ *  cut at 30 chopped them mid-word ("Introduction to Gradient Desce"). */
+const SECTION_TITLE_MAX = 60;
+
+/**
+ * Keep a model-written chapter title whole when it is reasonably short.
+ * An over-long one is cut at the last word boundary (or at the limit for
+ * text without spaces, e.g. Chinese) and marked with an ellipsis, so the
+ * reader can tell it was shortened instead of seeing half a word.
+ */
+export function clampSectionTitle(raw: string): string {
+  const title = raw.replace(/\s+/g, ' ').trim();
+  if (title.length <= SECTION_TITLE_MAX) return title;
+  const head = title.slice(0, SECTION_TITLE_MAX);
+  const lastSpace = head.lastIndexOf(' ');
+  const cut = lastSpace >= SECTION_TITLE_MAX / 2 ? head.slice(0, lastSpace) : head;
+  return `${cut.replace(/[\s,;:.\-–—]+$/u, '')}…`;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Traditional Chinese normalisation
+//
+// Everything below is the public face of the tasks above. Local models
+// often answer in Simplified Chinese even when asked for 繁體中文, so text
+// an LLM writes for the user (summary, chapters, Q&A, action items, chat
+// answers) is converted before it is shown or stored whenever the target
+// language is Traditional Chinese. See ./traditionalChinese.
+// ─────────────────────────────────────────────────────────────────────
+
+/** Streamed summary; `reduce-delta` text and the final `fullText` are
+ *  normalised to Traditional Chinese when that is the target language. */
+export async function* summarizeStream(
+  params: SummarizeParams,
+): AsyncGenerator<SummarizeStreamEvent, void, void> {
+  if (params.language !== 'zh' || !(await wantsTraditionalChinese())) {
+    yield* summarizeStreamRaw(params);
+    return;
+  }
+  // Re-derive the converted text from everything received so far and only
+  // release the settled part, so a word split across two deltas is still
+  // converted as a whole.
+  let raw = '';
+  let emitted = '';
+  for await (const event of summarizeStreamRaw(params)) {
+    if (event.phase === 'reduce-delta' && typeof event.delta === 'string') {
+      raw += event.delta;
+      const converted = await toTraditionalChinese(raw);
+      const settled = converted.slice(0, settledLength(converted));
+      if (settled.length > emitted.length && settled.startsWith(emitted)) {
+        yield { ...event, delta: settled.slice(emitted.length) };
+        emitted = settled;
+      }
+      continue;
+    }
+    if (event.phase === 'done') {
+      const fullText = await toTraditionalChinese(event.fullText ?? raw);
+      if (fullText.startsWith(emitted) && fullText.length > emitted.length) {
+        yield { phase: 'reduce-delta', delta: fullText.slice(emitted.length) };
+      }
+      yield { ...event, fullText };
+      continue;
+    }
+    yield event;
+  }
+}
+
+export async function segmentSections(params: SegmentSectionsParams): Promise<Section[]> {
+  const sections = await segmentSectionsRaw(params);
+  return params.language === 'zh'
+    ? fieldsToTraditionalChinese(sections, ['title', 'content'])
+    : sections;
+}
+
+export async function generateQA(params: GenerateQAParams): Promise<QARecord[]> {
+  const records = await generateQARaw(params);
+  return params.language === 'zh'
+    ? fieldsToTraditionalChinese(records, ['question', 'answer'])
+    : records;
+}
+
+export async function extractActionItems(
+  params: ExtractActionItemsParams,
+): Promise<ActionItem[]> {
+  const items = await extractActionItemsRaw(params);
+  return params.language === 'zh' ? fieldsToTraditionalChinese(items, ['description']) : items;
+}
+
+/** One-shot chat answer, normalised to Traditional Chinese when that is the
+ *  target language (English and code are never altered). */
+export async function chat(
+  messages: LLMMessage[],
+  options: { signal?: AbortSignal } = {},
+): Promise<string> {
+  return toTraditionalChinese(await chatRaw(messages, options));
+}
+
+/** Streamed chat answer (AI 助教), normalised the same way. */
+export async function* chatStream(
+  messages: LLMMessage[],
+  options: { signal?: AbortSignal } = {},
+): AsyncGenerator<string, void, void> {
+  yield* streamToTraditionalChinese(chatStreamRaw(messages, options));
 }

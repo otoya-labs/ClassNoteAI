@@ -20,6 +20,7 @@ import H18TopBar from './H18TopBar';
 import H18Rail from './H18Rail';
 import { keymapService } from '../../services/keymapService';
 import { courseColor, courseShort } from './courseColor';
+import { defaultLectureTitle } from './lectureTitle';
 import { recordingSessionService } from '../../services/recordingSessionService';
 import type { RecordingSessionState } from '../../services/__contracts__/recordingSessionService.contract';
 import { confirmService } from '../../services/confirmService';
@@ -378,7 +379,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                 await storageService.saveLecture({
                     id,
                     course_id: courseId,
-                    title: '新課堂',
+                    title: defaultLectureTitle(existingList.length + 1, targetDate),
                     // S1.8 — scheduledDate threads through here. Inbox
                     // 「下一堂課」passes nextClass.date so the lecture is
                     // tagged with the Canvas-derived class meeting time;
@@ -433,6 +434,10 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                 case 'course':
                     setSelectedCourseId(target.courseId);
                     setActiveNav(`course:${target.courseId}`);
+                    break;
+                case 'lecture':
+                    setSelectedCourseId(target.courseId);
+                    setActiveNav(`review:${target.courseId}:${target.lectureId}`);
                     break;
                 case 'course-edit':
                     setSelectedCourseId(target.courseId);
@@ -840,8 +845,10 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             </div>
 
             {/* Draggable AI fab — drag to reposition + snap to nearest edge,
-                position persisted to localStorage. */}
-            {parsed.kind !== 'ai' && !aiDockOpen && (
+                position persisted to localStorage. Not on the settings page:
+                its controls sit on the right edge, exactly under the fab, and
+                the AI is still one click away in the rail (and on ⌘J). */}
+            {parsed.kind !== 'ai' && parsed.kind !== 'profile' && !aiDockOpen && (
                 <DraggableAIFab
                     onClick={() => setAiDockOpen(true)}
                     recording={isOnRecordingPage}
@@ -960,3 +967,4 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         </div>
     );
 }
+

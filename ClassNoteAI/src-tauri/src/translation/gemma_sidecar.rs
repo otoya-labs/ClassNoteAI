@@ -407,6 +407,7 @@ fn try_spawn_under_lock(
         }
     };
 
+    write_pid_file(child.id(), port, model_path);
     {
         let mut guard = child_lock().lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some(ManagedChild {
@@ -443,6 +444,14 @@ pub async fn ensure_running(
     // Lock-protected spawn decision. Re-checks `is_running()` under
     //    the lock so a racing caller can't double-spawn. Returns
     //    synchronously; we await health below.
+    // A previous run of this app that was force-quit leaves its
+    // llama-server behind, still holding the port. Without this the new
+    // run sees "port in use by someone else" and translation silently
+    // stays off. Reclaim it (only ever the process we recorded ourselves).
+    if !is_running() {
+        reap_stale_sidecar(port).await;
+    }
+
     let decision = try_spawn_under_lock(model_path, port, app_resource_dir.as_ref());
 
     match decision {
@@ -497,7 +506,183 @@ pub fn shutdown() {
             eprintln!("[gemma_sidecar] kill failed: {e}");
         }
         let _ = child.process.wait();
+        clear_pid_file();
         println!("[gemma_sidecar] sidecar shut down");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Stale-sidecar reclaim
+//
+// `shutdown()` only runs on a graceful quit. If the app is force-quit or
+// crashes, its llama-server keeps running: ~3 GB of RAM and the port. We
+// remember the child we spawned in a small file next to the sidecar log and,
+// on the next bring-up, stop exactly that process — by its pid, and only
+// after confirming the pid still belongs to a llama-server running our model.
+// ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarRecord {
+    pid: u32,
+    port: u16,
+    model: String,
+}
+
+fn pid_file_path() -> Option<PathBuf> {
+    Some(paths::get_app_data_dir().ok()?.join("logs").join("llama-server.pid"))
+}
+
+fn format_pid_record(record: &SidecarRecord) -> String {
+    format!("{}\n{}\n{}\n", record.pid, record.port, record.model)
+}
+
+fn parse_pid_record(text: &str) -> Option<SidecarRecord> {
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let model = lines.next()?.trim().to_string();
+    if pid == 0 || model.is_empty() {
+        return None;
+    }
+    Some(SidecarRecord { pid, port, model })
+}
+
+fn write_pid_file(pid: u32, port: u16, model: &str) {
+    let Some(path) = pid_file_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let record = SidecarRecord { pid, port, model: model.to_string() };
+    if let Err(e) = std::fs::write(&path, format_pid_record(&record)) {
+        eprintln!("[gemma_sidecar] could not record sidecar pid: {e}");
+    }
+}
+
+fn clear_pid_file() {
+    if let Some(path) = pid_file_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// True when a process description (its command line on macOS/Linux, its
+/// image name on Windows) is the llama-server we recorded. Guards against
+/// the pid having been reused by something unrelated since.
+fn is_recorded_sidecar(description: &str, record: &SidecarRecord) -> bool {
+    let lower = description.to_lowercase();
+    if !lower.contains("llama-server") {
+        return false;
+    }
+    // Windows' tasklist only reports the image name, never the arguments.
+    cfg!(windows) || description.contains(&record.model)
+}
+
+/// What the OS currently says about `pid`; `None` when no such process.
+fn describe_process(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    let output = no_window("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()?;
+    #[cfg(windows)]
+    let output = no_window("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn stop_process_by_pid(pid: u32) {
+    #[cfg(unix)]
+    let result = no_window("kill").arg(pid.to_string()).status();
+    #[cfg(windows)]
+    let result = no_window("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status();
+    if let Err(e) = result {
+        eprintln!("[gemma_sidecar] could not stop stale sidecar {pid}: {e}");
+    }
+}
+
+/// Stop the llama-server a previous run of this app left on `port`, if the
+/// record we wrote still matches a live process. Does nothing for a
+/// listener we did not start.
+async fn reap_stale_sidecar(port: u16) {
+    let Some(path) = pid_file_path() else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Some(record) = parse_pid_record(&text) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    if record.port != port {
+        return;
+    }
+    let ours = describe_process(record.pid)
+        .is_some_and(|description| is_recorded_sidecar(&description, &record));
+    if !ours {
+        // The process is gone (or the pid now belongs to something else).
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+
+    println!(
+        "[gemma_sidecar] stopping sidecar {} left by a previous run (port {port})",
+        record.pid
+    );
+    stop_process_by_pid(record.pid);
+    // Give it a moment to release the port before we try to bind it.
+    for _ in 0..30 {
+        if describe_process(record.pid).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+mod stale_sidecar_tests {
+    use super::*;
+
+    fn record() -> SidecarRecord {
+        SidecarRecord {
+            pid: 4242,
+            port: 17887,
+            model: "/data/models/llm/translategemma-4b_Q4_K_M.gguf".into(),
+        }
+    }
+
+    #[test]
+    fn pid_record_round_trips() {
+        let text = format_pid_record(&record());
+        assert_eq!(parse_pid_record(&text), Some(record()));
+    }
+
+    #[test]
+    fn garbage_pid_record_is_rejected() {
+        assert_eq!(parse_pid_record(""), None);
+        assert_eq!(parse_pid_record("abc\n17887\n/m.gguf\n"), None);
+        assert_eq!(parse_pid_record("0\n17887\n/m.gguf\n"), None);
+        assert_eq!(parse_pid_record("12\n17887\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_our_llama_server_with_our_model_is_claimed() {
+        let r = record();
+        let ours = format!("/opt/homebrew/bin/llama-server -m {} --port 17887", r.model);
+        assert!(is_recorded_sidecar(&ours, &r));
+        // pid reused by an unrelated program
+        assert!(!is_recorded_sidecar("/usr/bin/python3 server.py", &r));
+        // someone else's llama-server serving a different model
+        assert!(!is_recorded_sidecar(
+            "/opt/homebrew/bin/llama-server -m /other/model.gguf --port 9188",
+            &r
+        ));
     }
 }
 

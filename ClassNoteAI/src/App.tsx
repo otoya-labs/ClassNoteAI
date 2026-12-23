@@ -17,7 +17,10 @@ import { gemmaLaunchArgs, type GemmaSidecarStatus } from "./services/gemmaSideca
 import { setupService } from "./services/setupService";
 import { toastService } from "./services/toastService";
 import { confirmService } from "./services/confirmService";
-import { buildInterruptedRecordingNotice } from "./services/recordingInterruptionNotice";
+import {
+  buildEmptyRecordingNotice,
+  buildInterruptedRecordingNotice,
+} from "./services/recordingInterruptionNotice";
 import { audioDeviceService } from "./services/audioDeviceService";
 import { recordingSessionService } from "./services/recordingSessionService";
 import type { RecordingSessionState } from "./services/recordingSessionService";
@@ -475,13 +478,29 @@ function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () 
       // disk at all (pre-v0.5.2 sessions, or recordings that crashed
       // before the first 5s flush): flip them to 'completed' silently
       // rather than showing a "recover nothing" dialog.
+      //
+      // A lecture with no audio AND no subtitles never recorded anything
+      // (engine failed to start, or the app died in the first seconds).
+      // Calling that 'completed' leaves an empty "finished" lecture in the
+      // list, so it goes back to 'draft' (待錄音) and can simply be recorded.
       const interrupted = [];
+      const emptied = [];
       for (const lec of scan.lectureOrphansWithoutPcm) {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
           const userId = user.username;
           if (cancelled) return;
           if (!prior(lec)) continue;
+          const subtitleCount = await storageService
+            .getSubtitles(lec.id)
+            .then((subs) => subs.length)
+            .catch(() => -1); // unknown → keep the old, conservative behaviour
+          if (subtitleCount === 0) {
+            await invoke('update_lecture_status', { id: lec.id, status: 'draft', userId });
+            emptied.push(lec);
+            console.log(`[App] Reset empty zombie lecture ${lec.id} to draft (nothing was recorded)`);
+            continue;
+          }
           await invoke('update_lecture_status', { id: lec.id, status: 'completed', userId });
           interrupted.push(lec);
           console.log(`[App] Flipped zombie lecture ${lec.id} to completed (no audio on disk)`);
@@ -491,6 +510,13 @@ function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () 
       }
 
       if (cancelled) return;
+      const emptyNotice = buildEmptyRecordingNotice(emptied);
+      if (emptyNotice) {
+        toastService.show({ ...emptyNotice, type: 'warning', durationMs: 0 });
+      }
+      if (emptied.length > 0) {
+        window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
+      }
       const interruptedNotice = buildInterruptedRecordingNotice(interrupted);
       if (interruptedNotice) {
         toastService.show({

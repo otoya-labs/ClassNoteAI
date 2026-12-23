@@ -97,3 +97,10 @@ describe('globalSearchService transcript search', () => {
         expect(hits.length).toBe(2);
     });
 });
+
+describe('globalSearchService course-name matches', () => {
+    it('lists the course, not every lecture in it, when only the course name matches', async () => {
+        const hits = await globalSearchService.search('Intro');
+        expect(hits.map((h) => h.id)).toEqual(['course:c1']);
+    });
+});
