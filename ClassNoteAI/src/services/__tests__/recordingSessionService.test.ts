@@ -321,6 +321,30 @@ describe('recordingSessionService — state machine', () => {
         expect(recordingSessionService.getState().status).toBe('stopped');
         expect(recordingSessionService.getState().stopPhase).toBe('done');
     });
+
+    it('start() gives up with a readable error when the transcription engine never answers', async () => {
+        vi.useFakeTimers();
+        const never = () => new Promise<void>(() => undefined);
+        vi.mocked(transcriptionService.start).mockImplementationOnce(never);
+        // The engine that hung on start() will not answer stop() either.
+        vi.mocked(transcriptionService.stop).mockImplementationOnce(never);
+
+        const startPromise = recordingSessionService.start('c', 'l');
+        const outcome = startPromise.then(
+            () => 'started',
+            (err: Error) => err.message,
+        );
+        await vi.advanceTimersByTimeAsync(30_000 + 3_000);
+
+        expect(await outcome).toMatch(/轉錄引擎 30 秒內沒有回應/);
+        const state = recordingSessionService.getState();
+        expect(state.status).toBe('idle');
+        expect(state.error).toMatch(/沒有開始錄音/);
+
+        // A later attempt is not stuck behind the hung one.
+        await recordingSessionService.start('c', 'l');
+        expect(recordingSessionService.getState().status).toBe('recording');
+    });
 });
 
 // ─── Idempotence ────────────────────────────────────────────────────────

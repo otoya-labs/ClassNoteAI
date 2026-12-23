@@ -30,3 +30,21 @@ describe('recordingInterruptionNotice', () => {
     expect(notice?.detail).toContain('等 3 堂課');
   });
 });
+
+import { buildEmptyRecordingNotice } from '../recordingInterruptionNotice';
+
+describe('buildEmptyRecordingNotice', () => {
+  it('returns null when nothing was reset', () => {
+    expect(buildEmptyRecordingNotice([])).toBeNull();
+  });
+
+  it('says the lecture is back to 待錄音', () => {
+    const notice = buildEmptyRecordingNotice([
+      { id: 'l1', title: '第 1 堂 · 12/23', date: '2026-12-23', courseId: 'c1' },
+    ]);
+    expect(notice).toEqual({
+      message: '上次的錄音沒有錄到內容',
+      detail: '「第 1 堂 · 12/23」 已回到「待錄音」，可以直接再錄一次。',
+    });
+  });
+});
