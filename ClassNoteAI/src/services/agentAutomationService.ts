@@ -206,7 +206,10 @@ export function useAgentAutomationBridge() {
       }).catch(() => undefined);
       updateState();
     }).then((dispose) => {
-      unlisten = dispose;
+      // StrictMode unmounts before `listen` resolves; a listener left behind
+      // would run every UI action twice.
+      if (disposed) dispose();
+      else unlisten = dispose;
     }).catch(() => undefined);
 
     updateState();

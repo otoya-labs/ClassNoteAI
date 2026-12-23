@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, forwardRef, useImperativeHandle } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import { ZoomIn, ZoomOut, Maximize2, FileText } from "lucide-react";
+import { httpFetch } from '../services/httpClient';
 
 // 設置 PDF.js worker
 // 使用 Vite 的靜態資源導入
@@ -141,8 +142,7 @@ const PDFViewer = forwardRef<PDFViewerHandle, PDFViewerProps>(({ filePath, pdfDa
           } else if (filePath.startsWith('http://') || filePath.startsWith('https://')) {
             // 對於 HTTP URL，使用 Tauri plugin-http fetch
             try {
-              const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-              const response = await tauriFetch(filePath);
+              const response = await httpFetch(filePath);
               if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
               }

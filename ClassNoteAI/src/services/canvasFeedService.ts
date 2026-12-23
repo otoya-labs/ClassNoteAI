@@ -17,7 +17,7 @@
  *  - course 配對（看 PairingWizard / canvas_course_id 欄位）
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from './httpClient';
 
 /* ════════════════════ types ════════════════════ */
 
@@ -410,7 +410,7 @@ function buildEvent(buf: IcsLine[]): CanvasCalendarEvent | null {
 /* ════════════════════ fetch wrappers ════════════════════ */
 
 async function fetchText(url: string): Promise<string> {
-    const res = await fetch(url, {
+    const res = await httpFetch(url, {
         method: 'GET',
         headers: { Accept: 'application/atom+xml, text/calendar, */*' },
     }).catch(() => {
