@@ -11,7 +11,14 @@ import { recordingSessionService } from '../recordingSessionService';
 import { subtitleStream } from '../streaming/subtitleStream';
 import { recordingSessionSafetyService } from '../recordingSessionSafetyService';
 import { translationPipeline } from '../streaming/translationPipeline';
-import { acquireAsr, asrOwner, releaseAsr, resetAsrExclusiveForTest } from '../asrExclusive';
+import {
+    acquireAsr,
+    asrOwner,
+    isAsrEngineStuck,
+    markAsrEngineStuck,
+    releaseAsr,
+    resetAsrExclusiveForTest,
+} from '../asrExclusive';
 import { isTranscriptMarkedIncomplete } from '../transcriptRepairFlag';
 
 // 模擬數十分鐘到數小時的計時器跳動，機器忙的時候會超過預設的 5 秒。
@@ -124,11 +131,31 @@ async function lectureFor(ms: number): Promise<void> {
     }
 }
 
-/** 儲存流程裡有真的動態載入，除了推進假時鐘，還要讓出真實的事件迴圈。 */
+/**
+ * 等儲存流程跑完。
+ *
+ * 儲存流程裡有真的動態載入（讀檔、轉譯），花的是真實時間，快慢看機器；
+ * 流程裡的逾時與輪詢則走假時鐘。所以這裡用真實時間當期限（最多 20 秒），
+ * 假時鐘只照「真實時間的 5 倍」慢慢推：
+ *   - 之前用固定輪數（400 輪），在慢的機器上（GitHub 的 Ubuntu、Node 20）
+ *     動態載入還沒回來輪數就用完，測試在「儲存中」就往下斷言，沒跑完的
+ *     儲存還會漏到下一個測試（看起來像存了兩次）。
+ *   - 也不能每輪都推假時鐘：等載入的那段真實時間裡會推過 120 秒的存檔逾時。
+ *     5 倍 × 20 秒 = 最多 100 秒，碰不到。
+ */
 async function untilStopped(): Promise<void> {
-    for (let i = 0; i < 400; i += 1) {
-        if (recordingSessionService.getState().status === 'stopped') return;
-        await vi.advanceTimersByTimeAsync(50);
+    const startedAt = performance.now();
+    let credited = 0;
+    while (recordingSessionService.getState().status !== 'stopped') {
+        const realElapsed = performance.now() - startedAt;
+        if (realElapsed > 20_000) {
+            throw new Error(
+                `儲存流程 20 秒內沒有跑完（停在 ${recordingSessionService.getState().stopPhase ?? '未知'}）`,
+            );
+        }
+        const due = Math.floor(realElapsed * 5) - credited;
+        credited += Math.max(0, due);
+        await vi.advanceTimersByTimeAsync(Math.max(0, due));
         await new Promise<void>((resolve) => setImmediate(resolve));
     }
 }
@@ -148,7 +175,11 @@ beforeEach(() => {
     recordingSessionService.reset();
 });
 
-afterEach(() => {
+afterEach(async () => {
+    // 還在儲存就等它跑完再重設，不讓沒跑完的流程漏到下一個測試。
+    if (recordingSessionService.getState().status === 'stopping') {
+        await untilStopped().catch(() => undefined);
+    }
     recordingSessionService.reset();
     vi.useRealTimers();
 });
@@ -220,6 +251,37 @@ describe('靜音太久', () => {
         // 計時器已停：倒數時間過了也不會再觸發第二次結束。
         await advance(5 * MIN);
         expect(storageState.savedLectures).toHaveLength(1);
+    });
+});
+
+describe('自動結束和手動結束同時發生', () => {
+    it('倒數到的那一刻使用者也按了結束：只存一次，算使用者自己結束', async () => {
+        await recordingSessionService.start('c', 'l');
+        await advance(30 * MIN + 59_000); // 詢問開著，倒數剩 1 秒
+
+        const manual = recordingSessionService.stop(); // 使用者按結束
+        await advance(2_000); // 同一時間倒數也到了
+        await untilStopped();
+        await manual;
+
+        expect(storageState.savedLectures).toHaveLength(1);
+        expect(mockRecorderInstance.finalizeToDisk).toHaveBeenCalledTimes(1);
+        expect(recordingSessionService.getState().autoStopReason).toBeUndefined();
+        expect(toastShown.filter((t) => t.message === '已自動結束錄音並儲存')).toHaveLength(0);
+    });
+
+    it('自動結束已經在儲存時使用者又按結束：不會再存第二次', async () => {
+        await recordingSessionService.start('c', 'l');
+        await advance(30 * MIN);
+        await advance(61_000); // 自動結束開始儲存
+        expect(recordingSessionService.getState().autoStopReason).toBe('long_silence');
+
+        const manual = recordingSessionService.stop();
+        await untilStopped();
+        await manual;
+
+        expect(storageState.savedLectures).toHaveLength(1);
+        expect(mockRecorderInstance.finalizeToDisk).toHaveBeenCalledTimes(1);
     });
 });
 
@@ -503,6 +565,25 @@ describe('辨識引擎一次只給一件事用', () => {
         await recordingSessionService.start('c', 'l');
         expect(recordingSessionService.getState().status).toBe('recording');
         expect(asrOwner()).toBe('recording');
+    });
+
+    it('上一個引擎呼叫逾時還沒回來：開始錄音時明講要重開 App，不是按了沒反應', async () => {
+        let comeBack!: () => void;
+        markAsrEngineStuck(new Promise<void>((resolve) => { comeBack = resolve; }));
+
+        await expect(recordingSessionService.start('c', 'l')).rejects.toThrow(
+            '字幕引擎沒有回應，請重新開啟 App 後再錄音。',
+        );
+        expect(recordingSessionService.getState().status).toBe('idle');
+        expect(mockRecorderInstance.start).not.toHaveBeenCalled();
+        expect(asrOwner()).toBeNull(); // 沒有拿了鎖卻不放
+
+        // 那個呼叫回來了：恢復正常。
+        comeBack();
+        await advance(0);
+        expect(isAsrEngineStuck()).toBe(false);
+        await recordingSessionService.start('c', 'l');
+        expect(recordingSessionService.getState().status).toBe('recording');
     });
 
     it('錄音存好之後放掉引擎', async () => {
