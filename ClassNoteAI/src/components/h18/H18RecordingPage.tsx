@@ -450,6 +450,14 @@ export default function H18RecordingPage({
                  *  shown on next mount). Sprint 2 真實 6-step pipeline 完成後
                  *  才會看到 transcribe → segment → index 全程；目前最常見的
                  *  自然觀察是 transcribe → done 跟 failed。 */}
+                {session.status === 'recording' && !!shared.state.asrLagSec && !differentLecture && (
+                    <span
+                        className={s.transportStatus}
+                        title="這台電腦辨識的速度暫時跟不上講話的速度。錄音完整保留，字幕會慢慢補上。"
+                    >
+                        字幕落後約 {shared.state.asrLagSec} 秒 · 錄音不受影響
+                    </span>
+                )}
                 {session.stopPhase === 'transcribe' && (
                     <span className={s.transportStatus}>正在收尾字幕…</span>
                 )}

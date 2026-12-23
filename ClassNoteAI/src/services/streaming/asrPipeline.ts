@@ -56,6 +56,10 @@ export class AsrPipeline {
   private decoderOffsetSec = 0;
   private decoderSamples = 0;
   private pending: Promise<void> = Promise.resolve();
+  // 已交給管線、但辨識引擎還沒處理完的音訊量。asr_push_audio 會等引擎
+  // 解完這一塊才回來，所以兩者的差就是「字幕落後幾秒」。
+  private enqueuedSamples = 0;
+  private processedSamples = 0;
   private fallbackAccumulator = new SentenceAccumulator();
   private startedAt = 0;
   private lastAudioEndSec = 0;
@@ -100,6 +104,8 @@ export class AsrPipeline {
     this.decoderId = sessionId;
     this.decoderOffsetSec = 0;
     this.decoderSamples = 0;
+    this.enqueuedSamples = 0;
+    this.processedSamples = 0;
     this.startedAt = Date.now();
     this.lastAudioEndSec = 0;
     this.committedTranscript = '';
@@ -134,9 +140,18 @@ export class AsrPipeline {
     return task;
   }
 
+  /** 字幕落後錄音幾秒（辨識引擎還沒消化完的音訊長度）。 */
+  getBacklogSec(): number {
+    return Math.max(0, this.enqueuedSamples - this.processedSamples) / SAMPLE_RATE;
+  }
+
   pushAudio(pcm: Int16Array): Promise<void> {
+    this.enqueuedSamples += pcm.length;
     return this.enqueue(async () => {
-      if (!this.sessionId || pcm.length === 0) return;
+      if (!this.sessionId || pcm.length === 0) {
+        this.processedSamples += pcm.length;
+        return;
+      }
       try {
         if (!this.decoderId) {
           // Reuse the loaded model. Only open a new decoder on actual
@@ -152,6 +167,8 @@ export class AsrPipeline {
         });
       } catch (error) {
         console.warn('[asrPipeline] pushAudio failed:', error);
+      } finally {
+        this.processedSamples += pcm.length;
       }
     });
   }

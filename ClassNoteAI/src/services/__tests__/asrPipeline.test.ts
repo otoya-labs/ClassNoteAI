@@ -339,6 +339,57 @@ describe('暫停再續錄的時間軸（長時間錄音）', () => {
   });
 });
 
+describe('字幕落後偵測（getBacklogSec）', () => {
+  it('引擎還沒消化完的音訊算落後；處理完就歸零', async () => {
+    const releases: Array<() => void> = [];
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') await new Promise<void>(resolve => releases.push(resolve));
+      return null;
+    });
+    await asrPipeline.start();
+    expect(asrPipeline.getBacklogSec()).toBe(0);
+
+    // 引擎卡住時又進來 30 秒的音訊（每塊 5 秒）。
+    const pushes = Array.from({ length: 6 }, () => asrPipeline.pushAudio(new Int16Array(16000 * 5)));
+    await Promise.resolve();
+    expect(asrPipeline.getBacklogSec()).toBe(30);
+
+    // 引擎每消化一塊，落後就少 5 秒。
+    for (let done = 1; done <= 6; done += 1) {
+      await vi.waitFor(() => expect(releases.length).toBeGreaterThanOrEqual(done));
+      releases[done - 1]();
+      await pushes[done - 1];
+      expect(asrPipeline.getBacklogSec()).toBe(30 - done * 5);
+    }
+  });
+
+  it('引擎呼叫失敗也不會讓落後秒數卡住不降', async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') throw new Error('engine busy');
+      return null;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await asrPipeline.start();
+    await asrPipeline.pushAudio(new Int16Array(16000 * 20));
+    expect(asrPipeline.getBacklogSec()).toBe(0);
+  });
+
+  it('新的一堂課從 0 開始算', async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      return null;
+    });
+    await asrPipeline.start();
+    void asrPipeline.pushAudio(new Int16Array(16000 * 12));
+    expect(asrPipeline.getBacklogSec()).toBe(12);
+    await asrPipeline.stop();
+    await asrPipeline.start();
+    expect(asrPipeline.getBacklogSec()).toBe(0);
+  });
+});
+
 describe('asrPipeline.stop — tail-loss regression (#R1)', () => {
   it('keeps the asr-text listener attached across asr_end_session so tail deltas reach the stream', async () => {
     // Wire invoke so that asr_end_session FIRES tail asr-text events

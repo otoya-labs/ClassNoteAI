@@ -94,12 +94,16 @@ const INITIAL_STATE: RecordingSessionState = Object.freeze({
     error: undefined,
     safetyPrompt: undefined,
     autoStopReason: undefined,
+    asrLagSec: undefined,
 });
 
 /** Hidden-then-visible threshold for the "system probably slept" toast.
  *  Below this we assume the user just clicked away briefly (alt-tab) and
  *  don't bother them. */
 const VISIBILITY_SLEEP_THRESHOLD_MS = 30_000;
+
+/** 字幕落後超過這個秒數才告訴使用者（問題 62：落後 > 10 秒才顯示）。 */
+const ASR_LAG_NOTICE_SEC = 10;
 
 /** Elapsed-counter tick. 250 ms keeps the UI under 4 ticks/sec which is
  *  smooth for the running clock without blowing CPU. */
@@ -426,6 +430,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 stopPhase: undefined,
                 safetyPrompt: undefined,
                 autoStopReason: undefined,
+                asrLagSec: undefined,
             });
             this.startElapsedTimer();
             await this.startSafetyValve();
@@ -473,7 +478,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
         recordingSessionSafetyService.pause();
         this.stopElapsedTimer();
-        this.setState({ status: 'paused' });
+        this.setState({ status: 'paused', asrLagSec: undefined });
         this.dispatch('pause');
     }
 
@@ -650,7 +655,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         // Stop the elapsed-timer regardless of which step we end up on.
         this.stopElapsedTimer();
-        this.setState({ status: 'stopping', stopPhase: 'transcribe' });
+        this.setState({ status: 'stopping', stopPhase: 'transcribe', asrLagSec: undefined });
 
         // Freeze the audio before draining ASR or wrapping PCM. Otherwise
         // the microphone can still enqueue audio while the final write runs.
@@ -674,9 +679,20 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // everything that was already committed by step-2 onward.
         // ──────────────────────────────────────────────────────────────
         try {
+            // 字幕若落後錄音，引擎要先消化完積壓的音訊。固定 10 秒會把
+            // 還沒辨識完的最後幾分鐘字幕丟掉，所以依積壓量放寬（上限 3 分鐘）。
+            let backlogSec = 0;
+            try {
+                backlogSec = typeof transcriptionService.getBacklogSec === 'function'
+                    ? transcriptionService.getBacklogSec()
+                    : 0;
+            } catch {
+                backlogSec = 0;
+            }
             await withStopTimeout(
                 transcriptionService.stop({ keepSubtitleBridge: true }),
                 'transcriptionService.stop',
+                Math.min(180_000, STOP_FINALIZE_STEP_TIMEOUT_MS + Math.ceil(backlogSec) * 1000),
             );
         } catch (err) {
             console.error(
@@ -1590,8 +1606,24 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // `resume()` before this resumes ticking.
             const wallElapsed = Date.now() - t0;
             const liveElapsed = wallElapsed - this.totalPausedMs;
-            this.setState({ elapsed: Math.max(0, liveElapsed / 1000) });
+            this.setState({
+                elapsed: Math.max(0, liveElapsed / 1000),
+                asrLagSec: this.currentAsrLagSec(),
+            });
         }, ELAPSED_TICK_MS);
+    }
+
+    /** 落後不到門檻回 undefined；超過則取整到 5 秒，避免數字一直跳。 */
+    private currentAsrLagSec(): number | undefined {
+        let lag = 0;
+        try {
+            lag = typeof transcriptionService.getBacklogSec === 'function'
+                ? transcriptionService.getBacklogSec()
+                : 0;
+        } catch {
+            lag = 0;
+        }
+        return lag >= ASR_LAG_NOTICE_SEC ? Math.round(lag / 5) * 5 : undefined;
     }
 
     private stopElapsedTimer(): void {

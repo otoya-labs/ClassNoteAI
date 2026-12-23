@@ -218,6 +218,11 @@ class TranscriptionService {
     this.paused = false;
   }
 
+  /** 字幕落後錄音幾秒；沒在轉錄時是 0。 */
+  getBacklogSec(): number {
+    return this.active ? asrPipeline.getBacklogSec() : 0;
+  }
+
   /**
    * Forward a chunk from the mic recorder to the ASR sidecar. The
    * pipeline auto-starts on first chunk if the caller didn't explicitly

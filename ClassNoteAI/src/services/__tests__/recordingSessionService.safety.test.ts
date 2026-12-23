@@ -9,6 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { recordingSessionService } from '../recordingSessionService';
 import { subtitleStream } from '../streaming/subtitleStream';
+import { recordingSessionSafetyService } from '../recordingSessionSafetyService';
+
+// 模擬數十分鐘到數小時的計時器跳動，機器忙的時候會超過預設的 5 秒。
+vi.setConfig({ testTimeout: 60_000 });
+
+const backlog = { sec: 0 };
 
 const mockRecorderInstance = {
     onChunk: vi.fn(),
@@ -41,6 +47,7 @@ vi.mock('../transcriptionService', () => ({
         resume: vi.fn(),
         addAudioChunk: vi.fn(),
         clear: vi.fn(),
+        getBacklogSec: vi.fn(() => backlog.sec),
     },
 }));
 
@@ -51,6 +58,11 @@ vi.mock('../subtitleService', () => ({
         subscribe: vi.fn(() => () => undefined),
         clear: vi.fn(),
     },
+}));
+
+// 背景索引不是這裡要測的；給一個立刻成功的替身。
+vi.mock('../ragService', () => ({
+    ragService: { indexLecture: vi.fn(async () => ({ success: true })) },
 }));
 
 const toastShown: Array<{ message: string; detail?: string; durationMs?: number }> = [];
@@ -89,10 +101,19 @@ const HOUR = 60 * MIN;
 const speak = () =>
     subtitleStream.emit({ kind: 'partial_text', sessionId: 's', text: 'hello', audioEndSec: 1 });
 
+/**
+ * 推進假時鐘。幾小時的錄音會跳幾萬次計時器，用同步推進才不會拖慢測試；
+ * 推完再讓出一次，讓計時器觸發的非同步流程（自動結束）開始跑。
+ */
+async function advance(ms: number): Promise<void> {
+    vi.advanceTimersByTime(ms);
+    await vi.advanceTimersByTimeAsync(0);
+}
+
 /** 有人一直在講課：每 10 分鐘出一次字幕，總共推進 ms。 */
 async function lectureFor(ms: number): Promise<void> {
     for (let done = 0; done < ms; done += 10 * MIN) {
-        await vi.advanceTimersByTimeAsync(Math.min(10 * MIN, ms - done));
+        await advance(Math.min(10 * MIN, ms - done));
         speak();
     }
 }
@@ -111,6 +132,7 @@ beforeEach(() => {
     vi.setSystemTime(new Date('2026-01-01T09:00:00Z'));
     storageState.settings = {};
     storageState.savedLectures = [];
+    backlog.sec = 0;
     toastShown.length = 0;
     mockRecorderInstance.finalizeToDisk.mockClear();
     recordingSessionService.reset();
@@ -125,16 +147,16 @@ describe('靜音太久', () => {
     it('30 分鐘沒人聲先詢問；60 秒沒回應就自動結束並把錄音存好', async () => {
         await recordingSessionService.start('c', 'l');
 
-        await vi.advanceTimersByTimeAsync(30 * MIN - 1000);
+        await advance(30 * MIN - 1000);
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
 
-        await vi.advanceTimersByTimeAsync(1000);
+        await advance(1000);
         const prompt = recordingSessionService.getState().safetyPrompt;
         expect(prompt?.kind).toBe('long_silence');
         expect(prompt?.deadlineMs).toBe(Date.now() + 60_000);
         expect(recordingSessionService.getState().status).toBe('recording');
 
-        await vi.advanceTimersByTimeAsync(61_000);
+        await advance(61_000);
         await untilStopped();
         const state = recordingSessionService.getState();
         expect(state.status).toBe('stopped');
@@ -157,23 +179,23 @@ describe('靜音太久', () => {
 
     it('按「繼續錄音」就收起詢問、繼續錄，之後再靜音 30 分鐘才會再問', async () => {
         await recordingSessionService.start('c', 'l');
-        await vi.advanceTimersByTimeAsync(30 * MIN);
+        await advance(30 * MIN);
         expect(recordingSessionService.getState().safetyPrompt).toBeDefined();
 
         recordingSessionService.keepRecordingAfterSilencePrompt();
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
 
-        await vi.advanceTimersByTimeAsync(29 * MIN);
+        await advance(29 * MIN);
         expect(recordingSessionService.getState().status).toBe('recording');
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
 
-        await vi.advanceTimersByTimeAsync(MIN);
+        await advance(MIN);
         expect(recordingSessionService.getState().safetyPrompt).toBeDefined();
     });
 
     it('詢問開著時使用者自己按結束：正常儲存，不算自動結束', async () => {
         await recordingSessionService.start('c', 'l');
-        await vi.advanceTimersByTimeAsync(30 * MIN);
+        await advance(30 * MIN);
         expect(recordingSessionService.getState().safetyPrompt).toBeDefined();
 
         const stopping = recordingSessionService.stop();
@@ -186,77 +208,101 @@ describe('靜音太久', () => {
         expect(state.safetyPrompt).toBeUndefined();
 
         // 計時器已停：倒數時間過了也不會再觸發第二次結束。
-        await vi.advanceTimersByTimeAsync(5 * MIN);
+        await advance(5 * MIN);
         expect(storageState.savedLectures).toHaveLength(1);
     });
 });
 
-describe('時數上限', { timeout: 60_000 }, () => {
-    it('預設 4 小時：先提醒，到上限自動結束並儲存', async () => {
+describe('時數上限', () => {
+    it('預設上限是 4 小時；讀不到設定也一樣，不會變成無上限', async () => {
+        const start = vi.spyOn(recordingSessionSafetyService, 'start');
+
+        await recordingSessionService.start('c', 'l');
+        expect(start.mock.lastCall?.[0].config?.hardMaxMs).toBe(4 * HOUR);
+        recordingSessionService.reset();
+
+        storageState.settings = null;
+        await recordingSessionService.start('c', 'l2');
+        expect(start.mock.lastCall?.[0].config?.hardMaxMs).toBe(4 * HOUR);
+        recordingSessionService.reset();
+
+        storageState.settings = { recording: { maxDurationHours: 123 } };
+        await recordingSessionService.start('c', 'l3');
+        expect(start.mock.lastCall?.[0].config?.hardMaxMs).toBe(4 * HOUR);
+        start.mockRestore();
+    });
+
+    it('設定改成 1 小時：到前 10 分鐘先提醒，滿 1 小時自動結束並儲存', async () => {
+        storageState.settings = { recording: { maxDurationHours: 1 } };
         await recordingSessionService.start('c', 'l');
 
-        await lectureFor(4 * HOUR - 10 * MIN - 1000);
+        await lectureFor(50 * MIN - 1000);
         expect(toastShown).toHaveLength(0);
 
-        await vi.advanceTimersByTimeAsync(1000);
-        await vi.advanceTimersByTimeAsync(0);
+        await advance(1000);
         expect(toastShown.map((t) => t.message)).toContain('再 10 分鐘會自動結束錄音');
         expect(recordingSessionService.getState().status).toBe('recording');
 
         speak();
-        await vi.advanceTimersByTimeAsync(10 * MIN + 2000);
+        await advance(10 * MIN - 2000);
+        expect(recordingSessionService.getState().status).toBe('recording');
+
+        await advance(3000);
         await untilStopped();
         const state = recordingSessionService.getState();
         expect(state.status).toBe('stopped');
         expect(state.autoStopReason).toBe('hard_duration_cap');
         expect(storageState.savedLectures[0]?.status).toBe('completed');
-        expect(toastShown.find((t) => t.message === '已自動結束錄音並儲存')?.detail).toContain('4 小時');
-    });
-
-    it('使用者在設定改成 1 小時就照 1 小時', async () => {
-        storageState.settings = { recording: { maxDurationHours: 1 } };
-        await recordingSessionService.start('c', 'l');
-
-        await lectureFor(HOUR - 1000);
-        expect(recordingSessionService.getState().status).toBe('recording');
-
-        await vi.advanceTimersByTimeAsync(3000);
-        await untilStopped();
-        expect(recordingSessionService.getState().status).toBe('stopped');
-        expect(recordingSessionService.getState().autoStopReason).toBe('hard_duration_cap');
-    });
-
-    it('讀不到設定時仍用預設 4 小時，不會讓錄音無上限', async () => {
-        storageState.settings = null;
-        await recordingSessionService.start('c', 'l');
-
-        await lectureFor(3 * HOUR + 50 * MIN);
-        expect(recordingSessionService.getState().status).toBe('recording');
-
-        await lectureFor(10 * MIN + 2000);
-        await untilStopped();
-        expect(recordingSessionService.getState().autoStopReason).toBe('hard_duration_cap');
+        expect(toastShown.find((t) => t.message === '已自動結束錄音並儲存')?.detail).toContain('1 小時');
     });
 });
 
-describe('暫停再續錄', { timeout: 60_000 }, () => {
+describe('字幕落後提示', () => {
+    it('落後不到 10 秒不提示；超過才提示，追上後消失', async () => {
+        await recordingSessionService.start('c', 'l');
+
+        backlog.sec = 6;
+        await advance(500);
+        expect(recordingSessionService.getState().asrLagSec).toBeUndefined();
+
+        backlog.sec = 23.4;
+        await advance(500);
+        expect(recordingSessionService.getState().asrLagSec).toBe(25);
+
+        backlog.sec = 2;
+        await advance(500);
+        expect(recordingSessionService.getState().asrLagSec).toBeUndefined();
+    });
+
+    it('暫停時收起提示', async () => {
+        await recordingSessionService.start('c', 'l');
+        backlog.sec = 40;
+        await advance(500);
+        expect(recordingSessionService.getState().asrLagSec).toBe(40);
+
+        await recordingSessionService.pause();
+        expect(recordingSessionService.getState().asrLagSec).toBeUndefined();
+    });
+});
+
+describe('暫停再續錄', () => {
     it('暫停兩次（其中一次很久）：計時只算實際錄音的時間，暫停不觸發安全閥', async () => {
         storageState.settings = { recording: { maxDurationHours: 1 } };
         await recordingSessionService.start('c', 'l');
 
         await lectureFor(20 * MIN);
         await recordingSessionService.pause();
-        await vi.advanceTimersByTimeAsync(30_000); // 短暫停
+        await advance(30_000); // 短暫停
         await recordingSessionService.resume();
 
         await lectureFor(20 * MIN);
         await recordingSessionService.pause();
-        await vi.advanceTimersByTimeAsync(3 * HOUR); // 暫停很久：超過上限也超過靜音門檻
+        await advance(3 * HOUR); // 暫停很久：超過上限也超過靜音門檻
         expect(recordingSessionService.getState().status).toBe('paused');
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
         await recordingSessionService.resume();
 
-        await vi.advanceTimersByTimeAsync(1000);
+        await advance(1000);
         // 畫面上的計時：40 分鐘出頭，不是 3 小時 40 分。
         const elapsed = recordingSessionService.getState().elapsed;
         expect(elapsed).toBeGreaterThanOrEqual(40 * 60);
@@ -267,23 +313,23 @@ describe('暫停再續錄', { timeout: 60_000 }, () => {
         await lectureFor(19 * MIN);
         expect(recordingSessionService.getState().status).toBe('recording');
 
-        await vi.advanceTimersByTimeAsync(MIN + 2000);
+        await advance(MIN + 2000);
         await untilStopped();
         expect(recordingSessionService.getState().autoStopReason).toBe('hard_duration_cap');
     });
 
     it('暫停中不會跳靜音詢問；續錄後重新算 30 分鐘', async () => {
         await recordingSessionService.start('c', 'l');
-        await vi.advanceTimersByTimeAsync(29 * MIN);
+        await advance(29 * MIN);
         await recordingSessionService.pause();
-        await vi.advanceTimersByTimeAsync(HOUR);
+        await advance(HOUR);
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
 
         await recordingSessionService.resume();
-        await vi.advanceTimersByTimeAsync(29 * MIN);
+        await advance(29 * MIN);
         expect(recordingSessionService.getState().safetyPrompt).toBeUndefined();
 
-        await vi.advanceTimersByTimeAsync(MIN);
+        await advance(MIN);
         expect(recordingSessionService.getState().safetyPrompt).toBeDefined();
     });
 });
