@@ -95,6 +95,7 @@ const INITIAL_STATE: RecordingSessionState = Object.freeze({
     safetyPrompt: undefined,
     autoStopReason: undefined,
     asrLagSec: undefined,
+    audioGapSec: undefined,
 });
 
 /** Hidden-then-visible threshold for the "system probably slept" toast.
@@ -104,6 +105,9 @@ const VISIBILITY_SLEEP_THRESHOLD_MS = 30_000;
 
 /** 字幕落後超過這個秒數才告訴使用者（問題 62：落後 > 10 秒才顯示）。 */
 const ASR_LAG_NOTICE_SEC = 10;
+
+/** 錄到的聲音比計時少超過這個秒數才告訴使用者。 */
+const AUDIO_GAP_NOTICE_SEC = 15;
 
 /** Elapsed-counter tick. 250 ms keeps the UI under 4 ticks/sec which is
  *  smooth for the running clock without blowing CPU. */
@@ -431,6 +435,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 safetyPrompt: undefined,
                 autoStopReason: undefined,
                 asrLagSec: undefined,
+                audioGapSec: undefined,
             });
             this.startElapsedTimer();
             await this.startSafetyValve();
@@ -1606,11 +1611,27 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // `resume()` before this resumes ticking.
             const wallElapsed = Date.now() - t0;
             const liveElapsed = wallElapsed - this.totalPausedMs;
+            const elapsed = Math.max(0, liveElapsed / 1000);
             this.setState({
-                elapsed: Math.max(0, liveElapsed / 1000),
+                elapsed,
                 asrLagSec: this.currentAsrLagSec(),
+                audioGapSec: this.currentAudioGapSec(elapsed),
             });
         }, ELAPSED_TICK_MS);
+    }
+
+    /** 計時 − 實際錄到的聲音長度。不到門檻回 undefined；取整到 5 秒。 */
+    private currentAudioGapSec(elapsedSec: number): number | undefined {
+        let captured: number | undefined;
+        try {
+            captured = this.recorder?.getRecordingInfo?.()?.duration;
+        } catch {
+            captured = undefined;
+        }
+        // 還沒收到第一塊聲音時不判斷（裝置啟動需要一點時間）。
+        if (typeof captured !== 'number' || !Number.isFinite(captured)) return undefined;
+        const gap = elapsedSec - captured;
+        return gap >= AUDIO_GAP_NOTICE_SEC ? Math.round(gap / 5) * 5 : undefined;
     }
 
     /** 落後不到門檻回 undefined；超過則取整到 5 秒，避免數字一直跳。 */

@@ -15,6 +15,7 @@ import { recordingSessionSafetyService } from '../recordingSessionSafetyService'
 vi.setConfig({ testTimeout: 60_000 });
 
 const backlog = { sec: 0 };
+const capture: { sec: number | null } = { sec: null };
 
 const mockRecorderInstance = {
     onChunk: vi.fn(),
@@ -24,7 +25,9 @@ const mockRecorderInstance = {
     resume: vi.fn(async () => undefined),
     stop: vi.fn(async () => undefined),
     getInputDeviceInfo: vi.fn(() => null),
-    getRecordingInfo: vi.fn(() => ({ duration: 1860, sampleRate: 48_000, chunks: 1 })),
+    getRecordingInfo: vi.fn(() =>
+        capture.sec === null ? null : { duration: capture.sec, sampleRate: 48_000, chunks: 1 },
+    ),
     finalizeToDisk: vi.fn(async (path: string) => path),
     mediaStream: null as unknown,
 };
@@ -133,6 +136,7 @@ beforeEach(() => {
     storageState.settings = {};
     storageState.savedLectures = [];
     backlog.sec = 0;
+    capture.sec = null;
     toastShown.length = 0;
     mockRecorderInstance.finalizeToDisk.mockClear();
     recordingSessionService.reset();
@@ -282,6 +286,38 @@ describe('字幕落後提示', () => {
 
         await recordingSessionService.pause();
         expect(recordingSessionService.getState().asrLagSec).toBeUndefined();
+    });
+});
+
+describe('聲音沒錄到的提示', () => {
+    it('錄到的聲音跟得上計時就不提示；少了 15 秒以上才提示', async () => {
+        await recordingSessionService.start('c', 'l');
+
+        // 還沒收到第一塊聲音：不判斷。
+        await advance(20_000);
+        expect(recordingSessionService.getState().audioGapSec).toBeUndefined();
+
+        // 正常：錄到的長度和計時只差不到一秒。
+        capture.sec = 59.5;
+        await advance(40_000);
+        expect(recordingSessionService.getState().audioGapSec).toBeUndefined();
+
+        // 電腦太忙：又過了 60 秒，只多錄到 22 秒。
+        capture.sec = 81.5;
+        await advance(60_000);
+        expect(recordingSessionService.getState().audioGapSec).toBe(40);
+    });
+
+    it('暫停的時間不算沒錄到', async () => {
+        await recordingSessionService.start('c', 'l');
+        capture.sec = 30;
+        await advance(30_000);
+        await recordingSessionService.pause();
+        await advance(10 * MIN);
+        await recordingSessionService.resume();
+        capture.sec = 60;
+        await advance(30_000);
+        expect(recordingSessionService.getState().audioGapSec).toBeUndefined();
     });
 });
 
