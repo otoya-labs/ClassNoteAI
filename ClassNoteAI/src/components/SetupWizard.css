@@ -203,7 +203,9 @@
 
 /* ─── Requirements list ─────────────────────────────────── */
 .requirements-list {
-    max-height: 320px;
+    /* five rows (two checks + three models) without clipping the last one;
+       the card itself scrolls on short windows */
+    max-height: 360px;
     overflow-y: auto;
     margin-bottom: 18px;
 }

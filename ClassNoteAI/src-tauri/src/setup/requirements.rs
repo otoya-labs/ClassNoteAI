@@ -384,7 +384,7 @@ pub async fn check_all_requirements() -> Result<Vec<Requirement>, String> {
     requirements.push(Requirement {
         id: TRANSLATION_MODEL_ID.to_string(),
         name: "TranslateGemma 4B 翻譯模型".to_string(),
-        description: "用於本機即時中文翻譯（2.5 GB，可之後再裝）".to_string(),
+        description: "用於本機即時中文翻譯，可之後再裝".to_string(),
         category: RequirementCategory::Model,
         status: if crate::translation::gemma_model::is_present() {
             RequirementStatus::Installed
