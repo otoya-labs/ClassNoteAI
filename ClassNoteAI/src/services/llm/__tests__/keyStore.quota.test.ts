@@ -48,7 +48,8 @@ describe('keyStore — storage failure safety (W14)', () => {
         try {
             keyStore.set('anthropic', 'apiKey', 'sk-ant-foo');
             await __flushKeyStoreWrites();
-            expect(setSpy).not.toHaveBeenCalled();
+            // The only thing ever written is the non-secret in-use marker.
+            expect(setSpy.mock.calls.filter(([k]) => k !== 'classnote-credential-store-in-use')).toEqual([]);
             expect(localStorage.getItem('llm.default_user.anthropic.apiKey')).toBeNull();
         } finally {
             setSpy.mockRestore();

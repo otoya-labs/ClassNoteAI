@@ -117,8 +117,12 @@ function googleApiKeyStorageKey(): string {
 }
 
 /** Split the secret out of a settings object so the row persisted to SQLite never holds it. */
+function normalizeGoogleApiKey(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function splitSettingsSecrets(settings: AppSettings): { stripped: AppSettings; secret: string } {
-  const secret = settings.translation?.google_api_key?.trim() ?? '';
+  const secret = normalizeGoogleApiKey(settings.translation?.google_api_key);
   if (!settings.translation || settings.translation.google_api_key === undefined) {
     return { stripped: settings, secret };
   }
@@ -783,7 +787,14 @@ class StorageService {
         // row from an older build stays there (dropping it would lose it);
         // a new key is never written as plain text — it lasts this session
         // only, and keyStore has told the user.
-        keepPlaintext = (await this.readPlaintextGoogleApiKey()) === secret;
+        //
+        // If the row cannot be read we cannot tell whether it holds the
+        // only persisted copy — then it must not be rewritten at all.
+        const existing = await this.readPlaintextGoogleApiKey();
+        if (!existing.ok) {
+          throw new Error('無法儲存設定：憑證庫與設定資料暫時都無法存取，請稍後再試。');
+        }
+        keepPlaintext = existing.key === secret;
       }
     } else {
       secretStore.clear(secretKey);
@@ -791,13 +802,19 @@ class StorageService {
     await this.saveSetting('app_settings', JSON.stringify(keepPlaintext ? normalized : stripped));
   }
 
-  /** Google API key still sitting in the settings row from a pre-#167 build. */
-  private async readPlaintextGoogleApiKey(): Promise<string | undefined> {
+  /**
+   * Google API key still sitting in the settings row from a pre-#167
+   * build, normalised the same way as a newly entered one. `ok: false`
+   * means the row could not be read — NOT that it holds no key.
+   */
+  private async readPlaintextGoogleApiKey(): Promise<{ ok: true; key: string } | { ok: false }> {
     try {
       const raw = await this.getSetting('app_settings');
-      return raw ? (JSON.parse(raw) as AppSettings).translation?.google_api_key : undefined;
+      if (!raw) return { ok: true, key: '' };
+      const parsed = JSON.parse(raw) as AppSettings;
+      return { ok: true, key: normalizeGoogleApiKey(parsed.translation?.google_api_key) };
     } catch {
-      return undefined;
+      return { ok: false };
     }
   }
 
