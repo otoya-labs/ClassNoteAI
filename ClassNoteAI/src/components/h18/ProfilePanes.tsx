@@ -792,6 +792,38 @@ export function PTranslate() {
         return () => clearInterval(id);
     }, []);
 
+    // 下載是在後端跑的，離開這一頁再回來它還在跑。直接聽進度事件：有進度
+    // 就代表正在下載，按鈕顯示「下載中 N%」而不是變回可以再按一次的「下載」。
+    useEffect(() => {
+        let off: (() => void) | null = null;
+        let dead = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<{ downloaded: number; total: number }>('gemma-download-progress', (e) => {
+                    const { downloaded, total } = e.payload;
+                    setDownloadProgress({ downloaded, total });
+                    setDownloading(total === 0 || downloaded < total);
+                }),
+            )
+            .then((dispose) => {
+                if (dead) dispose();
+                else off = dispose;
+            })
+            .catch(() => undefined);
+        return () => {
+            dead = true;
+            off?.();
+        };
+    }, []);
+
+    // 模型已經在磁碟上了，就不可能還在下載。
+    useEffect(() => {
+        if (gemmaStatus?.model_present) {
+            setDownloading(false);
+            setDownloadProgress(undefined);
+        }
+    }, [gemmaStatus?.model_present]);
+
     /**
      * Handle the 下載 button click.
      *
