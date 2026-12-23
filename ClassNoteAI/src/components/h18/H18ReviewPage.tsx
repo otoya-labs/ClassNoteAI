@@ -1003,7 +1003,13 @@ export default function H18ReviewPage({
                                         `還有 ${result.failed} 句沒翻成功，可以再按一次。`,
                                     );
                                 } else {
-                                    toastService.success('譯文已補上', `補了 ${result.translated} 句。`);
+                                    toastService.success(
+                                        '譯文已補上',
+                                        `補了 ${result.translated} 句。` +
+                                            (result.keptExisting > 0
+                                                ? `另有 ${result.keptExisting} 句你已經自己填了譯文，沒有更動。`
+                                                : ''),
+                                    );
                                 }
                             } catch (err) {
                                 toastService.error(

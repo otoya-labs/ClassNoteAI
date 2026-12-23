@@ -47,7 +47,13 @@ import { summarizeStream } from './llm/tasks';
 import { resolveActiveProvider } from './llm/registry';
 import { buildDeviceChangeWarning, type RecordingInputSnapshot } from './recordingDeviceMonitor';
 import { toRelativeSeconds } from '../utils/subtitleTimestamp';
-import { acquireAsr, asrOwner, releaseAsr } from './asrExclusive';
+import {
+    ASR_ENGINE_STUCK_MESSAGE,
+    acquireAsr,
+    asrOwner,
+    isAsrEngineStuck,
+    releaseAsr,
+} from './asrExclusive';
 import { markTranscriptIncomplete } from './transcriptRepairFlag';
 import {
     recordingSessionSafetyService,
@@ -305,6 +311,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             );
         }
 
+        // 上一次用引擎的呼叫逾時了還沒回來（例如補字幕的收尾卡住）：鎖已經放掉，
+        // 但引擎還被那個呼叫占著，現在開始錄音只會卡在「準備錄音中」。明講原因。
+        if (isAsrEngineStuck()) {
+            throw new Error(ASR_ENGINE_STUCK_MESSAGE);
+        }
         // 辨識引擎一次只能給一件事用。這把鎖是同步拿的，「重新產生字幕」
         // 進行中按開始錄音會在這裡被擋下，不會兩邊搶同一個引擎。
         if (!acquireAsr('recording', lectureId)) {

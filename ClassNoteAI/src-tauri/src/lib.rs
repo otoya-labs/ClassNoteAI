@@ -3323,6 +3323,7 @@ pub fn run() {
             // Sync Extensions (New)
             delete_subtitles_by_lecture,
             replace_lecture_subtitles,
+            fill_missing_subtitle_translations,
             get_all_chat_sessions,
             save_chat_session,
             get_all_chat_messages,
@@ -4028,6 +4029,32 @@ async fn hard_delete_lectures_by_ids(
 /// cp75.34 — verify the parent lecture belongs to the caller before
 /// truncating the subtitle table for it. The single-row `delete_subtitle`
 /// has been gated since cp75.21; this whole-lecture variant was missed.
+#[derive(serde::Deserialize)]
+struct MissingTranslationFill {
+    id: String,
+    text_zh: String,
+}
+
+/// 補上譯文：只填「譯文仍是空的」那些句子，只動譯文欄位。回傳實際填入的句數。
+#[tauri::command]
+async fn fill_missing_subtitle_translations(
+    lecture_id: String,
+    items: Vec<MissingTranslationFill>,
+    user_id: Option<String>,
+) -> Result<usize, String> {
+    let manager = storage::get_db_manager()
+        .await
+        .map_err(|e| format!("數據庫未初始化: {}", e))?;
+    let db = manager
+        .get_db()
+        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+    let user = user_id.unwrap_or_else(|| "default_user".to_string());
+    verify_lecture_ownership(&db, &lecture_id, &user)?;
+    let pairs: Vec<(String, String)> = items.into_iter().map(|i| (i.id, i.text_zh)).collect();
+    db.fill_missing_subtitle_translations(&lecture_id, &pairs)
+        .map_err(|e| format!("補上譯文失敗: {}", e))
+}
+
 /// 一次交易換掉整堂課的字幕（從錄音重新產生字幕用）。失敗時舊字幕原封不動。
 #[tauri::command]
 async fn replace_lecture_subtitles(

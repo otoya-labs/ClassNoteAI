@@ -1,7 +1,7 @@
 /**
  * 從已存的錄音重新產生字幕：補回「錄音完整、字幕不完整」的課堂。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke as invokeRaw } from '@tauri-apps/api/core';
 
 const invoke = invokeRaw as unknown as ReturnType<typeof vi.fn>;
@@ -84,7 +84,14 @@ import {
     untranscribedTailSec,
 } from '../lectureRetranscribeService';
 import { subtitleStream } from '../streaming/subtitleStream';
-import { acquireAsr, asrOwner, releaseAsr, resetAsrExclusiveForTest } from '../asrExclusive';
+import {
+    ASR_ENGINE_STUCK_MESSAGE,
+    acquireAsr,
+    asrOwner,
+    isAsrEngineStuck,
+    releaseAsr,
+    resetAsrExclusiveForTest,
+} from '../asrExclusive';
 import { isTranscriptMarkedIncomplete, markTranscriptIncomplete } from '../transcriptRepairFlag';
 import { transcriptRepairHint } from '../lectureRetranscribeService';
 
@@ -288,5 +295,88 @@ describe('transcriptRepairHint', () => {
     it('沒有錄音就沒有東西可以補', () => {
         markTranscriptIncomplete('lec');
         expect(transcriptRepairHint('lec', 2434, live(10), false)).toBeNull();
+    });
+});
+
+describe('第七輪審查的反例：引擎卡住時鎖一定要放', () => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('補字幕失敗後收尾卡住：有期限，到期就放鎖，不會永遠不能錄音', async () => {
+        vi.useFakeTimers();
+        const { asrPipeline } = await import('../streaming/asrPipeline');
+        let finish!: () => void;
+        vi.mocked(asrPipeline.stop).mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+        asr.failAt = 1; // 第一塊就出錯 → 進清理 → 清理的收尾不回來
+
+        const task = retranscribeLecture('lec').catch((e) => e as Error);
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(asrOwner()).toBe('retranscribe'); // 還在期限內
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        expect(asrOwner()).toBeNull(); // 期限到：鎖放掉
+        expect(String(await task)).toContain('engine crashed'); // 使用者看到的是原本的失敗原因
+        // 引擎還被那個沒回來的收尾占著：標記卡住，讓開始錄音時明講。
+        expect(isAsrEngineStuck()).toBe(true);
+        await expect(retranscribeLecture('lec')).rejects.toThrow('字幕引擎沒有回應');
+        expect(asrOwner()).toBeNull();
+
+        // 那個呼叫後來自己回來了：標記自動解除，又可以正常使用。
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(isAsrEngineStuck()).toBe(false);
+        asr.failAt = -1;
+        pushed.length = 0;
+        const again = retranscribeLecture('lec');
+        await vi.advanceTimersByTimeAsync(31_000); // 等譯文那一步最多 30 秒
+        await expect(again).resolves.toMatchObject({ segmentCount: 2 });
+    });
+
+    it('審查原本的寫法：推進 21 分鐘後鎖不能還被占著', async () => {
+        vi.useFakeTimers();
+        const { asrPipeline } = await import('../streaming/asrPipeline');
+        let finish!: () => void;
+        vi.mocked(asrPipeline.stop).mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+        asr.failAt = 1;
+        const task = retranscribeLecture('lec').catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(21 * 60_000);
+        const held = asrOwner();
+        finish();
+        await task;
+        expect(held).toBeNull();
+    });
+
+    it('正常流程的每一步也有期限：開辨識段、送聲音、收尾卡住都會結束並放鎖', async () => {
+        vi.useFakeTimers();
+        const { asrPipeline } = await import('../streaming/asrPipeline');
+        const never = () => new Promise<never>(() => undefined);
+
+        vi.mocked(asrPipeline.start).mockImplementationOnce(never);
+        let task = retranscribeLecture('lec').catch((e) => e as Error);
+        await vi.advanceTimersByTimeAsync(121_000);
+        expect(String(await task)).toContain('字幕引擎沒有回應');
+        expect(asrOwner()).toBeNull();
+        expect(order).toEqual([]); // 舊字幕沒被動
+        resetAsrExclusiveForTest();
+
+        vi.mocked(asrPipeline.pushAudio).mockImplementationOnce(never);
+        task = retranscribeLecture('lec').catch((e) => e as Error);
+        await vi.advanceTimersByTimeAsync(121_000);
+        expect(String(await task)).toContain('字幕引擎沒有回應');
+        expect(asrOwner()).toBeNull();
+        expect(order).toEqual([]);
+        resetAsrExclusiveForTest();
+
+        vi.mocked(asrPipeline.stop).mockImplementationOnce(never);
+        task = retranscribeLecture('lec').catch((e) => e as Error);
+        await vi.advanceTimersByTimeAsync(61_000);
+        expect(String(await task)).toContain('字幕引擎沒有回應');
+        expect(asrOwner()).toBeNull();
+        expect(order).toEqual([]); // 收尾沒完成就不換字幕
+    });
+
+    it('給使用者看的訊息講清楚要做什麼', () => {
+        expect(ASR_ENGINE_STUCK_MESSAGE).toBe('字幕引擎沒有回應，請重新開啟 App 後再錄音。');
     });
 });
