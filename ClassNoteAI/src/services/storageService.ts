@@ -803,6 +803,36 @@ class StorageService {
   }
 
   /**
+   * Store an `app_settings` value that came from a backup file. Goes
+   * through the same split as `saveAppSettings`, so a Google API key in
+   * the file ends up in the credential store and never in the row.
+   *
+   * A backup WITHOUT a key must not delete the one this install already
+   * has (`saveAppSettings` treats an empty field as "the user cleared
+   * it"), so that case only writes the row.
+   */
+  private async importAppSettings(raw: string): Promise<void> {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      /* not JSON — handled below */
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      // Not a settings object, so there is no key to split out.
+      await this.saveSetting('app_settings', raw);
+      return;
+    }
+    const settings = normalizeAppSettings(parsed as AppSettings & Record<string, unknown>);
+    const { stripped, secret } = splitSettingsSecrets(settings);
+    if (secret) {
+      await this.saveAppSettings(settings);
+    } else {
+      await this.saveSetting('app_settings', JSON.stringify(stripped));
+    }
+  }
+
+  /**
    * Google API key still sitting in the settings row from a pre-#167
    * build, normalised the same way as a newly entered one. `ok: false`
    * means the row could not be read — NOT that it holds no key.
@@ -1027,7 +1057,13 @@ class StorageService {
       if (data.settings && typeof data.settings === 'object') {
         for (const [key, value] of Object.entries(data.settings) as [string, string][]) {
           try {
-            await this.saveSetting(key, String(value));
+            if (key === 'app_settings') {
+              // Never straight to the row: a backup from an older build
+              // carries the Google API key inside this value (#167).
+              await this.importAppSettings(String(value));
+            } else {
+              await this.saveSetting(key, String(value));
+            }
           } catch (error) {
             const errorMsg = `導入設置 ${key} 失敗: ${error instanceof Error ? error.message : String(error)}`;
             errors.push(errorMsg);
