@@ -30,11 +30,14 @@ describe('toTraditionalChinese', () => {
   it('converts the chapter titles the local model wrote in Simplified', async () => {
     expect(await toTraditionalChinese('课程介绍')).toBe('課程介紹');
     expect(await toTraditionalChinese('随机梯度下降')).toBe('隨機梯度下降');
-    expect(await toTraditionalChinese('梯度下降算法原理')).toBe('梯度下降演算法原理');
+    expect(await toTraditionalChinese('梯度下降算法原理')).toBe('梯度下降算法原理');
   });
 
-  it('uses Taiwan wording for common terms', async () => {
-    expect(await toTraditionalChinese('这个软件需要网络')).toBe('這個軟體需要網路');
+  it('changes characters only and keeps course terminology as written', async () => {
+    // the phrase-level table would turn these into 引數 / 區域性 / 函式
+    expect(await toTraditionalChinese('参数')).toBe('參數');
+    expect(await toTraditionalChinese('局部极小值')).toBe('局部極小值');
+    expect(await toTraditionalChinese('损失函数')).toBe('損失函數');
   });
 
   it('picks the right character from context', async () => {
@@ -50,7 +53,7 @@ describe('toTraditionalChinese', () => {
   it('does not touch fenced or inline code', async () => {
     const input = '请运行 `打印("发")`：\n```python\n# 这是注释\nprint("头发")\n```\n然后检查输出';
     const output = await toTraditionalChinese(input);
-    expect(output).toContain('請執行 `打印("发")`');
+    expect(output).toContain('請運行 `打印("发")`');
     expect(output).toContain('```python\n# 这是注释\nprint("头发")\n```');
     expect(output).toContain('然後檢查輸出');
   });

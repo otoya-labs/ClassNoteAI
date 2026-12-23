@@ -4,8 +4,12 @@
  * Local models often answer in Simplified Chinese even when the prompt asks
  * for 繁體中文 — chapter titles came out as 「课程介绍」. Rather than depend on
  * the model, everything an LLM writes for display or storage goes through
- * OpenCC (cn → twp: Traditional characters plus Taiwan wording) whenever the
- * user's target language is Traditional Chinese.
+ * OpenCC (cn → tw: Traditional characters in their Taiwan standard forms)
+ * whenever the user's target language is Traditional Chinese.
+ *
+ * Deliberately NOT the phrase-level 'twp' table: it rewrites vocabulary, and
+ * its IT-flavoured substitutions damage course terminology — 参数 became
+ * 引數 and 局部極小值 became 區域性極小值 in a machine-learning summary.
  *
  * Only Han characters are ever changed, so English, numbers and punctuation
  * pass through untouched. Code (fenced blocks and `inline` spans) is skipped
@@ -23,7 +27,7 @@ function loadConverter(): Promise<Convert> {
     converterPromise = Promise.all([
       import('opencc-js/core'),
       import('opencc-js/from/cn'),
-      import('opencc-js/to/twp'),
+      import('opencc-js/to/tw'),
     ])
       .then(([core, from, to]) => core.ConverterFactory(from.default, to.default))
       .catch((error) => {
