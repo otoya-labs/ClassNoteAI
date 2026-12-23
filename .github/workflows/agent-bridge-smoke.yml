@@ -1,6 +1,17 @@
 name: Agent Bridge Smoke
 
 on:
+  # Not a required check: it builds the desktop app, so it only runs when the
+  # pieces the UI flow touches change.
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ClassNoteAI/src/App.tsx'
+      - 'ClassNoteAI/src/components/h18/**'
+      - 'ClassNoteAI/src/services/agentAutomationService.ts'
+      - 'ClassNoteAI/scripts/cnai-agent.mjs'
+      - 'ClassNoteAI/scripts/dev-ephemeral.mjs'
+      - '.github/workflows/agent-bridge-smoke.yml'
   workflow_dispatch:
     inputs:
       launch_app:
@@ -37,6 +48,28 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # macOS only: sign in → create course → create lecture → recording page →
+      # home, in the real window on an empty profile. No microphone is opened.
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'macOS'
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os == 'macOS'
+        with:
+          workspaces: ClassNoteAI/src-tauri -> target
+
+      - name: UI flow smoke (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 60
+        run: |
+          bash src-tauri/scripts/bootstrap-vendor.sh
+          bash src-tauri/scripts/fetch-onnxruntime.sh
+          npm run agent:smoke:app -- --launch-app --ui-flow --isolated-home "$RUNNER_TEMP/cnai-home" --timeout-ms 2400000
+
+      - name: Show app launch log
+        if: failure() && runner.os == 'macOS'
+        run: tail -n 100 "$RUNNER_TEMP/cnai-home/app-launch.log"
 
       - name: Agent bridge contract smoke
         shell: bash

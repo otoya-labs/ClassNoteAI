@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -100,7 +100,7 @@ Usage:
   node scripts/cnai-agent.mjs ui navigate --path PATH [--json]
   node scripts/cnai-agent.mjs ui wait-for [--target ID|--selector CSS|--text TEXT] [--timeout-ms N] [--json]
   node scripts/cnai-agent.mjs call raw <command> [--json]
-  node scripts/cnai-agent.mjs smoke [--profile quick|frontend|release|app-bridge] [--json|--ndjson] [--dry-run] [--launch-app] [--keep-app] [--timeout-ms N]
+  node scripts/cnai-agent.mjs smoke [--profile quick|frontend|release|app-bridge] [--json|--ndjson] [--dry-run] [--launch-app] [--keep-app] [--timeout-ms N] [--ui-flow --isolated-home DIR]
 
 Commands:
   handshake       Print the machine-readable CLI capability contract.
@@ -154,6 +154,8 @@ function parseArgs(argv) {
     launchApp: false,
     keepApp: false,
     detach: false,
+    uiFlow: false,
+    isolatedHome: undefined,
     dev: false,
     port: undefined,
     file: undefined,
@@ -255,6 +257,10 @@ function parseArgs(argv) {
       options.launchApp = true;
     } else if (arg === '--keep-app') {
       options.keepApp = true;
+    } else if (arg === '--ui-flow') {
+      options.uiFlow = true;
+    } else if (arg === '--isolated-home') {
+      options.isolatedHome = args.shift();
     } else if (arg === '--detach') {
       options.detach = true;
     } else if (arg === '--dev') {
@@ -779,13 +785,21 @@ function appBridgeSmokeStepIds() {
 }
 
 async function runAppBridgeSmoke(options) {
+  // The UI flow creates a user, a course and a lecture, so it only ever runs
+  // against a throwaway profile that this process launched itself.
+  if (options.uiFlow && !options.dryRun && !(options.launchApp && options.isolatedHome)) {
+    throw new UsageError('--ui-flow requires --launch-app and --isolated-home DIR');
+  }
   const startedAt = nowIso();
   const results = [];
   let launchedProcess = null;
   let cleanupProcess = null;
   const smokeOptions = {
     ...options,
-    attachFile: options.attachFile || resolve(tmpdir(), `cnai-agent-bridge-${Date.now()}.json`),
+    // A throwaway profile must not leave its attach file in the real app data dir.
+    attachFile: options.isolatedHome
+      ? resolve(options.isolatedHome, 'agent-bridge.json')
+      : options.attachFile || resolve(tmpdir(), `cnai-agent-bridge-${Date.now()}.json`),
   };
 
   emitEvent(
@@ -836,7 +850,10 @@ async function runAppBridgeSmoke(options) {
       });
     }
 
-    for (const stepId of appBridgeSmokeStepIds().filter((id) => id !== 'launch')) {
+    for (const stepId of appBridgeSmokeStepIds()
+      .filter((id) => id !== 'launch')
+      // The UI flow signs in, which a fresh profile needs before AI state registers.
+      .flatMap((id) => (options.uiFlow && id === 'ui-ready' ? [id, 'ui-course-flow'] : [id]))) {
       const result = await runAppBridgeSmokeStep(stepId, smokeOptions, () => runAppBridgeCheck(stepId, smokeOptions));
       results.push(result);
       if (result.status === 'failed') break;
@@ -955,6 +972,9 @@ async function runAppBridgeCheck(stepId, options) {
   if (stepId === 'ai-config') {
     return waitForAiConfig(options);
   }
+  if (stepId === 'ui-course-flow') {
+    return runUiCourseFlow(options);
+  }
 
   const check = checks[stepId];
   if (!check) {
@@ -971,6 +991,49 @@ async function runAppBridgeCheck(stepId, options) {
     message: `${stepId} passed`,
     data: summarizeSmokePayload(payload),
   };
+}
+
+/**
+ * Sign in → create course → create lecture → recording page → home, in the
+ * real window. The record button is only waited for, never clicked, so the
+ * microphone stays closed.
+ */
+async function runUiCourseFlow(options) {
+  const agentId = (id) => `[data-agent-id="${id}"]`;
+  const home = 'button[aria-label="首頁"]';
+  const course = 'Smoke Course';
+  const act = async (kind, body) => {
+    const { code, payload } = await requestBridgeJson(`ui_${kind}`, { ...options, timeoutMs: 40_000 }, `/v1/ui/${kind}`, {
+      method: 'POST',
+      body,
+    });
+    if (code !== 0) {
+      throw new Error(`ui ${kind} ${body.selector} failed: ${payload.body?.result?.message ?? payload.body?.message ?? 'unknown'}`);
+    }
+  };
+  const waitFor = (selector) => act('wait-for', { selector, timeoutMs: 8000 });
+  const click = async (selector) => {
+    await waitFor(`${selector}:not([disabled])`);
+    await act('click', { selector });
+  };
+  const type = async (selector, text) => {
+    await waitFor(selector);
+    await act('type', { selector, text, clear: true });
+  };
+
+  await type(agentId('auth.username'), 'smoke');
+  await click(agentId('auth.submit'));
+  await click('button[aria-label="新增課程"]');
+  await type('[role="dialog"][aria-label="新增課程"] input[placeholder="例：計算機網路"]', course);
+  await click(agentId('course.create'));
+  await click(agentId('course.new-lecture'));
+  await waitFor(`${agentId('recording.start')}:not([disabled])`);
+  await click(home);
+  await waitFor(`button[aria-label="${course}"]`);
+  const { payload } = await requestBridgeJson('ui_tree', options, '/v1/ui/tree');
+  // The tree is pushed by the renderer shortly after each change.
+  if (!payload.body?.elements) throw new Error('ui tree unavailable after returning home');
+  return { status: 'passed', message: 'course → lecture → recording page → home passed' };
 }
 
 async function waitForAiConfig(options) {
@@ -1060,11 +1123,41 @@ function finishAppBridgeSmoke(options, startedAt, results) {
   return payload.status === 'passed' ? 0 : 1;
 }
 
+/**
+ * Point the app at an empty profile: data dir under `home`, with first-run
+ * setup marked complete so the model download wizard is skipped. Toolchain
+ * homes are pinned so cargo/rustup keep working under the fake HOME.
+ */
+function isolatedProfileEnv(home) {
+  const root = resolve(home);
+  const dataDir = process.platform === 'win32'
+    ? join(root, 'AppData', 'Roaming', 'com.classnoteai')
+    : process.platform === 'darwin'
+      ? join(root, 'Library', 'Application Support', 'com.classnoteai')
+      : join(root, '.local', 'share', 'com.classnoteai');
+  if (existsSync(dataDir)) {
+    throw new UsageError(`--isolated-home already holds app data: ${dataDir}`);
+  }
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'setup_complete.json'), JSON.stringify({ complete: true }));
+  return {
+    CARGO_HOME: process.env.CARGO_HOME || join(homedir(), '.cargo'),
+    RUSTUP_HOME: process.env.RUSTUP_HOME || join(homedir(), '.rustup'),
+    ...(process.platform === 'win32'
+      ? { APPDATA: join(root, 'AppData', 'Roaming') }
+      : { HOME: root, CFFIXED_USER_HOME: root }),
+  };
+}
+
 function launchAppForSmoke(options) {
-  const command = npmExec();
-  const args = ['run', 'tauri', '--', 'dev'];
+  // dev-ephemeral picks free ports and tears down the whole process tree.
+  const command = options.isolatedHome ? process.execPath : npmExec();
+  const args = options.isolatedHome
+    ? [join(PROJECT_ROOT, 'scripts', 'dev-ephemeral.mjs')]
+    : ['run', 'tauri', '--', 'dev'];
   const env = {
     ...process.env,
+    ...(options.isolatedHome ? isolatedProfileEnv(options.isolatedHome) : {}),
     CNAI_AGENT_BRIDGE: '1',
     CNAI_AGENT_ATTACH_FILE: options.attachFile,
   };
@@ -1075,10 +1168,14 @@ function launchAppForSmoke(options) {
   }
 
   const spec = spawnSpec({ command, args });
+  // The throwaway profile keeps the build / app output, so a failed launch can be read.
+  const log = options.isolatedHome
+    ? openSync(join(resolve(options.isolatedHome), 'app-launch.log'), 'a')
+    : 'ignore';
   const child = spawn(spec.command, spec.args, {
     cwd: PROJECT_ROOT,
     env,
-    stdio: 'ignore',
+    stdio: ['ignore', log, log],
     windowsHide: true,
   });
 

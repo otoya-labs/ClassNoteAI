@@ -318,6 +318,7 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
                             取消
                         </button>
                         <button
+                            data-agent-id="course.create"
                             type="button"
                             onClick={handleSubmit}
                             disabled={!canSubmit}
