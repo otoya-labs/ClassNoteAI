@@ -600,7 +600,15 @@ function useLocalTranslationMissing(
 }
 
 function SubPane({ session: liveSession, focus, follow, mode, fontSize, translation }: SubPaneProps) {
-    const session = liveSession;
+    // 結束錄音時服務會清空共用的字幕清單，之後遲到的辨識結果還會冒出半句
+    // 「即時轉錄」。儲存完成的卡片還蓋在這一頁上時，背景不該變成「0 句」加
+    // 一句殘字，所以結束後改顯示停止前最後看到的那份字幕。
+    const lastSegmentsRef = useRef(liveSession.segments);
+    const ended = liveSession.status === 'stopping' || liveSession.status === 'stopped';
+    if (!ended || liveSession.segments.length > 0) lastSegmentsRef.current = liveSession.segments;
+    const session = ended && liveSession.segments.length === 0
+        ? { ...liveSession, segments: lastSegmentsRef.current, currentText: '' }
+        : liveSession;
     const translationMissing = useLocalTranslationMissing(translation, liveSession.status);
     const last = session.segments[session.segments.length - 1];
     // Translation updates can also republish the last committed source
