@@ -845,8 +845,10 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             </div>
 
             {/* Draggable AI fab — drag to reposition + snap to nearest edge,
-                position persisted to localStorage. */}
-            {parsed.kind !== 'ai' && !aiDockOpen && (
+                position persisted to localStorage. Not on the settings page:
+                its controls sit on the right edge, exactly under the fab, and
+                the AI is still one click away in the rail (and on ⌘J). */}
+            {parsed.kind !== 'ai' && parsed.kind !== 'profile' && !aiDockOpen && (
                 <DraggableAIFab
                     onClick={() => setAiDockOpen(true)}
                     recording={isOnRecordingPage}
