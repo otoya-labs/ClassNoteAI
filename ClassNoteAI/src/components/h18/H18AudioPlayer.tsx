@@ -26,9 +26,12 @@ export interface H18AudioPlayerProps {
 
 function fmtTime(s: number): string {
     if (!isFinite(s) || s < 0) return '00:00';
-    const m = Math.floor(s / 60);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
     const sec = Math.floor(s % 60);
-    return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+    const mmss = `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+    // 超過一小時顯示成 時:分:秒（2:40:14），不要 160:14。
+    return h > 0 ? `${h}:${mmss}` : mmss;
 }
 
 function IconPlay() {
