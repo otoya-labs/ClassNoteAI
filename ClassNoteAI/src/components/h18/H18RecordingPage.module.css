@@ -687,3 +687,25 @@
     opacity: 0.4;
     cursor: not-allowed;
 }
+
+/* 字幕列上的提示（例如翻譯模型未安裝），點了會帶去設定頁 */
+.subHeadHint {
+    margin-left: auto;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-family: inherit;
+    color: var(--h18-accent);
+    background: transparent;
+    border: 1px solid var(--h18-border);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: border-color 160ms;
+}
+
+.subHeadHint:hover {
+    border-color: var(--h18-accent);
+}
+
+.subHeadHint + .subHeadCount {
+    margin-left: 0;
+}

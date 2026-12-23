@@ -42,12 +42,16 @@ import { usageTracker } from '../../services/llm/usageTracker';
 import LocalOpenAIForm from '../LocalOpenAIForm';
 import { getDefaultProvider, setDefaultProvider } from '../../services/llm/defaultProvider';
 import { LOCAL_PROVIDER_ID, readLocalConnection } from '../../services/llm/providers/local-openai';
-import { keyStore } from '../../services/llm/keyStore';
+import { credentialStoreName, keyStore } from '../../services/llm/keyStore';
 import { ChatGPTOAuthProvider } from '../../services/llm/providers/chatgpt-oauth';
 import { fetchCalendarFeed } from '../../services/canvasFeedService';
 import { saveCanvasCache } from '../../services/canvasCacheService';
 import CanvasPairingWizard, { type PairingChanges } from './CanvasPairingWizard';
 import { keymapService, ShortcutConflictError } from '../../services/keymapService';
+import {
+    MAX_RECORDING_HOUR_OPTIONS,
+    resolveMaxRecordingHours,
+} from '../../services/recordingSessionSafetyService';
 import {
     DEFAULT_KEYMAP,
     type ActionId,
@@ -768,6 +772,8 @@ export function PTranslate() {
     // TopBar TaskIndicator (S2.5) renders the same progress without a second
     // bar inside this pane.
     const [downloading, setDownloading] = useState(false);
+    // 2.5 GB 的下載要好幾分鐘，按鈕上也顯示百分比，不然只有一句「下載中…」。
+    const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number }>();
     // Tracker id is kept in a ref so the listen() callback can read the
     // current id without re-creating the closure each render.
     const downloadTaskIdRef = useRef<string | null>(null);
@@ -789,6 +795,38 @@ export function PTranslate() {
         const id = setInterval(refreshGemmaStatus, 5_000);
         return () => clearInterval(id);
     }, []);
+
+    // 下載是在後端跑的，離開這一頁再回來它還在跑。直接聽進度事件：有進度
+    // 就代表正在下載，按鈕顯示「下載中 N%」而不是變回可以再按一次的「下載」。
+    useEffect(() => {
+        let off: (() => void) | null = null;
+        let dead = false;
+        void import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<{ downloaded: number; total: number }>('gemma-download-progress', (e) => {
+                    const { downloaded, total } = e.payload;
+                    setDownloadProgress({ downloaded, total });
+                    setDownloading(total === 0 || downloaded < total);
+                }),
+            )
+            .then((dispose) => {
+                if (dead) dispose();
+                else off = dispose;
+            })
+            .catch(() => undefined);
+        return () => {
+            dead = true;
+            off?.();
+        };
+    }, []);
+
+    // 模型已經在磁碟上了，就不可能還在下載。
+    useEffect(() => {
+        if (gemmaStatus?.model_present) {
+            setDownloading(false);
+            setDownloadProgress(undefined);
+        }
+    }, [gemmaStatus?.model_present]);
 
     /**
      * Handle the 下載 button click.
@@ -835,6 +873,7 @@ export function PTranslate() {
                 speed_mbps: number;
                 eta_seconds: number | null;
             }>('gemma-download-progress', (e) => {
+                setDownloadProgress({ downloaded: e.payload.downloaded, total: e.payload.total });
                 const pct = e.payload.total > 0
                     ? Math.max(0, Math.min(1, e.payload.percent / 100))
                     : 0;
@@ -860,6 +899,7 @@ export function PTranslate() {
             if (unlisten) unlisten();
             downloadTaskIdRef.current = null;
             setDownloading(false);
+            setDownloadProgress(undefined);
         }
     };
 
@@ -971,6 +1011,7 @@ export function PTranslate() {
                                 active={v.present && (selected?.variant === v.variant || !canManage || sidecarBusy !== 'idle')}
                                 activeLabel={selected?.variant === v.variant ? '已選擇' : '已安裝'}
                                 downloading={downloading && v.variant === '4b'}
+                                progress={downloading && v.variant === '4b' ? downloadProgress : undefined}
                                 onSelect={() => handleStartSidecar(v.variant)}
                                 onDownload={v.variant === '4b' ? handleDownload : undefined}
                             />
@@ -985,6 +1026,7 @@ export function PTranslate() {
                             active={!!gemmaStatus?.model_present}
                             activeLabel="已選擇"
                             downloading={downloading}
+                            progress={downloading ? downloadProgress : undefined}
                             onDownload={handleDownload}
                         />
                     )}
@@ -1555,7 +1597,7 @@ function ProviderSetupModal({
                             />
                         </label>
                         <p className={s.modalHelp}>
-                            金鑰儲存在本機，連線時會傳給 GitHub 驗證身分。
+                            金鑰存放在{credentialStoreName()}，連線時會傳給 GitHub 驗證身分。
                             設為預設後，自動摘要與問答會將相關課堂文字傳給 GitHub Models。
                         </p>
                         {saveError && (
@@ -1605,7 +1647,7 @@ function ProviderSetupModal({
                                     </>
                                 ) : (
                                     <>
-                                        此功能使用非官方的 Codex 登入流程。授權後，憑證會儲存在本機，
+                                        此功能使用非官方的 Codex 登入流程。授權後，憑證會存放在{credentialStoreName()}，
                                         自動摘要與問答會將相關課堂文字傳給 OpenAI。
                                     </>
                                 )}
@@ -2031,6 +2073,26 @@ export function PAudio() {
                                     chunk_duration: 2,
                                     ...audioCfg,
                                     auto_switch_detection: v,
+                                },
+                            })
+                        }
+                    />
+                }
+            />
+
+            <PHead>錄音安全</PHead>
+            <PRow
+                label="單次錄音上限"
+                hint="忘記按結束時，錄到上限會自動結束並儲存。超過 30 分鐘沒有人聲時，也會先詢問要不要結束。"
+                right={
+                    <PSelect
+                        value={`${resolveMaxRecordingHours(settings?.recording?.maxDurationHours)} 小時`}
+                        options={MAX_RECORDING_HOUR_OPTIONS.map((h) => `${h} 小時`)}
+                        onChange={(label) =>
+                            update({
+                                recording: {
+                                    ...settings?.recording,
+                                    maxDurationHours: parseInt(label, 10),
                                 },
                             })
                         }

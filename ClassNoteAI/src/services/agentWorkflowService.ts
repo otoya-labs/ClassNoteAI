@@ -118,6 +118,7 @@ export async function runAgentWorkflow(
 export function useAgentWorkflowBridge() {
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
+    let disposed = false;
     void listen<AgentWorkflowRequest>(WORKFLOW_EVENT, async (event) => {
       const request = event.payload;
       const result = await runAgentWorkflow(request);
@@ -127,10 +128,14 @@ export function useAgentWorkflowBridge() {
         result,
       }).catch(() => undefined);
     }).then((dispose) => {
-      unlisten = dispose;
+      // StrictMode unmounts before `listen` resolves; a listener left behind
+      // would run every workflow twice (two imports racing on one temp file).
+      if (disposed) dispose();
+      else unlisten = dispose;
     }).catch(() => undefined);
 
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

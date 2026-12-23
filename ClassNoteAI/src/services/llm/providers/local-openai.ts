@@ -1,4 +1,4 @@
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from '../../httpClient';
 import { keyStore } from '../keyStore';
 import { completeOpenAICompatible, streamOpenAICompatible, type OpenAICompatConfig } from '../openai-compat';
 import { LLMError, type LLMModelInfo, type LLMProvider, type LLMRequest } from '../types';
@@ -69,7 +69,9 @@ function localRequestFailed(error: unknown): never {
 }
 
 export async function discoverLocalModels(endpoint: string): Promise<string[]> {
-  const response = await fetch(localEndpoint(endpoint) + '/models', {
+  const response = await httpFetch(localEndpoint(endpoint) + '/models', {
+    // Answer at once when the local server is not running.
+    retries: 0,
     maxRedirections: 0,
     connectTimeout: 5000,
     signal: AbortSignal.timeout(10000),

@@ -11,7 +11,7 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use super::progress::Progress;
-use super::requirements::ASR_MODEL_ID;
+use super::requirements::{ASR_MODEL_ID, TRANSLATION_MODEL_ID};
 use crate::asr::parakeet_model::{self, Variant};
 
 // Global cancellation flag
@@ -238,6 +238,26 @@ pub async fn install_requirements(
                         &format!("下載 Embedding 模型 ({})", local_file),
                         tx.clone(),
                         None,
+                    )
+                    .await?;
+                }
+            }
+            TRANSLATION_MODEL_ID => {
+                // Optional local translation model, same file the settings
+                // page downloads.
+                use crate::translation::gemma_model;
+                let dest = gemma_model::target_path()?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("創建目錄失敗: {}", e))?;
+                }
+                if !gemma_model::is_present() {
+                    download_file(
+                        gemma_model::MODEL_URL,
+                        &dest,
+                        TRANSLATION_MODEL_ID,
+                        "下載 TranslateGemma 4B 翻譯模型",
+                        tx.clone(),
+                        Some(gemma_model::EXPECTED_SIZE),
                     )
                     .await?;
                 }

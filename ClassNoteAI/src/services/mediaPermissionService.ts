@@ -79,6 +79,11 @@ class MediaPermissionService {
       throw new Error('目前環境不支援麥克風存取 API');
     }
 
+    // 開發用音檔來源啟用時絕不開真的麥克風：回一條無聲的假音訊流。
+    if (typeof __CNAI_DEV_AUDIO__ !== 'undefined' && __CNAI_DEV_AUDIO__) {
+      return new AudioContext().createMediaStreamDestination().stream;
+    }
+
     return navigator.mediaDevices.getUserMedia({ audio: constraints });
   }
 

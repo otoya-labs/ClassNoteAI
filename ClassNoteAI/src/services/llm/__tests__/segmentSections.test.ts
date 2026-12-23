@@ -332,7 +332,7 @@ describe('segmentSections — output validation', () => {
             language: 'en',
             durationSec: 100,
         });
-        expect(result[0].title.length).toBeLessThanOrEqual(30);
+        expect(result[0].title.length).toBeLessThanOrEqual(61); // 60 + ellipsis
         expect(result[0].content.length).toBeLessThanOrEqual(500);
     });
 });

@@ -18,6 +18,11 @@ export default defineConfig({
         coverage: {
             provider: 'v8',
             reporter: ['text', 'json', 'html'],
+            // Count every source file, so an untested new module lowers the numbers.
+            include: ['src/**/*.{ts,tsx}'],
+            // Floor set about one point under the 2026-12 baseline (lines 71.3,
+            // statements 69.2, functions 69.0, branches 63.7). Raise, do not lower.
+            thresholds: { lines: 70, statements: 68, functions: 68, branches: 62 },
             exclude: [
                 'node_modules/',
                 'src/test/',

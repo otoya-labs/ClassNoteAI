@@ -16,6 +16,13 @@ const hmrPort = Number.parseInt(process.env.VITE_HMR_PORT ?? '1421', 10);
 export default defineConfig(async ({ mode }) => ({
   plugins: [react()],
 
+  // 測試用音檔來源（src/services/devAudioFileSource.ts）只在建置時設了
+  // VITE_CNAI_DEV_AUDIO_FILE 才打包；沒設就是 false，相關程式整段不進成品。
+  define: {
+    // @ts-expect-error process is a nodejs global
+    __CNAI_DEV_AUDIO__: JSON.stringify(Boolean(process.env.VITE_CNAI_DEV_AUDIO_FILE)),
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent vite from obscuring rust errors

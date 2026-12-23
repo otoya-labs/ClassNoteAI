@@ -464,6 +464,12 @@
     font-family: var(--h18-font-mono);
 }
 
+/* CanvasRemindersPanel 自己沒有左右留白（首頁預覽由外層給），這裡補上
+   和 .rightHead / .kwBox 一樣的 20px，不然列表會貼齊欄邊。 */
+.remindersBox {
+    padding: 8px 20px 0;
+}
+
 .kwBox {
     padding: 8px 20px;
     display: flex;

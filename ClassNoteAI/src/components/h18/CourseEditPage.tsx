@@ -28,7 +28,8 @@ import {
     getCourseSyllabusState,
     getCourseSyllabusFailureReason,
 } from '../../services/storageService';
-import { selectPDFFile } from '../../services/fileService';
+import { selectPDFFile, readDroppedPDF } from '../../services/fileService';
+import { useTauriFileDrop } from '../../hooks/useTauriFileDrop';
 import type { AgentResult } from '../../services/courseUrlAgent';
 import CourseUrlAgentPanel from './CourseUrlAgentPanel';
 import { toastService } from '../../services/toastService';
@@ -175,6 +176,17 @@ function CourseEditor({
     }, [syllabusState]);
 
     /* ────────── missing-fields card after fresh AI completion ────────── */
+    const dropRef = useRef<HTMLButtonElement>(null);
+    const { isDragging } = useTauriFileDrop({
+        zoneRef: dropRef,
+        enabled: reimportMode === 'file' && !reimporting,
+        onDrop: (paths) => {
+            void readDroppedPDF(paths)
+                .then(setReimportPdf)
+                .catch((err: Error) => toastService.error('無法讀取課綱', err.message));
+        },
+    });
+
     const prevSyllabusStateRef = useRef(syllabusState);
     const [showMissingCard, setShowMissingCard] = useState(false);
     useEffect(() => {
@@ -728,18 +740,21 @@ function CourseEditor({
                     {reimportMode === 'file' && (
                         <div className={s.reimportBody}>
                             <button
+                                ref={dropRef}
                                 type="button"
-                                className={s.fileDrop}
+                                className={`${s.fileDrop} ${isDragging ? s.fileDropActive : ''}`}
                                 onClick={handlePickReimportFile}
                                 disabled={reimporting}
                             >
                                 <div className={s.fileDropIcon}>⎘</div>
                                 <div className={s.fileDropTitle}>
-                                    {reimportPdf
-                                        ? '已選新 PDF — 點擊更換'
-                                        : '點擊選擇新 PDF 檔案'}
+                                    {isDragging
+                                        ? '放開以匯入 PDF'
+                                        : reimportPdf
+                                            ? '已選新 PDF — 點擊更換'
+                                            : '點擊選擇新 PDF 檔案'}
                                 </div>
-                                <div className={s.fileDropHint}>PDF · 最多 50 MB</div>
+                                <div className={s.fileDropHint}>或拖放 PDF 到這裡 · 最多 50 MB</div>
                             </button>
                             {reimportPdf && (
                                 <div className={s.fileSelectedRow}>

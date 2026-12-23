@@ -73,7 +73,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // should clear the active user's stored provider credentials.
         if (label === 'logout') {
             try {
-                await clearAllKeys();
+                // clearAll never pretends: 'deferred' / 'failed' mean the keys
+                // are not (yet) gone from the credential store, and it has
+                // already told the user. Logging out still proceeds.
+                const cleared = await clearAllKeys();
+                if (cleared !== 'cleared') {
+                    console.warn(`[AuthContext.${label}] stored credentials not cleared yet: ${cleared}`);
+                }
             } catch (err) {
                 console.warn(`[AuthContext.${label}] keyStore clear failed`, err);
             }

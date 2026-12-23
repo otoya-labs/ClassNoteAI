@@ -62,6 +62,16 @@ import {
 } from '../../services/taskTrackerService';
 import { H18EmptyState } from './H18EmptyState';
 import { RegenerateMenu, type RegenerateTarget } from './RegenerateMenu';
+import { toastService } from '../../services/toastService';
+import {
+    retranscribeLecture,
+    transcriptRepairHint,
+} from '../../services/lectureRetranscribeService';
+import {
+    missingTranslationCount,
+    translateMissingSubtitles,
+} from '../../services/lectureTranslationService';
+import { confirmService } from '../../services/confirmService';
 import s from './H18ReviewPage.module.css';
 
 export interface H18ReviewPageProps {
@@ -82,9 +92,19 @@ function openCloudSettings() {
 
 function fmtTime(sec: number): string {
     if (!isFinite(sec) || sec < 0) return '00:00';
-    const m = Math.floor(sec / 60);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
     const s2 = Math.floor(sec % 60);
-    return `${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
+    const mmss = `${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
+    // 超過一小時的課堂顯示成 時:分:秒（2:40:14），不要 160:14。
+    return h > 0 ? `${h}:${mmss}` : mmss;
+}
+
+/** 「11 分 48 秒」這種給人讀的長度。 */
+function fmtSpan(sec: number): string {
+    const m = Math.floor(sec / 60);
+    const s2 = Math.round(sec % 60);
+    return m > 0 ? `${m} 分 ${s2} 秒` : `${s2} 秒`;
 }
 
 function translationOf(sub: Subtitle) {
@@ -124,6 +144,10 @@ export default function H18ReviewPage({
     });
     const [course, setCourse] = useState<Course | null>(null);
     const [subs, setSubs] = useState<Subtitle[]>([]);
+    // 錄音完整但字幕不完整（結束時來不及轉完）時，從錄音重新產生字幕。
+    const [retranscribe, setRetranscribe] = useState<{ lectureId: string; percent: number } | null>(null);
+    // 有英文沒有中文的句子（結束時翻譯來不及、或當時沒開翻譯）：逐句補翻。
+    const [retranslate, setRetranslate] = useState<{ lectureId: string; done: number; total: number } | null>(null);
     const [note, setNote] = useState<Note | null>(null);
     const [loading, setLoading] = useState(true);
 
@@ -904,6 +928,118 @@ export default function H18ReviewPage({
                     </div>
                 ) : (
                 <div className={s.transcript} ref={transcriptRef}>
+                    {(() => {
+                        const busy = retranscribe?.lectureId === lectureId;
+                        const hint = transcriptRepairHint(lectureId, lecture.duration, subs, !!lecture.audio_path);
+                        if (!busy && !hint) return null;
+                        const run = async () => {
+                            // 整堂重轉會換掉所有字幕，先講清楚再做。
+                            const ok = await confirmService.ask({
+                                title: '用錄音重新產生整堂字幕？',
+                                message:
+                                    '會把這堂課的錄音從頭再辨識一次，用新的字幕換掉現在的字幕。\n' +
+                                    '手動改過的字幕和精修過的內容會被換掉。\n' +
+                                    '錄音本身不會動；全部轉完才會更換，中途失敗或取消，現在的字幕都會保留。',
+                                confirmLabel: '重新產生字幕',
+                                cancelLabel: '先不要',
+                            });
+                            if (!ok) return;
+                            setRetranscribe({ lectureId, percent: 0 });
+                            try {
+                                const result = await retranscribeLecture(lectureId, (p) =>
+                                    setRetranscribe({ lectureId, percent: Math.floor(p.fraction * 100) }),
+                                );
+                                const fresh = await storageService.getSubtitles(lectureId);
+                                setSubs(fresh);
+                                toastService.success('字幕已補上', `這堂課現在有 ${result.segmentCount} 句字幕。`);
+                            } catch (err) {
+                                toastService.error(
+                                    '沒有補上字幕',
+                                    `${err instanceof Error ? err.message : String(err)} 原本的字幕沒有更動。`,
+                                );
+                            } finally {
+                                setRetranscribe(null);
+                            }
+                        };
+                        return (
+                            <div className={s.tailNotice} role="status">
+                                <span className={s.tailNoticeText}>
+                                    {busy
+                                        ? `正在從錄音重新產生字幕… ${retranscribe?.percent ?? 0}%（完成前原本的字幕不會動）`
+                                        : subs.length === 0
+                                          ? '這堂課有錄音，但還沒有字幕。'
+                                          : hint?.kind === 'tail'
+                                            ? `錄音的最後 ${fmtSpan(hint.missingSec)}沒有字幕（當時來不及轉完）。錄音是完整的。`
+                                            : '這堂課結束錄音時字幕沒有轉完，最後幾句可能沒有字幕。錄音是完整的。'}
+                                </span>
+                                <button
+                                    type="button"
+                                    className={s.tailNoticeBtn}
+                                    disabled={busy}
+                                    onClick={() => void run()}
+                                >
+                                    {busy ? '處理中…' : '補上字幕'}
+                                </button>
+                            </div>
+                        );
+                    })()}
+                    {(() => {
+                        const busy = retranslate?.lectureId === lectureId;
+                        const missing = missingTranslationCount(subs);
+                        // 只看英文的人不需要這個提示；正在重轉字幕時也先不提。
+                        if (lang === 'en' || retranscribe?.lectureId === lectureId) return null;
+                        if (!busy && missing === 0) return null;
+                        const run = async () => {
+                            setRetranslate({ lectureId, done: 0, total: missing });
+                            try {
+                                const result = await translateMissingSubtitles(lectureId, (done, total) =>
+                                    setRetranslate({ lectureId, done, total }),
+                                );
+                                const fresh = await storageService.getSubtitles(lectureId);
+                                setSubs(fresh);
+                                if (result.failed > 0) {
+                                    toastService.warning(
+                                        `補上了 ${result.translated} 句譯文`,
+                                        `還有 ${result.failed} 句沒翻成功，可以再按一次。`,
+                                    );
+                                } else {
+                                    toastService.success(
+                                        '譯文已補上',
+                                        `補了 ${result.translated} 句。` +
+                                            (result.keptExisting > 0
+                                                ? `另有 ${result.keptExisting} 句你已經自己填了譯文，沒有更動。`
+                                                : ''),
+                                    );
+                                }
+                            } catch (err) {
+                                toastService.error(
+                                    '沒有補上譯文',
+                                    err instanceof Error ? err.message : String(err),
+                                );
+                            } finally {
+                                setRetranslate(null);
+                            }
+                        };
+                        return (
+                            <div className={s.tailNotice} role="status">
+                                <span className={s.tailNoticeText}>
+                                    {busy
+                                        ? `正在補上譯文… ${retranslate?.done ?? 0}／${retranslate?.total ?? missing} 句`
+                                        : missing === subs.length
+                                          ? '這堂課的字幕還沒有中文翻譯。'
+                                          : `有 ${missing} 句字幕還沒有中文翻譯。`}
+                                </span>
+                                <button
+                                    type="button"
+                                    className={s.tailNoticeBtn}
+                                    disabled={busy}
+                                    onClick={() => void run()}
+                                >
+                                    {busy ? '處理中…' : '補上譯文'}
+                                </button>
+                            </div>
+                        );
+                    })()}
                     {subs.length > 0 && <div className={s.transcriptControls}>
                         <span className={s.transcriptHead}>
                             完整逐字稿 · {paragraphs.length} 段 · {subs.length} 句

@@ -573,6 +573,175 @@ mod tests {
         assert_eq!(src, "live");
     }
 
+    fn sub_for(lecture: &str, ts: f64, text: &str) -> crate::storage::models::Subtitle {
+        crate::storage::models::Subtitle::new(
+            lecture.to_string(),
+            ts,
+            text.to_string(),
+            None,
+            "rough".to_string(),
+            None,
+        )
+    }
+
+    /// 補上譯文：已有譯文（含精修譯文）的句子不被蓋，沒有的才填。
+    #[test]
+    fn fill_missing_translations_never_overwrites_an_existing_translation() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        let empty = sub_for("l1", 0.0, "no translation yet");
+        let mut manual = sub_for("l1", 5.0, "typed by the user meanwhile");
+        manual.text_zh = Some("手動譯文".to_string());
+        let mut refined = sub_for("l1", 9.0, "has a refined translation");
+        refined.fine_translation = Some("精修譯文".to_string());
+        let mut blank = sub_for("l1", 12.0, "whitespace only");
+        blank.text_zh = Some("   ".to_string());
+        db.save_subtitles(&[empty.clone(), manual.clone(), refined.clone(), blank.clone()])
+            .unwrap();
+
+        let filled = db
+            .fill_missing_subtitle_translations(
+                "l1",
+                &[
+                    (empty.id.clone(), "機器譯文一".to_string()),
+                    (manual.id.clone(), "機器譯文二".to_string()),
+                    (refined.id.clone(), "機器譯文三".to_string()),
+                    (blank.id.clone(), "機器譯文四".to_string()),
+                    ("no-such-id".to_string(), "機器譯文五".to_string()),
+                    (empty.id.clone(), "  ".to_string()),
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(filled, 2, "只有兩句原本沒有譯文");
+        let got = db.get_subtitles("l1").unwrap();
+        let zh: Vec<Option<&str>> = got.iter().map(|s| s.text_zh.as_deref()).collect();
+        assert_eq!(
+            zh,
+            vec![Some("機器譯文一"), Some("手動譯文"), None, Some("機器譯文四")]
+        );
+        assert_eq!(got[2].fine_translation.as_deref(), Some("精修譯文"));
+    }
+
+    /// 補上譯文只動譯文欄位：這段期間其他欄位被改過也不會被舊資料蓋回去。
+    #[test]
+    fn fill_missing_translations_touches_only_the_translation_column() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        let mut sub = sub_for("l1", 3.5, "original text");
+        sub.confidence = Some(0.42);
+        db.save_subtitles(&[sub.clone()]).unwrap();
+        // 補譯文進行期間，使用者改了原文並做了精修（但還沒有譯文）。
+        db.conn()
+            .execute(
+                "UPDATE subtitles SET text_en = 'edited by the user', fine_text = 'refined text', \
+                 speaker_role = 'teacher', source = 'edited' WHERE id = ?1",
+                [&sub.id],
+            )
+            .unwrap();
+
+        let filled = db
+            .fill_missing_subtitle_translations("l1", &[(sub.id.clone(), "譯文".to_string())])
+            .unwrap();
+
+        assert_eq!(filled, 1);
+        let got = db.get_subtitles("l1").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text_zh.as_deref(), Some("譯文"));
+        assert_eq!(got[0].text_en, "edited by the user");
+        assert_eq!(got[0].fine_text.as_deref(), Some("refined text"));
+        assert_eq!(got[0].speaker_role.as_deref(), Some("teacher"));
+        assert_eq!(got[0].source, "edited");
+        assert_eq!(got[0].timestamp, 3.5);
+        assert_eq!(got[0].confidence, Some(0.42));
+        assert_eq!(got[0].created_at, sub.created_at);
+    }
+
+    /// 別堂課的句子編號不會被動到。
+    #[test]
+    fn fill_missing_translations_is_scoped_to_the_lecture() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        let sub = sub_for("l1", 0.0, "belongs to l1");
+        db.save_subtitles(&[sub.clone()]).unwrap();
+
+        let filled = db
+            .fill_missing_subtitle_translations("other-lecture", &[(sub.id.clone(), "譯文".to_string())])
+            .unwrap();
+
+        assert_eq!(filled, 0);
+        assert_eq!(db.get_subtitles("l1").unwrap()[0].text_zh, None);
+    }
+
+    /// 從錄音重新產生字幕：整堂換掉，別堂課不受影響。
+    #[test]
+    fn replace_lecture_subtitles_swaps_the_whole_lecture() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        db.save_subtitles(&[sub_for("l1", 0.0, "old one"), sub_for("l1", 5.0, "old two")])
+            .unwrap();
+
+        let n = db
+            .replace_lecture_subtitles(
+                "l1",
+                &[
+                    sub_for("l1", 0.0, "new one"),
+                    sub_for("l1", 4.0, "new two"),
+                    sub_for("l1", 9.0, "new three"),
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(n, 3);
+        let got = db.get_subtitles("l1").unwrap();
+        let texts: Vec<&str> = got.iter().map(|s| s.text_en.as_str()).collect();
+        assert_eq!(texts, vec!["new one", "new two", "new three"]);
+    }
+
+    /// 存新字幕存到一半失敗：舊字幕必須原封不動（刪除那一步要被還原）。
+    #[test]
+    fn replace_lecture_subtitles_keeps_old_rows_when_saving_fails_midway() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        db.save_subtitles(&[sub_for("l1", 0.0, "old one"), sub_for("l1", 5.0, "old two")])
+            .unwrap();
+        // 模擬磁碟寫到一半出錯：第二筆新字幕寫入時讓資料庫報錯。
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON subtitles \
+                 WHEN NEW.text_en = 'BOOM' \
+                 BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END;",
+            )
+            .unwrap();
+
+        let result = db.replace_lecture_subtitles(
+            "l1",
+            &[sub_for("l1", 0.0, "new one"), sub_for("l1", 4.0, "BOOM")],
+        );
+
+        assert!(result.is_err(), "存檔失敗要回報錯誤");
+        let got = db.get_subtitles("l1").unwrap();
+        let texts: Vec<&str> = got.iter().map(|s| s.text_en.as_str()).collect();
+        assert_eq!(texts, vec!["old one", "old two"], "舊字幕不能少也不能混進新的");
+    }
+
+    /// 空清單與混到別堂課的資料都拒絕，而且不動原本的字幕。
+    #[test]
+    fn replace_lecture_subtitles_refuses_empty_or_foreign_rows() {
+        let db = make_test_db();
+        seed_minimal(&db);
+        db.save_subtitles(&[sub_for("l1", 0.0, "old one")]).unwrap();
+
+        assert!(db.replace_lecture_subtitles("l1", &[]).is_err());
+        assert!(db
+            .replace_lecture_subtitles("l1", &[sub_for("other-lecture", 0.0, "x")])
+            .is_err());
+
+        let got = db.get_subtitles("l1").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text_en, "old one");
+    }
+
     #[test]
     fn save_and_get_subtitle_round_trips_new_fields() {
         let db = make_test_db();

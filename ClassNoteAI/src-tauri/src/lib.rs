@@ -24,10 +24,12 @@ pub mod paths;
 // 統一下載管理模塊
 pub mod diagnostics;
 pub mod agent_bridge;
+mod agent_bridge_capture;
 pub mod downloads;
 // 同步模塊
 // Localhost OAuth callback listener (for ChatGPT OAuth sign-in)
 mod oauth;
+mod secrets;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;
 // GPU backend detection (CUDA via nvidia-smi, Metal via cfg, Vulkan via filesystem)
@@ -3012,20 +3014,33 @@ pub fn run() {
     // No-op on macOS/Linux. Must run before any reqwest client is built.
     utils::sys_proxy::apply_system_proxy_env();
 
-    tauri::Builder::default()
-        // Single-instance MUST be the first plugin so it intercepts
-        // before any other plugin grabs a resource lock. Second launch
-        // calls the callback with the new argv and exits; we pull the
-        // existing main window to the front. See Cargo.toml note on
-        // why this app can't run two instances concurrently.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Single-instance MUST be the first plugin so it intercepts
+    // before any other plugin grabs a resource lock. Second launch
+    // calls the callback with the new argv and exits; we pull the
+    // existing main window to the front. See Cargo.toml note on
+    // why this app can't run two instances concurrently.
+    //
+    // 測試用例外：CNAI_ALLOW_MULTI_INSTANCE=1 時不掛這把鎖。鎖的位置寫死在
+    // /tmp/com_classnoteai_si.sock，和資料夾無關，所以用獨立 HOME 啟動的
+    // 測試實例會被使用者正在用的那個擋掉。只給各自有獨立資料夾的自動化
+    // 測試用。
+    //
+    // 發行的正式版不認這個變數：只有除錯版，或編譯時加了
+    // `--features test-multi-instance` 的建置才會看它。
+    let allow_multi_instance = (cfg!(debug_assertions) || cfg!(feature = "test-multi-instance"))
+        && std::env::var_os("CNAI_ALLOW_MULTI_INSTANCE").is_some();
+    if !allow_multi_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(
             tauri_plugin_log::Builder::new()
                 .targets([
@@ -3170,6 +3185,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            secrets::secure_store_load,
+            secrets::secure_store_put,
+            secrets::secure_store_remove,
             open_devtools,
             close_devtools,
             agent_bridge::agent_bridge_update_ui_state,
@@ -3304,6 +3322,8 @@ pub fn run() {
             hard_delete_lectures_by_ids,
             // Sync Extensions (New)
             delete_subtitles_by_lecture,
+            replace_lecture_subtitles,
+            fill_missing_subtitle_translations,
             get_all_chat_sessions,
             save_chat_session,
             get_all_chat_messages,
@@ -4009,6 +4029,51 @@ async fn hard_delete_lectures_by_ids(
 /// cp75.34 — verify the parent lecture belongs to the caller before
 /// truncating the subtitle table for it. The single-row `delete_subtitle`
 /// has been gated since cp75.21; this whole-lecture variant was missed.
+#[derive(serde::Deserialize)]
+struct MissingTranslationFill {
+    id: String,
+    text_zh: String,
+}
+
+/// 補上譯文：只填「譯文仍是空的」那些句子，只動譯文欄位。回傳實際填入的句數。
+#[tauri::command]
+async fn fill_missing_subtitle_translations(
+    lecture_id: String,
+    items: Vec<MissingTranslationFill>,
+    user_id: Option<String>,
+) -> Result<usize, String> {
+    let manager = storage::get_db_manager()
+        .await
+        .map_err(|e| format!("數據庫未初始化: {}", e))?;
+    let db = manager
+        .get_db()
+        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+    let user = user_id.unwrap_or_else(|| "default_user".to_string());
+    verify_lecture_ownership(&db, &lecture_id, &user)?;
+    let pairs: Vec<(String, String)> = items.into_iter().map(|i| (i.id, i.text_zh)).collect();
+    db.fill_missing_subtitle_translations(&lecture_id, &pairs)
+        .map_err(|e| format!("補上譯文失敗: {}", e))
+}
+
+/// 一次交易換掉整堂課的字幕（從錄音重新產生字幕用）。失敗時舊字幕原封不動。
+#[tauri::command]
+async fn replace_lecture_subtitles(
+    lecture_id: String,
+    subtitles: Vec<storage::Subtitle>,
+    user_id: Option<String>,
+) -> Result<usize, String> {
+    let manager = storage::get_db_manager()
+        .await
+        .map_err(|e| format!("數據庫未初始化: {}", e))?;
+    let db = manager
+        .get_db()
+        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+    let user = user_id.unwrap_or_else(|| "default_user".to_string());
+    verify_lecture_ownership(&db, &lecture_id, &user)?;
+    db.replace_lecture_subtitles(&lecture_id, &subtitles)
+        .map_err(|e| format!("更換字幕失敗，原本的字幕沒有更動: {}", e))
+}
+
 #[tauri::command]
 async fn delete_subtitles_by_lecture(
     lecture_id: String,

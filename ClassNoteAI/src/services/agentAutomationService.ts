@@ -70,7 +70,7 @@ export type AgentUiState = {
 
 type AgentUiAction = {
   actionId: string;
-  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for';
+  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for' | 'query';
   target?: string;
   selector?: string;
   text?: string;
@@ -80,13 +80,25 @@ type AgentUiAction = {
   timeoutMs?: number;
 };
 
+type AgentUiQueryMatch = {
+  tag: string;
+  className: string;
+  text: string;
+  html: string;
+  visible: boolean;
+  bounds: { x: number; y: number; width: number; height: number };
+};
+
 type AgentActionResult = {
   status: 'ok' | 'failed' | 'timeout';
   message?: string;
   state?: AgentUiState;
+  matches?: AgentUiQueryMatch[];
+  matchCount?: number;
 };
 
 const autoIds = new WeakMap<Element, string>();
+let autoIdSeq = 0;
 
 export function collectAgentUiState(doc: Document = document): AgentUiState {
   const elements = Array.from(doc.querySelectorAll(INTERACTIVE_SELECTOR))
@@ -139,6 +151,10 @@ export async function performAgentUiAction(action: AgentUiAction, doc: Document 
 
     if (action.kind === 'wait-for') {
       return waitForAction(action, doc);
+    }
+
+    if (action.kind === 'query') {
+      return queryAction(action, doc);
     }
 
     if (action.kind === 'key') {
@@ -206,7 +222,10 @@ export function useAgentAutomationBridge() {
       }).catch(() => undefined);
       updateState();
     }).then((dispose) => {
-      unlisten = dispose;
+      // StrictMode unmounts before `listen` resolves; a listener left behind
+      // would run every UI action twice.
+      if (disposed) dispose();
+      else unlisten = dispose;
     }).catch(() => undefined);
 
     updateState();
@@ -279,7 +298,14 @@ function getAgentId(element: Element, index: number): string {
     || element.textContent
     || '',
   ).slice(0, 32).replace(/[^a-z0-9]+/giu, '-').replace(/^-|-$/gu, '').toLowerCase();
-  const id = `auto:${tag}:${index}${label ? `:${label}` : ''}`;
+  // Number from a counter, not from the element's position in this snapshot:
+  // ids are remembered per element, so a button that appears later could be
+  // handed a position another live element already owns. Two different
+  // buttons then shared one id and `ui click --target` hit the wrong one
+  // (labels are stripped to ASCII, so Chinese-labelled buttons collide often).
+  void index;
+  autoIdSeq += 1;
+  const id = `auto:${tag}:${autoIdSeq}${label ? `:${label}` : ''}`;
   autoIds.set(element, id);
   element.setAttribute('data-agent-auto-id', id);
   return id;
@@ -322,6 +348,22 @@ function setElementText(element: HTMLElement, text: string, clear: boolean) {
     element.dispatchEvent(new Event('change', { bubbles: true }));
     return;
   }
+  if (element instanceof HTMLSelectElement) {
+    // 下拉選單：用選項的值或顯示文字來選，讓 React 的 onChange 收得到。
+    const wanted = text.trim();
+    const option = Array.from(element.options).find(
+      (o) => o.value === wanted || (o.textContent ?? '').trim() === wanted,
+    );
+    if (!option) return;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    if (setter) {
+      setter.call(element, option.value);
+    } else {
+      element.value = option.value;
+    }
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
   if (element.isContentEditable) {
     if (clear) element.textContent = '';
     document.execCommand?.('insertText', false, text);
@@ -343,9 +385,40 @@ async function waitForAction(action: AgentUiAction, doc: Document): Promise<Agen
   return { status: 'timeout', message: 'wait-for timed out', state: collectAgentUiState(doc) };
 }
 
+/**
+ * 把 `Meta+k`、`Ctrl+Shift+P` 這類寫法拆成按鍵與修飾鍵。
+ * 沒有 `+` 的（`Enter`、`Escape`、單一個 `+`）原樣當按鍵；修飾鍵名稱不認得時
+ * 也整串原樣當按鍵。`Cmd`／`Command` 等同 `Meta`，`Option` 等同 `Alt`，
+ * `Control` 等同 `Ctrl`。
+ */
+export function parseAgentKey(spec: string): {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+} {
+  const plain = { key: spec, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false };
+  const parts = spec.split('+');
+  if (parts.length < 2 || parts.some((part) => part === '')) {
+    return plain;
+  }
+  const init = { ...plain, key: parts[parts.length - 1] };
+  for (const mod of parts.slice(0, -1)) {
+    const m = mod.trim().toLowerCase();
+    if (m === 'meta' || m === 'cmd' || m === 'command') init.metaKey = true;
+    else if (m === 'ctrl' || m === 'control') init.ctrlKey = true;
+    else if (m === 'shift') init.shiftKey = true;
+    else if (m === 'alt' || m === 'option') init.altKey = true;
+    else return plain;
+  }
+  return init;
+}
+
 function dispatchKeyboard(key: string, target: Element) {
-  target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
-  target.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+  const init = { ...parseAgentKey(key), bubbles: true, cancelable: true };
+  target.dispatchEvent(new KeyboardEvent('keydown', init));
+  target.dispatchEvent(new KeyboardEvent('keyup', init));
 }
 
 function ok(doc: Document): AgentActionResult {
@@ -383,4 +456,42 @@ function cssEscape(value: string): string {
     return CSS.escape(value);
   }
   return value.replace(/["\\]/gu, '\\$&');
+}
+
+const QUERY_MATCH_LIMIT = 40;
+const QUERY_TEXT_LIMIT = 4000;
+const QUERY_HTML_LIMIT = 1500;
+
+/**
+ * Read-only DOM query for agents: returns text / markup of every element
+ * matching a CSS selector, so non-interactive content (subtitles, notes,
+ * status text, CSS classes) can be asserted without a screenshot.
+ */
+function queryAction(action: AgentUiAction, doc: Document): AgentActionResult {
+  if (!action.selector) {
+    return failed('query requires --selector');
+  }
+  let nodes: Element[];
+  try {
+    nodes = Array.from(doc.querySelectorAll(action.selector));
+  } catch {
+    return failed(`invalid selector: ${action.selector}`);
+  }
+  const matches = nodes.slice(0, QUERY_MATCH_LIMIT).map((node) => {
+    const rect = node.getBoundingClientRect();
+    return {
+      tag: node.tagName.toLowerCase(),
+      className: typeof node.className === 'string' ? node.className : '',
+      text: normalizeText((node as HTMLElement).innerText || node.textContent || '').slice(0, QUERY_TEXT_LIMIT),
+      html: node.outerHTML.slice(0, QUERY_HTML_LIMIT),
+      visible: node instanceof HTMLElement ? isVisible(node) : rect.width > 0 && rect.height > 0,
+      bounds: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  });
+  return { status: 'ok', matches, matchCount: nodes.length };
 }

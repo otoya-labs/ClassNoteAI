@@ -22,6 +22,11 @@ default = ["candle-embed", "speaker-diarization"]
 # Candle embedding - 使用 Candle 框架進行文本 Embedding（預設啟用）
 candle-embed = ["candle-core", "candle-nn", "candle-transformers", "hf-hub"]
 nmt-local = []
+# 測試用：讓「CNAI_ALLOW_MULTI_INSTANCE=1 略過單一實例鎖」在正式版（release）
+# 建置也有效。預設關閉，所以發行的正式版不認這個環境變數；除錯版一律認。
+# 要用正式版同時開多個各自獨立資料夾的測試實例時：
+#   npx tauri build --no-bundle --features test-multi-instance
+test-multi-instance = []
 speaker-diarization = ["parakeet-rs/sortformer"]
 gpu-directml = ["ort/directml", "parakeet-rs/directml"]
 gpu-coreml = ["ort/coreml", "parakeet-rs/coreml"]
@@ -133,6 +138,10 @@ dirs = "5"
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 tauri-plugin-http = "2"
 tauri-plugin-process = "2"
+# OS credential store for LLM API keys + OAuth tokens — see src/secrets.rs.
+# keyring-core is the API; the platform stores are target-specific deps
+# below (macOS Keychain, Windows Credential Manager).
+keyring-core = "1.1"
 # Stay on `load-dynamic`: tried `download-binaries` on 2026-04-25
 # (now that ct2rs / sentencepiece-sys are gone) but tokenizers'
 # transitive `esaxx-rs` is built with /MT (static CRT) while ort's
@@ -190,8 +199,14 @@ tempfile = "3.8"
 candle-core = { version = "0.9", optional = true, features = ["metal"] }
 candle-nn = { version = "0.9", optional = true, features = ["metal"] }
 candle-transformers = { version = "0.9", optional = true, features = ["metal"] }
+# Agent bridge webview pixel capture (WKWebView takeSnapshot). Both crates
+# are already in the tree through wry/tao, so this adds no new downloads.
+objc2 = "0.6"
+block2 = "0.6"
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
 # Win32 LibraryLoader APIs (`AddDllDirectory`, `SetDefaultDllDirectories`).
 # Used by `utils::onnx::init_onnx` to make Windows' transitive-dep search
 # look in the bundled-DLL directory FIRST, before the legacy

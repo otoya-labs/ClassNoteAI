@@ -549,6 +549,7 @@ export default function CourseDetailPage({
                             </div>
                         </div>
                         <button
+                            data-agent-id={inProgress ? undefined : 'course.new-lecture'}
                             type="button"
                             onClick={
                                 inProgress
@@ -625,8 +626,11 @@ export default function CourseDetailPage({
                                 ● 已完成 · {completedCount}
                             </div>
                             <div className={s.lecturesGroup}>
-                                {sortedLectures.filter((l) => l.status === 'completed').map((lec, idx) => {
-                                    const n = sortedLectures.length - idx;
+                                {sortedLectures.filter((l) => l.status === 'completed').map((lec) => {
+                                    // Number by position among ALL lectures: counting only the
+                                    // completed ones shifted every label when a 待錄音 lecture
+                                    // existed (第 3 堂 was shown as L4).
+                                    const n = sortedLectures.length - sortedLectures.indexOf(lec);
                                     return (
                                         <button
                                             type="button"
@@ -819,6 +823,7 @@ export default function CourseDetailPage({
                 )}
 
                 <div className={s.rightHead}>這堂課的提醒</div>
+                <div className={s.remindersBox}>
                 <CanvasRemindersPanel
                     course={course}
                     onOpenIntegrations={() => window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
@@ -832,6 +837,7 @@ export default function CourseDetailPage({
                     }
                     onEditCourse={onEditCourse}
                 />
+                </div>
 
                 {keywords.length > 0 && (
                     <>

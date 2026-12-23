@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { FileText, BookOpen } from 'lucide-react';
 import type { AppSettings, Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
@@ -90,6 +90,21 @@ export default function H18RecordingPage({
         savedDuration?: number;
     } | null>(null);
     const finishOpen = finishSnapshot?.lectureId === lectureId;
+
+    // 安全閥自動結束（靜音太久／達時數上限）不會經過 handleStop，
+    // 這裡補開同一個儲存進度畫面，使用者回來時看得到結果。
+    const autoFinishShownRef = useRef<string | null>(null);
+    const autoStopped = !differentLecture && !!shared.state.autoStopReason
+        && (session.status === 'stopping' || session.status === 'stopped');
+    useEffect(() => {
+        if (!autoStopped || autoFinishShownRef.current === lectureId) return;
+        autoFinishShownRef.current = lectureId;
+        setFinishSnapshot(prev => prev ?? {
+            lectureId,
+            count: session.segments.length,
+            elapsed: session.elapsed,
+        });
+    }, [autoStopped, lectureId, session.segments.length, session.elapsed]);
 
     // Map session.stopPhase → step index. While the user is on the
     // overlay we read the real phase from useRecordingSession instead
@@ -365,6 +380,7 @@ export default function H18RecordingPage({
                     follow={followMode}
                     mode={settings?.subtitle?.display_mode ?? 'both'}
                     fontSize={settings?.subtitle?.font_size}
+                    translation={settings?.translation}
                 />
             </div>
 
@@ -380,6 +396,7 @@ export default function H18RecordingPage({
 
                 {/* idle 狀態 = 明確紅色 ● 開始錄音；其他狀態走 pause/resume/finished */}
                 <button
+                    data-agent-id={session.status === 'idle' ? 'recording.start' : undefined}
                     type="button"
                     onClick={isRunning ? handlePauseResume : handleStart}
                     disabled={otherBusy || starting || (session.status === 'idle' && (importing || lecture?.id !== lectureId))
@@ -433,6 +450,22 @@ export default function H18RecordingPage({
                  *  shown on next mount). Sprint 2 真實 6-step pipeline 完成後
                  *  才會看到 transcribe → segment → index 全程；目前最常見的
                  *  自然觀察是 transcribe → done 跟 failed。 */}
+                {session.status === 'recording' && !!shared.state.asrLagSec && !differentLecture && (
+                    <span
+                        className={s.transportStatus}
+                        title="這台電腦辨識的速度暫時跟不上講話的速度。錄音完整保留，字幕會慢慢補上。"
+                    >
+                        字幕落後約 {shared.state.asrLagSec} 秒 · 錄音不受影響
+                    </span>
+                )}
+                {isRunning && !!shared.state.audioGapSec && !differentLecture && (
+                    <span
+                        className={s.transportError}
+                        title="計時照時鐘走，錄音長度照實際收到的聲音算。兩者差太多，代表有一段聲音沒有錄進去。請讓這個視窗保持看得到，並關掉其他吃資源的程式。"
+                    >
+                        ⚠ 約 {shared.state.audioGapSec} 秒的聲音沒有錄到
+                    </span>
+                )}
                 {session.stopPhase === 'transcribe' && (
                     <span className={s.transportStatus}>正在收尾字幕…</span>
                 )}
@@ -488,7 +521,13 @@ export default function H18RecordingPage({
                 <div className={s.finishScrim}>
                     <div className={s.finishCard}>
                         <div className={s.finishHead}>
-                            <div className={s.finishEyebrow}>課堂錄音</div>
+                            <div className={s.finishEyebrow}>
+                                {shared.state.autoStopReason === 'long_silence'
+                                    ? '課堂錄音 · 太久沒有人聲，已自動結束'
+                                    : shared.state.autoStopReason === 'hard_duration_cap'
+                                      ? '課堂錄音 · 已達時數上限，自動結束'
+                                      : '課堂錄音'}
+                            </div>
                             <h2 className={s.finishTitle}>
                                 {finishFailed ? '儲存失敗' : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
                             </h2>
@@ -536,6 +575,10 @@ export default function H18RecordingPage({
                                     ? '儲存失敗，請檢查錄音和字幕。'
                                     : finishedDone
                                     ? '可以回到課程了。'
+                                    : session.stopPhase === 'transcribe' && shared.state.asrLagSec
+                                    ? `還有約 ${fmtElapsed(shared.state.asrLagSec)} 的錄音正在轉成字幕，錄音已完整保留。`
+                                    : session.stopPhase === 'transcribe' && shared.state.translationBacklog
+                                    ? `還有 ${shared.state.translationBacklog} 句字幕正在翻成中文，錄音與英文字幕已完整保留。`
                                     : '處理中…請稍候。'}
                             </span>
                             <button
@@ -562,9 +605,52 @@ interface SubPaneProps {
     follow: boolean;
     mode: AppSettings['subtitle']['display_mode'];
     fontSize?: number;
+    translation?: AppSettings['translation'];
 }
 
-function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
+/**
+ * 自動翻譯開著、用的是預設的本機 TranslateGemma，但模型沒下載、服務也沒在跑
+ * → 字幕只會出英文。翻譯管線把這當成「可選功能沒裝」默默略過，使用者不會
+ * 知道原因，所以在字幕列上提示一次並帶去設定頁。
+ */
+function useLocalTranslationMissing(
+    translation: AppSettings['translation'],
+    status: string,
+): boolean {
+    const [missing, setMissing] = useState(false);
+    const enabled = translation?.enabled !== false;
+    const provider = translation?.provider ?? 'gemma';
+    const customEndpoint = Boolean(translation?.gemma_endpoint?.trim());
+    useEffect(() => {
+        if (!enabled || provider !== 'gemma' || customEndpoint) {
+            setMissing(false);
+            return;
+        }
+        let cancelled = false;
+        void invoke<{ model_present: boolean; sidecar_running: boolean }>('get_gemma_status')
+            .then((st) => {
+                if (!cancelled) setMissing(st?.model_present === false && st.sidecar_running === false);
+            })
+            .catch(() => {
+                if (!cancelled) setMissing(false);
+            });
+        return () => { cancelled = true; };
+        // status：開始／結束錄音時重查一次，剛下載完回來就會消失。
+    }, [enabled, provider, customEndpoint, status]);
+    return missing;
+}
+
+function SubPane({ session: liveSession, focus, follow, mode, fontSize, translation }: SubPaneProps) {
+    // 結束錄音時服務會清空共用的字幕清單，之後遲到的辨識結果還會冒出半句
+    // 「即時轉錄」。儲存完成的卡片還蓋在這一頁上時，背景不該變成「0 句」加
+    // 一句殘字，所以結束後改顯示停止前最後看到的那份字幕。
+    const lastSegmentsRef = useRef(liveSession.segments);
+    const ended = liveSession.status === 'stopping' || liveSession.status === 'stopped';
+    if (!ended || liveSession.segments.length > 0) lastSegmentsRef.current = liveSession.segments;
+    const session = ended && liveSession.segments.length === 0
+        ? { ...liveSession, segments: lastSegmentsRef.current, currentText: '' }
+        : liveSession;
+    const translationMissing = useLocalTranslationMissing(translation, liveSession.status);
     const last = session.segments[session.segments.length - 1];
     // Translation updates can also republish the last committed source
     // as the interim transcript. Show it only once, in the selected mode.
@@ -585,6 +671,18 @@ function SubPane({ session, focus, follow, mode, fontSize }: SubPaneProps) {
                 <span className={s.subHeadEyebrow}>
                     即時字幕
                 </span>
+                {translationMissing && (
+                    <button
+                        type="button"
+                        className={s.subHeadHint}
+                        title="自動翻譯已開啟，但這台電腦還沒有翻譯模型，所以字幕只會有英文。"
+                        onClick={() => window.dispatchEvent(new CustomEvent('classnote-h18-nav-request', {
+                            detail: { target: { kind: 'profile', tab: 'translate' } },
+                        }))}
+                    >
+                        翻譯模型未安裝 · 前往設定
+                    </button>
+                )}
                 <span className={s.subHeadCount}>{session.segments.length} 句</span>
             </div>
             <div

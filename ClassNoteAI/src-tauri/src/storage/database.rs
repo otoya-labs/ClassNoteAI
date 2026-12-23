@@ -2023,6 +2023,68 @@ impl Database {
         Ok(deleted)
     }
 
+    /// 只在「這一句還沒有譯文」時填入譯文，而且只動 text_zh 一個欄位。
+    ///
+    /// 給「補上譯文」用。補譯文要跑好幾分鐘，前端手上是開始時讀到的舊資料；
+    /// 若用整列覆寫，這段時間使用者手動改的譯文、精修內容都會被蓋掉。這裡
+    /// 改成條件式更新：text_zh 與 fine_translation 都還是空的才寫，其他欄位
+    /// 完全不碰。回傳實際填入的句數。
+    pub fn fill_missing_subtitle_translations(
+        &self,
+        lecture_id: &str,
+        items: &[(String, String)],
+    ) -> SqlResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut filled = 0usize;
+        {
+            let mut stmt = self.conn.prepare(
+                "UPDATE subtitles SET text_zh = ?3 \
+                 WHERE id = ?1 AND lecture_id = ?2 \
+                   AND (text_zh IS NULL OR trim(text_zh) = '') \
+                   AND (fine_translation IS NULL OR trim(fine_translation) = '')",
+            )?;
+            for (id, text_zh) in items {
+                if text_zh.trim().is_empty() {
+                    continue;
+                }
+                filled += stmt.execute(rusqlite::params![id, lecture_id, text_zh])?;
+            }
+        }
+        tx.commit()?;
+        Ok(filled)
+    }
+
+    /// 一次交易換掉整堂課的字幕：先刪舊的、再存新的，任何一步失敗就整個還原。
+    ///
+    /// 給「從錄音重新產生字幕」用。分成兩次呼叫（先刪再存）的話，存到一半
+    /// 失敗或 App 被關掉，舊字幕就沒了；包成一個交易後，舊字幕要嘛被完整
+    /// 換掉，要嘛原封不動。
+    ///
+    /// 空的清單會被拒絕：這個函式是「換掉」，不是「清空」。
+    pub fn replace_lecture_subtitles(
+        &self,
+        lecture_id: &str,
+        subtitles: &[Subtitle],
+    ) -> SqlResult<usize> {
+        if subtitles.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "replace_lecture_subtitles: 新字幕是空的，不會清掉原本的字幕".to_string(),
+            ));
+        }
+        if subtitles.iter().any(|s| s.lecture_id != lecture_id) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "replace_lecture_subtitles: 新字幕裡有別堂課的資料".to_string(),
+            ));
+        }
+        // 交易物件沒有 commit 就離開（任何一個 ? 提早返回）會自動 rollback。
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn
+            .execute("DELETE FROM subtitles WHERE lecture_id = ?1", [lecture_id])?;
+        self.save_subtitles(subtitles)?;
+        tx.commit()?;
+        Ok(subtitles.len())
+    }
+
     // ============================================================
     // CHAT SESSIONS CRUD
     // ============================================================

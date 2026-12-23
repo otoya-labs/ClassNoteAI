@@ -51,6 +51,19 @@ export interface RecordingSessionState {
   elapsed: number;
   stopPhase?: StopPhase;
   sessionStartMs?: number;
+  /** 字幕落後錄音的秒數；落後不到 10 秒不設（不打擾使用者）。錄音本身不受影響。 */
+  asrLagSec?: number;
+  /** 結束錄音時還在等翻譯的句數（畫面用來說明為什麼還在儲存）。 */
+  translationBacklog?: number;
+  /**
+   * 實際錄到的聲音比計時少了幾秒（電腦太忙時音訊可能中斷）。少於 15 秒不設。
+   * 計時是照時鐘走的，聲音長度是照實際收到的樣本算的，兩者差太多代表有聲音沒錄到。
+   */
+  audioGapSec?: number;
+  /** 安全閥：靜音太久，正在詢問要不要結束。deadlineMs 到了沒回應就自動結束並儲存。 */
+  safetyPrompt?: { kind: 'long_silence'; deadlineMs: number };
+  /** 這次錄音若是被安全閥自動結束的，記下原因（靜音太久／達時數上限）。 */
+  autoStopReason?: 'hard_duration_cap' | 'long_silence';
   error?: string;
 }
 

@@ -17,7 +17,8 @@
  *  - course 配對（看 PairingWizard / canvas_course_id 欄位）
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from './httpClient';
+import { htmlToText } from '../utils/safeHtml';
 
 /* ════════════════════ types ════════════════════ */
 
@@ -119,12 +120,10 @@ function decodeEntities(s: string): string {
 
 function stripHtmlToText(html: string): string {
     // Canvas content is doubly encoded: outer <content type="html"> wraps
-    // the entity-encoded HTML. We decode entities, strip tags, then collapse
-    // whitespace.
-    return decodeEntities(html)
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/p>/gi, '\n\n')
-        .replace(/<[^>]+>/g, '')
+    // the entity-encoded HTML. We decode entities, read the text through a
+    // real HTML parser (never a tag-stripping regex — see utils/safeHtml),
+    // then collapse whitespace.
+    return htmlToText(decodeEntities(html), { breakAfter: { br: '\n', p: '\n\n' } })
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
@@ -410,7 +409,7 @@ function buildEvent(buf: IcsLine[]): CanvasCalendarEvent | null {
 /* ════════════════════ fetch wrappers ════════════════════ */
 
 async function fetchText(url: string): Promise<string> {
-    const res = await fetch(url, {
+    const res = await httpFetch(url, {
         method: 'GET',
         headers: { Accept: 'application/atom+xml, text/calendar, */*' },
     }).catch(() => {

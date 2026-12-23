@@ -9,6 +9,10 @@ on:
       target:
         type: string
         required: true
+      mode:
+        type: string
+        required: false
+        default: both
   workflow_dispatch:
     inputs:
       baseline:
@@ -26,6 +30,11 @@ on:
         type: choice
         options: [both, cpu, cuda]
         default: both
+      mode:
+        description: upgrade starts from the baseline, fresh installs the target on a clean machine (alpha and beta targets allowed)
+        type: choice
+        options: [both, upgrade, fresh]
+        default: both
 
 permissions:
   contents: read
@@ -36,12 +45,14 @@ jobs:
       fail-fast: false
       matrix:
         variant: ${{ fromJSON(inputs.variant == 'cpu' && '["cpu"]' || inputs.variant == 'cuda' && '["cuda"]' || '["cpu","cuda"]') }}
+        mode: ${{ fromJSON(inputs.mode == 'upgrade' && '["upgrade"]' || inputs.mode == 'fresh' && '["fresh"]' || '["upgrade","fresh"]') }}
     runs-on: windows-2022
     timeout-minutes: 32
     env:
       SMOKE_BASELINE: ${{ inputs.baseline }}
       SMOKE_TARGET: ${{ inputs.target }}
       SMOKE_VARIANT: ${{ matrix.variant }}
+      SMOKE_MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,16 +60,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Verify the published installer and observe an unattended upgrade
+      - name: Verify the published installer and observe an unattended ${{ matrix.mode == 'fresh' && 'first launch' || 'upgrade' }}
         shell: pwsh
         env:
           SMOKE_RUNNER: ${{ runner.environment }}
         run: ./scripts/updater-smoke/smoke.ps1
+      - name: Keep screenshots of the observed app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-smoke-screenshots-${{ matrix.mode }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/updater-smoke/screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 30
       - name: Keep app diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: updater-smoke-logs-${{ matrix.variant }}
+          name: updater-smoke-logs-${{ matrix.mode }}-${{ matrix.variant }}
           path: ${{ runner.temp }}/updater-smoke/*.log
           if-no-files-found: ignore
           retention-days: 3

@@ -47,6 +47,19 @@ import { summarizeStream } from './llm/tasks';
 import { resolveActiveProvider } from './llm/registry';
 import { buildDeviceChangeWarning, type RecordingInputSnapshot } from './recordingDeviceMonitor';
 import { toRelativeSeconds } from '../utils/subtitleTimestamp';
+import {
+    ASR_ENGINE_STUCK_MESSAGE,
+    acquireAsr,
+    asrOwner,
+    isAsrEngineStuck,
+    releaseAsr,
+} from './asrExclusive';
+import { markTranscriptIncomplete } from './transcriptRepairFlag';
+import {
+    recordingSessionSafetyService,
+    resolveMaxRecordingHours,
+    type RecordingSafetyStopReason,
+} from './recordingSessionSafetyService';
 
 // NOTE: `storageService` stays behind the existing dynamic-import
 // `storage()` helper. Static-importing it here makes it visible to the
@@ -87,12 +100,22 @@ const INITIAL_STATE: RecordingSessionState = Object.freeze({
     stopPhase: undefined,
     sessionStartMs: undefined,
     error: undefined,
+    safetyPrompt: undefined,
+    autoStopReason: undefined,
+    asrLagSec: undefined,
+    audioGapSec: undefined,
 });
 
 /** Hidden-then-visible threshold for the "system probably slept" toast.
  *  Below this we assume the user just clicked away briefly (alt-tab) and
  *  don't bother them. */
 const VISIBILITY_SLEEP_THRESHOLD_MS = 30_000;
+
+/** 字幕落後超過這個秒數才告訴使用者（問題 62：落後 > 10 秒才顯示）。 */
+const ASR_LAG_NOTICE_SEC = 10;
+
+/** 錄到的聲音比計時少超過這個秒數才告訴使用者。 */
+const AUDIO_GAP_NOTICE_SEC = 15;
 
 /** Elapsed-counter tick. 250 ms keeps the UI under 4 ticks/sec which is
  *  smooth for the running clock without blowing CPU. */
@@ -105,9 +128,35 @@ const ELAPSED_TICK_MS = 250;
  * save instead of trapping the user on "processing final transcription".
  */
 const STOP_FINALIZE_STEP_TIMEOUT_MS = 10_000;
+/** 收尾辨識連續這麼久完全沒進展，才判定引擎卡死。電腦很忙時單一塊也可能要好幾秒。 */
+const STOP_DRAIN_STALL_MS = 30_000;
+/** 收尾辨識的總上限：再慢也不讓使用者等超過這麼久，錄音照樣存。 */
+const STOP_DRAIN_MAX_MS = 20 * 60_000;
 // A long recording may need considerably longer to wrap the PCM as WAV.
 // A stalled IPC must still leave the user with a warning and an exit path.
 const SAVE_TIMEOUT_MS = 120_000;
+
+/** How long 「開始錄音」 waits for the transcription engine before giving up. */
+export const START_ENGINE_TIMEOUT_MS = 30_000;
+
+async function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    reject(new Error(
+                        `轉錄引擎 ${START_ENGINE_TIMEOUT_MS / 1000} 秒內沒有回應，沒有開始錄音。` +
+                            '請重新啟動 ClassNoteAI 再試；若仍然發生，到「個人頁 → 本地轉錄」確認模型已安裝。',
+                    ));
+                }, START_ENGINE_TIMEOUT_MS);
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
 
 async function withStopTimeout<T>(
     promise: Promise<T>,
@@ -185,6 +234,15 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     // first.
     private pauseStartedAtMs: number | null = null;
     private totalPausedMs = 0;
+    /** 結束時來不及轉成字幕的錄音秒數（引擎卡死或等太久才會大於 0）。 */
+    private untranscribedSec = 0;
+    /**
+     * 結束時辨識的收尾有沒有真的做完。積壓算出來是 0 不代表做完：最後那一步
+     * （收掉辨識段、吐出最後幾句）也可能卡住。成功與否看這個，不看積壓。
+     */
+    private transcriptIncomplete = false;
+    /** 結束時放棄等待、還沒翻成中文的句數。 */
+    private untranslatedCount = 0;
     /** Lazy-imported handle to toastService. We avoid top-level import so
      *  test bundles that don't render toasts (most of them) skip pulling
      *  the React tree. */
@@ -253,6 +311,20 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             );
         }
 
+        // 上一次用引擎的呼叫逾時了還沒回來（例如補字幕的收尾卡住）：鎖已經放掉，
+        // 但引擎還被那個呼叫占著，現在開始錄音只會卡在「準備錄音中」。明講原因。
+        if (isAsrEngineStuck()) {
+            throw new Error(ASR_ENGINE_STUCK_MESSAGE);
+        }
+        // 辨識引擎一次只能給一件事用。這把鎖是同步拿的，「重新產生字幕」
+        // 進行中按開始錄音會在這裡被擋下，不會兩邊搶同一個引擎。
+        if (!acquireAsr('recording', lectureId)) {
+            throw new Error(
+                asrOwner() === 'retranscribe'
+                    ? '正在從錄音重新產生字幕，完成後才能開始錄音。'
+                    : '錄音仍在進行中，請稍後再開始。',
+            );
+        }
         this.startInProgress = this._doStart(courseId, lectureId, opts);
         try {
             await this.startInProgress;
@@ -304,7 +376,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             } catch {
                 /* fields may not exist in test stubs; tolerate */
             }
-            await transcriptionService.start();
+            // The transcription engine is native; if it never answers (model
+            // failed to load, runtime missing) the page used to sit on
+            // 「準備錄音中…」 forever. Give up with an explanation instead.
+            await withStartTimeout(transcriptionService.start());
 
             // Bring up the recorder. Lazy-construct so test runs that
             // never call start() don't pay the AudioContext cost.
@@ -392,8 +467,13 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 sessionStartMs: now,
                 error: undefined,
                 stopPhase: undefined,
+                safetyPrompt: undefined,
+                autoStopReason: undefined,
+                asrLagSec: undefined,
+                audioGapSec: undefined,
             });
             this.startElapsedTimer();
+            await this.startSafetyValve();
             this.dispatch('start');
         } catch (err) {
             // Best-effort cleanup so callers can retry.
@@ -404,7 +484,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 /* swallow */
             }
             try {
-                await transcriptionService.stop();
+                // Bounded: if the engine is the thing that hung, its stop()
+                // may never answer either, and the error must still surface.
+                await withStopTimeout(transcriptionService.stop(), 'transcription stop after failed start', 3_000);
             } catch {
                 /* swallow */
             }
@@ -434,8 +516,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (this.pauseStartedAtMs === null) {
             this.pauseStartedAtMs = Date.now();
         }
+        recordingSessionSafetyService.pause();
         this.stopElapsedTimer();
-        this.setState({ status: 'paused' });
+        this.setState({ status: 'paused', asrLagSec: undefined });
         this.dispatch('pause');
     }
 
@@ -486,6 +569,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             this.totalPausedMs += Date.now() - this.pauseStartedAtMs;
             this.pauseStartedAtMs = null;
         }
+        recordingSessionSafetyService.resume();
         this.startElapsedTimer();
         this.setState({ status: 'recording' });
         this.dispatch('resume');
@@ -493,6 +577,75 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
     async stop(): Promise<void> {
         await this.finishRecording(false);
+    }
+
+    /** 靜音詢問上按「繼續錄音」：收起詢問，重新開始計算靜音時間。 */
+    keepRecordingAfterSilencePrompt(): void {
+        recordingSessionSafetyService.keepRecording();
+    }
+
+    // ─── 安全閥：忘記按停止時自動結束並儲存 ─────────────────────────────
+
+    private async startSafetyValve(): Promise<void> {
+        let maxHours = resolveMaxRecordingHours(undefined);
+        try {
+            const settings = await (await this.storage()).getAppSettings();
+            maxHours = resolveMaxRecordingHours(settings?.recording?.maxDurationHours);
+        } catch (err) {
+            console.warn('[recordingSession] 讀不到錄音上限設定，使用預設值', err);
+        }
+        // 讀設定期間使用者可能已經按了結束。
+        if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
+        recordingSessionSafetyService.start({
+            config: { hardMaxMs: maxHours * 60 * 60 * 1000 },
+            onLongSilenceWarning: (deadlineMs) => {
+                this.setState({ safetyPrompt: { kind: 'long_silence', deadlineMs } });
+            },
+            onLongSilenceCleared: () => {
+                if (this.state.safetyPrompt) this.setState({ safetyPrompt: undefined });
+            },
+            onHardCapSoon: (remainingMs) => {
+                const minutes = Math.max(1, Math.round(remainingMs / 60_000));
+                void this.toast().then((toast) =>
+                    toast.show({
+                        type: 'warning',
+                        message: `再 ${minutes} 分鐘會自動結束錄音`,
+                        detail: `單次錄音上限是 ${maxHours} 小時，到時會自動儲存。`,
+                        durationMs: 30_000,
+                        action: {
+                            label: '調整上限',
+                            navRequest: { kind: 'profile', tab: 'audio' },
+                        },
+                    }),
+                ).catch(() => undefined);
+            },
+            onStop: (reason) => {
+                void this.autoStop(reason, maxHours);
+            },
+        });
+        if (this.state.status === 'paused') recordingSessionSafetyService.pause();
+    }
+
+    private async autoStop(reason: RecordingSafetyStopReason, maxHours: number): Promise<void> {
+        if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
+        this.setState({ safetyPrompt: undefined, autoStopReason: reason });
+        await this.finishRecording(false);
+        const saved = this.state.stopPhase === 'done';
+        try {
+            const toast = await this.toast();
+            toast.show({
+                type: 'warning',
+                message: saved ? '已自動結束錄音並儲存' : '已自動結束錄音',
+                detail:
+                    reason === 'long_silence'
+                        ? '超過 30 分鐘沒有偵測到人聲，而且沒有回應是否繼續。'
+                        : `已達單次錄音上限 ${maxHours} 小時。可在設定的「音訊與字幕」調整。`,
+                // 使用者多半不在電腦前，留著等他回來看。
+                durationMs: 0,
+            });
+        } catch (err) {
+            console.warn('[recordingSession] auto-stop toast failed:', err);
+        }
     }
 
     private async finishRecording(exiting: boolean): Promise<void> {
@@ -519,6 +672,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             this.pauseStartedAtMs = null;
         }
 
+        recordingSessionSafetyService.stop();
+        if (this.state.safetyPrompt) this.setState({ safetyPrompt: undefined });
+
         const lectureId = this.state.lectureId;
         const courseId = this.state.courseId;
         const owner = authService.getUserIdSegment();
@@ -539,7 +695,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         // Stop the elapsed-timer regardless of which step we end up on.
         this.stopElapsedTimer();
-        this.setState({ status: 'stopping', stopPhase: 'transcribe' });
+        this.setState({ status: 'stopping', stopPhase: 'transcribe', asrLagSec: undefined });
 
         // Freeze the audio before draining ASR or wrapping PCM. Otherwise
         // the microphone can still enqueue audio while the final write runs.
@@ -563,10 +719,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // everything that was already committed by step-2 onward.
         // ──────────────────────────────────────────────────────────────
         try {
-            await withStopTimeout(
-                transcriptionService.stop({ keepSubtitleBridge: true }),
-                'transcriptionService.stop',
-            );
+            await this.drainTranscription();
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 1 (transcribe) failed:',
@@ -578,10 +731,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // Stopping from pause must release the final queued sentence.
             // Keep receiving translation_ready until it has been processed.
             translationPipeline.resume();
-            await withStopTimeout(
-                translationPipeline.awaitDrain(),
-                'translationPipeline.awaitDrain',
-            );
+            await this.drainTranslations();
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 1 (translation drain) failed:',
@@ -792,50 +942,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
 
         if (!exiting) {
-            // ──────────────────────────────────────────────────────────────
-            // Step 4 · summary — kick off background task. We do NOT await
-            // — stop() should return to the user in seconds, not the 30-60s
-            // a long lecture's reduce phase takes.
-            // ──────────────────────────────────────────────────────────────
-            try {
-                // Local recording and indexing work without a cloud provider.
-                // Only create a summary task if the user configured one.
-                if (await resolveActiveProvider()) {
-                    this.setState({ stopPhase: 'summary' });
-                    const summaryTaskId = taskTrackerService.start({
-                        kind: 'summarize',
-                        label: lectureTitle || '生成課堂摘要',
-                        lectureId,
-                    });
-                    void this.runBackgroundSummary(summaryTaskId, lectureId);
-                }
-            } catch (err) {
-                console.warn(
-                    '[recordingSession.stop] step 4 (summary kick-off) failed:',
-                    err,
-                );
-                // not fatal — review page can manually retry from the regen
-                // button.
-            }
-
-            // ──────────────────────────────────────────────────────────────
-            // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
-            // pattern as step 4.
-            // ──────────────────────────────────────────────────────────────
-            try {
-                const indexTaskId = taskTrackerService.start({
-                    kind: 'index',
-                    label: lectureTitle || '建立課堂索引',
-                    lectureId,
-                });
-                void this.runBackgroundIndex(indexTaskId, lectureId, owner);
-            } catch (err) {
-                console.warn(
-                    '[recordingSession.stop] step 5 (index kick-off) failed:',
-                    err,
-                );
-                // not fatal — RAG retrieval will fall back to BM25 only.
-            }
+            await this.launchBackgroundTasks(lectureId, lectureTitle, owner, true);
         }
 
         this.cleanupListeners();
@@ -854,7 +961,211 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
-        if (!exiting) await this.emitFinalStopToast(segmentSaved);
+        // 關閉 App 時平常不跳通知；但字幕沒轉完一定要講，不然視窗一關就沒人知道。
+        if (this.transcriptIncomplete) markTranscriptIncomplete(lectureId);
+        if (!exiting || this.transcriptIncomplete || this.untranslatedCount > 0) {
+            await this.emitFinalStopToast(segmentSaved);
+        }
+    }
+
+    /**
+     * 結束錄音時等辨識把剩下的聲音轉完。
+     *
+     * 字幕若落後錄音（慢的電腦、電腦太忙），引擎要先消化完積壓的音訊。固定
+     * 等 10 秒會把還沒辨識完的最後幾分鐘字幕丟掉（實測：積壓 4 分鐘時結束，
+     * 尾段 12 分鐘沒有字幕）。所以改成：只要積壓還在減少就繼續等；連續
+     * 30 秒沒有進展（引擎卡死）才放棄，錄音與已有的字幕照樣存，並明白告訴
+     * 使用者最後有幾秒沒有字幕。
+     */
+    private async drainTranscription(): Promise<void> {
+        this.untranscribedSec = 0;
+        this.transcriptIncomplete = false;
+        const backlog = (): number => {
+            try {
+                return typeof transcriptionService.getBacklogSec === 'function'
+                    ? transcriptionService.getBacklogSec()
+                    : 0;
+            } catch {
+                return 0;
+            }
+        };
+        let done = false;
+        let failure: unknown;
+        const stopping = transcriptionService.stop({ keepSubtitleBridge: true }).then(
+            () => {
+                done = true;
+            },
+            (err) => {
+                done = true;
+                failure = err;
+            },
+        );
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        let best = backlog();
+        try {
+            while (!done) {
+                await Promise.race([
+                    stopping,
+                    new Promise<void>((resolve) => setTimeout(resolve, 500)),
+                ]);
+                if (done) break;
+                const now = Date.now();
+                const remaining = backlog();
+                if (remaining < best - 0.25) {
+                    best = remaining;
+                    lastProgressAt = now;
+                }
+                const shown = remaining >= 1 ? Math.ceil(remaining) : undefined;
+                if (shown !== this.state.asrLagSec) this.setState({ asrLagSec: shown });
+                if (now - lastProgressAt >= STOP_DRAIN_STALL_MS) {
+                    this.transcriptIncomplete = true;
+                    this.untranscribedSec = Math.ceil(remaining);
+                    throw new Error(
+                        `transcriptionService.stop made no progress for ${STOP_DRAIN_STALL_MS}ms`,
+                    );
+                }
+                if (now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    this.transcriptIncomplete = true;
+                    this.untranscribedSec = Math.ceil(remaining);
+                    throw new Error(`transcriptionService.stop exceeded ${STOP_DRAIN_MAX_MS}ms`);
+                }
+            }
+            if (failure) {
+                // 收尾那一步自己報錯：最後幾句一樣沒進來。
+                this.transcriptIncomplete = true;
+                throw failure;
+            }
+        } finally {
+            if (this.state.asrLagSec !== undefined) this.setState({ asrLagSec: undefined });
+        }
+    }
+
+    /**
+     * 結束錄音時等翻譯把剩下的句子翻完，做法比照 drainTranscription：
+     * 還有句子陸續翻好就繼續等；連續 30 秒一句都沒翻完，或超過總上限才放棄，
+     * 放棄時記下還有幾句沒有中文。
+     */
+    private async drainTranslations(): Promise<void> {
+        this.untranslatedCount = 0;
+        const pending = (): number | null => {
+            try {
+                return typeof translationPipeline.getPendingCount === 'function'
+                    ? translationPipeline.getPendingCount()
+                    : null;
+            } catch {
+                return null;
+            }
+        };
+        if (pending() === null) {
+            // 舊的替身沒有句數可問：維持原本固定 10 秒的等法。
+            await withStopTimeout(translationPipeline.awaitDrain(), 'translationPipeline.awaitDrain');
+            return;
+        }
+        let done = false;
+        const draining = translationPipeline.awaitDrain().then(
+            () => {
+                done = true;
+            },
+            () => {
+                done = true;
+            },
+        );
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        let best = pending() ?? 0;
+        try {
+            while (!done) {
+                await Promise.race([
+                    draining,
+                    new Promise<void>((resolve) => setTimeout(resolve, 500)),
+                ]);
+                if (done) break;
+                const now = Date.now();
+                const remaining = pending() ?? 0;
+                if (remaining < best) {
+                    best = remaining;
+                    lastProgressAt = now;
+                }
+                const shown = remaining > 0 ? remaining : undefined;
+                if (shown !== this.state.translationBacklog) this.setState({ translationBacklog: shown });
+                if (now - lastProgressAt >= STOP_DRAIN_STALL_MS || now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    this.untranslatedCount = remaining;
+                    throw new Error(`translationPipeline.awaitDrain gave up with ${remaining} sentence(s) left`);
+                }
+            }
+        } finally {
+            if (this.state.translationBacklog !== undefined) this.setState({ translationBacklog: undefined });
+        }
+    }
+
+    /**
+     * 錄音存好之後的背景工作：摘要（有設定 AI 服務才做）與課堂索引。
+     * 正常結束和當機救回都走這裡，救回的課堂才不會少了索引和摘要。
+     * 不等它們跑完；失敗只記在任務清單，不影響已存好的錄音。
+     */
+    private async launchBackgroundTasks(
+        lectureId: string,
+        lectureTitle: string,
+        owner: string,
+        showSummaryPhase: boolean,
+    ): Promise<void> {
+        // ──────────────────────────────────────────────────────────────
+        // Step 4 · summary — kick off background task. We do NOT await
+        // — stop() should return to the user in seconds, not the 30-60s
+        // a long lecture's reduce phase takes.
+        // ──────────────────────────────────────────────────────────────
+        try {
+            // Local recording and indexing work without a cloud provider.
+            // Only create a summary task if the user configured one.
+            if (await resolveActiveProvider()) {
+                if (showSummaryPhase) this.setState({ stopPhase: 'summary' });
+                const summaryTaskId = taskTrackerService.start({
+                    kind: 'summarize',
+                    label: lectureTitle || '生成課堂摘要',
+                    lectureId,
+                });
+                void this.runBackgroundSummary(summaryTaskId, lectureId);
+            }
+        } catch (err) {
+            console.warn(
+                '[recordingSession.stop] step 4 (summary kick-off) failed:',
+                err,
+            );
+            // not fatal — review page can manually retry from the regen
+            // button.
+        }
+
+        // ──────────────────────────────────────────────────────────────
+        // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
+        // pattern as step 4.
+        // ──────────────────────────────────────────────────────────────
+        try {
+            const indexTaskId = taskTrackerService.start({
+                kind: 'index',
+                label: lectureTitle || '建立課堂索引',
+                lectureId,
+            });
+            void this.runBackgroundIndex(indexTaskId, lectureId, owner);
+        } catch (err) {
+            console.warn(
+                '[recordingSession.stop] step 5 (index kick-off) failed:',
+                err,
+            );
+            // not fatal — RAG retrieval will fall back to BM25 only.
+        }
+    }
+
+    /** 當機救回成功後呼叫：補跑正常結束時會做的摘要與索引。 */
+    async processRecoveredLecture(lectureId: string): Promise<void> {
+        let title = '';
+        try {
+            const lecture = await (await this.storage()).getLecture(lectureId);
+            title = lecture?.title?.trim() ?? '';
+        } catch (err) {
+            console.warn('[recordingSession] recovered lecture title lookup failed', err);
+        }
+        await this.launchBackgroundTasks(lectureId, title, authService.getUserIdSegment(), false);
     }
 
     /**
@@ -879,9 +1190,34 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     '錄音儲存發生問題',
                     `字幕${segmentSaved ? '已' : '部分'}保留。${error ?? ''}`.trim(),
                 );
+            } else if (this.transcriptIncomplete) {
+                const minutes = Math.floor(this.untranscribedSec / 60);
+                const seconds = this.untranscribedSec % 60;
+                const span = minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+                const translationNote =
+                    this.untranslatedCount > 0 ? `另有 ${this.untranslatedCount} 句還沒有中文翻譯。` : '';
+                // 少了字幕要讓使用者回來時看得到，所以不自動消失。
+                toast.show({
+                    type: 'warning',
+                    message: '錄音已完整儲存，最後一段還沒有字幕',
+                    detail:
+                        (this.untranscribedSec > 0
+                            ? `最後約 ${span} 的錄音來不及轉成字幕（電腦太忙）。`
+                            : '辨識在收尾時沒有回應，最後幾句可能沒有轉成字幕。') +
+                        '聲音都在，可以在這堂課的回放頁按「補上字幕」。' +
+                        translationNote,
+                    durationMs: 0,
+                });
+            } else if (this.untranslatedCount > 0) {
+                toast.show({
+                    type: 'warning',
+                    message: `錄音與字幕已儲存，最後 ${this.untranslatedCount} 句還沒有中文翻譯`,
+                    detail: '翻譯來不及做完。英文字幕都在，可以在這堂課的回放頁按「補上譯文」。',
+                    durationMs: 0,
+                });
             } else {
                 toast.success(
-                    '✓ 錄音已儲存',
+                    '錄音已儲存',
                     '字幕已儲存，可在任務清單查看背景處理進度。',
                 );
             }
@@ -1383,6 +1719,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // anything async; tests want sync state.
         this.cleanupListeners();
         this.stopElapsedTimer();
+        recordingSessionSafetyService.stop();
         this.startInProgress = null;
         this.recorder = null;
         this.micTrack = null;
@@ -1407,8 +1744,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (status === 'stopped') return stopPhase !== 'failed';
         if (status === 'stopping') return false;
         await this.finishRecording(true);
+        // 錄音存好但最後一段沒有字幕：不算「完整存好」，讓視窗留著給使用者看通知。
+        // 再按一次關閉時狀態已是 stopped，會直接關。
         return this.state.lectureId === lectureId &&
-            this.state.status === 'stopped' && this.state.stopPhase === 'done';
+            this.state.status === 'stopped' && this.state.stopPhase === 'done' &&
+            !this.transcriptIncomplete && this.untranslatedCount === 0;
     }
 
     // ─── Internals ──────────────────────────────────────────────────────
@@ -1452,8 +1792,40 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // `resume()` before this resumes ticking.
             const wallElapsed = Date.now() - t0;
             const liveElapsed = wallElapsed - this.totalPausedMs;
-            this.setState({ elapsed: Math.max(0, liveElapsed / 1000) });
+            const elapsed = Math.max(0, liveElapsed / 1000);
+            this.setState({
+                elapsed,
+                asrLagSec: this.currentAsrLagSec(),
+                audioGapSec: this.currentAudioGapSec(elapsed),
+            });
         }, ELAPSED_TICK_MS);
+    }
+
+    /** 計時 − 實際錄到的聲音長度。不到門檻回 undefined；取整到 5 秒。 */
+    private currentAudioGapSec(elapsedSec: number): number | undefined {
+        let captured: number | undefined;
+        try {
+            captured = this.recorder?.getRecordingInfo?.()?.duration;
+        } catch {
+            captured = undefined;
+        }
+        // 還沒收到第一塊聲音時不判斷（裝置啟動需要一點時間）。
+        if (typeof captured !== 'number' || !Number.isFinite(captured)) return undefined;
+        const gap = elapsedSec - captured;
+        return gap >= AUDIO_GAP_NOTICE_SEC ? Math.round(gap / 5) * 5 : undefined;
+    }
+
+    /** 落後不到門檻回 undefined；超過則取整到 5 秒，避免數字一直跳。 */
+    private currentAsrLagSec(): number | undefined {
+        let lag = 0;
+        try {
+            lag = typeof transcriptionService.getBacklogSec === 'function'
+                ? transcriptionService.getBacklogSec()
+                : 0;
+        } catch {
+            lag = 0;
+        }
+        return lag >= ASR_LAG_NOTICE_SEC ? Math.round(lag / 5) * 5 : undefined;
     }
 
     private stopElapsedTimer(): void {
@@ -1662,6 +2034,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     }
 
     private cleanupListeners(): void {
+        // 每一條結束的路（正常存好、各步失敗、開始失敗、測試重設）都會經過這裡。
+        releaseAsr('recording');
         if (this.subtitleUnsub) {
             try {
                 this.subtitleUnsub();

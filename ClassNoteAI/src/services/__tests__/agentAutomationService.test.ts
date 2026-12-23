@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   collectAgentUiState,
+  parseAgentKey,
   performAgentUiAction,
 } from '../agentAutomationService';
 
@@ -56,6 +57,29 @@ describe('agentAutomationService', () => {
     expect(changed).toBe(true);
   });
 
+  it('picks a select option by its visible text and dispatches change', async () => {
+    const seen: string[] = [];
+    document.body.innerHTML = `
+      <select data-agent-id="rec.cap">
+        <option value="1 小時">1 小時</option>
+        <option value="4 小時" selected>4 小時</option>
+      </select>`;
+    const select = document.querySelector('select') as HTMLSelectElement;
+    select.addEventListener('change', () => seen.push(select.value));
+
+    const result = await performAgentUiAction({
+      actionId: 'a4',
+      kind: 'type',
+      target: 'rec.cap',
+      text: '1 小時',
+      clear: true,
+    });
+
+    expect(result.status).toBe('ok');
+    expect(select.value).toBe('1 小時');
+    expect(seen).toEqual(['1 小時']);
+  });
+
   it('waits for text to appear in the document', async () => {
     setTimeout(() => {
       document.body.innerHTML = '<section>Ready</section>';
@@ -69,5 +93,32 @@ describe('agentAutomationService', () => {
     });
 
     expect(result.status).toBe('ok');
+  });
+
+  it('parses modifier combos for ui key', () => {
+    expect(parseAgentKey('Enter')).toMatchObject({ key: 'Enter', metaKey: false, ctrlKey: false });
+    expect(parseAgentKey('Meta+k')).toMatchObject({ key: 'k', metaKey: true, ctrlKey: false });
+    expect(parseAgentKey('Cmd+Shift+P')).toMatchObject({ key: 'P', metaKey: true, shiftKey: true });
+    expect(parseAgentKey('Ctrl+Alt+x')).toMatchObject({ key: 'x', ctrlKey: true, altKey: true });
+    expect(parseAgentKey('+')).toMatchObject({ key: '+', metaKey: false });
+    expect(parseAgentKey('Bogus+k')).toMatchObject({ key: 'Bogus+k', metaKey: false });
+  });
+
+  it('dispatches a key with modifiers to the focused element', async () => {
+    document.body.innerHTML = '<main><button>Home</button></main>';
+    const seen: Array<{ key: string; meta: boolean; type: string }> = [];
+    const onKey = (e: KeyboardEvent) => seen.push({ key: e.key, meta: e.metaKey, type: e.type });
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKey);
+
+    const result = await performAgentUiAction({ actionId: 'k1', kind: 'key', key: 'Meta+k' });
+
+    window.removeEventListener('keydown', onKey);
+    window.removeEventListener('keyup', onKey);
+    expect(result.status).toBe('ok');
+    expect(seen).toEqual([
+      { key: 'k', meta: true, type: 'keydown' },
+      { key: 'k', meta: true, type: 'keyup' },
+    ]);
   });
 });

@@ -169,9 +169,17 @@
 .body {
     grid-column: 1 / -1;
     display: grid;
-    grid-template-columns: subgrid;
+    /* 和 .cal 寫同一組欄寬，不用 subgrid：WKWebView 上可捲動的 subgrid
+       不會對齊外層欄位，表頭的星期會和下面的格子錯開。捲軸也要藏起來
+       （滾輪／觸控板照樣能捲），否則它佔掉的寬度會讓每一欄再偏一點。 */
+    grid-template-columns: 36px repeat(var(--days, 7), 1fr);
     overflow: auto;
+    scrollbar-width: none;
     position: relative;
+}
+
+.body::-webkit-scrollbar {
+    display: none;
 }
 
 .hourCol {

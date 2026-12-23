@@ -477,11 +477,13 @@ async fn route_request(request: HttpRequest, state: Arc<BridgeState>) -> Vec<u8>
         ("POST", "/v1/workflow/chat") => unsupported_response("workflow.chat"),
         ("GET", "/v1/ui/snapshot") => json_response(200, ui_snapshot_payload(&state).await),
         ("GET", "/v1/ui/tree") => json_response(200, ui_tree_payload(&state).await),
+        ("POST", "/v1/ui/screenshot") => ui_screenshot_response(&state, &request).await,
         ("POST", "/v1/ui/click") => ui_action_response(&state, "click", &request).await,
         ("POST", "/v1/ui/type") => ui_action_response(&state, "type", &request).await,
         ("POST", "/v1/ui/key") => ui_action_response(&state, "key", &request).await,
         ("POST", "/v1/ui/navigate") => ui_action_response(&state, "navigate", &request).await,
         ("POST", "/v1/ui/wait-for") => ui_action_response(&state, "wait-for", &request).await,
+        ("POST", "/v1/ui/query") => ui_action_response(&state, "query", &request).await,
         _ => json_response(
             404,
             json!({
@@ -528,11 +530,13 @@ fn handshake_payload(state: &BridgeState) -> Value {
             {"id": "workflow.chat", "stability": "planned"},
             {"id": "ui.snapshot", "stability": "experimental"},
             {"id": "ui.tree", "stability": "experimental"},
+            {"id": "ui.screenshot", "stability": "experimental"},
             {"id": "ui.click", "stability": "experimental"},
             {"id": "ui.type", "stability": "experimental"},
             {"id": "ui.key", "stability": "experimental"},
             {"id": "ui.navigate", "stability": "experimental"},
-            {"id": "ui.wait-for", "stability": "experimental"}
+            {"id": "ui.wait-for", "stability": "experimental"},
+            {"id": "ui.query", "stability": "experimental"}
         ],
     })
 }
@@ -1336,6 +1340,44 @@ async fn ui_action_response(
                 }),
             )
         }
+    }
+}
+
+/// Write a PNG of the main webview to `path` (JSON body: `{"path": "..."}`).
+async fn ui_screenshot_response(state: &Arc<BridgeState>, request: &HttpRequest) -> Vec<u8> {
+    let payload: Value = serde_json::from_slice(&request.body).unwrap_or_else(|_| json!({}));
+    let Some(path) = payload.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+        return json_response(
+            400,
+            json!({
+                "schemaVersion": 1,
+                "type": "ui_screenshot",
+                "status": "failed",
+                "message": "ui.screenshot requires an absolute output path",
+            }),
+        );
+    };
+    let path = PathBuf::from(path);
+    match crate::agent_bridge_capture::capture_main_webview_png(&state.app, &path).await {
+        Ok(bytes) => json_response(
+            200,
+            json!({
+                "schemaVersion": 1,
+                "type": "ui_screenshot",
+                "status": "ok",
+                "path": path,
+                "bytes": bytes,
+            }),
+        ),
+        Err(message) => json_response(
+            500,
+            json!({
+                "schemaVersion": 1,
+                "type": "ui_screenshot",
+                "status": "failed",
+                "message": message,
+            }),
+        ),
     }
 }
 

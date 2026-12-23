@@ -4,6 +4,7 @@ import { save, open } from '@tauri-apps/plugin-dialog';
 import { authService } from './authService';
 import { extractSyllabus } from './llm';
 import { toastService } from './toastService';
+import { keyStoreSettled, secretStore } from './llm/keyStore';
 // Note: pdfService is imported lazily inside generateCourseSyllabusInBackground.
 // Eager import pulls in pdfjs-dist at module-load time, which references
 // browser-only globals (DOMMatrix). Several vitest suites (consentService,
@@ -103,6 +104,31 @@ const COURSE_SYLLABUS_CONTENT_KEYS = [
 type CourseSyllabusLifecycle = 'idle' | 'generating' | 'failed' | 'ready';
 type CourseSyllabusSource = 'pdf' | 'description' | 'pdf+description';
 type CourseSyllabusRecord = Record<string, unknown>;
+
+/**
+ * Credential-store key for the Google Cloud Translation API key. Settings
+ * are per-user, so is this. Lives outside the `llm.` namespace: it is
+ * part of the user's settings and survives logout like they do.
+ */
+function googleApiKeyStorageKey(): string {
+  // Same user scoping expression as saveSetting / getSetting below.
+  const userId = authService.getUser()?.username || 'default_user';
+  return `settings.${userId}.translation.google_api_key`;
+}
+
+/** Split the secret out of a settings object so the row persisted to SQLite never holds it. */
+function normalizeGoogleApiKey(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function splitSettingsSecrets(settings: AppSettings): { stripped: AppSettings; secret: string } {
+  const secret = normalizeGoogleApiKey(settings.translation?.google_api_key);
+  if (!settings.translation || settings.translation.google_api_key === undefined) {
+    return { stripped: settings, secret };
+  }
+  const { google_api_key: _omitted, ...translation } = settings.translation;
+  return { stripped: { ...settings, translation }, secret };
+}
 
 function normalizeAppSettings(settings: AppSettings | (AppSettings & Record<string, unknown>)): AppSettings {
   const normalized = { ...settings } as AppSettings & Record<string, unknown>;
@@ -750,8 +776,46 @@ class StorageService {
    * 保存應用設置（將整個設置對象序列化保存）
    */
   async saveAppSettings(settings: AppSettings): Promise<void> {
-    const settingsJson = JSON.stringify(normalizeAppSettings(settings));
-    await this.saveSetting('app_settings', settingsJson);
+    const normalized = normalizeAppSettings(settings);
+    const { stripped, secret } = splitSettingsSecrets(normalized);
+    const secretKey = googleApiKeyStorageKey();
+    let keepPlaintext = false;
+    if (secret) {
+      const stored = await secretStore.setDurably(secretKey, secret);
+      if (!stored) {
+        // Credential store unusable. A key that is ALREADY in the settings
+        // row from an older build stays there (dropping it would lose it);
+        // a new key is never written as plain text — it lasts this session
+        // only, and keyStore has told the user.
+        //
+        // If the row cannot be read we cannot tell whether it holds the
+        // only persisted copy — then it must not be rewritten at all.
+        const existing = await this.readPlaintextGoogleApiKey();
+        if (!existing.ok) {
+          throw new Error('無法儲存設定：憑證庫與設定資料暫時都無法存取，請稍後再試。');
+        }
+        keepPlaintext = existing.key === secret;
+      }
+    } else {
+      secretStore.clear(secretKey);
+    }
+    await this.saveSetting('app_settings', JSON.stringify(keepPlaintext ? normalized : stripped));
+  }
+
+  /**
+   * Google API key still sitting in the settings row from a pre-#167
+   * build, normalised the same way as a newly entered one. `ok: false`
+   * means the row could not be read — NOT that it holds no key.
+   */
+  private async readPlaintextGoogleApiKey(): Promise<{ ok: true; key: string } | { ok: false }> {
+    try {
+      const raw = await this.getSetting('app_settings');
+      if (!raw) return { ok: true, key: '' };
+      const parsed = JSON.parse(raw) as AppSettings;
+      return { ok: true, key: normalizeGoogleApiKey(parsed.translation?.google_api_key) };
+    } catch {
+      return { ok: false };
+    }
   }
 
   /**
@@ -763,7 +827,22 @@ class StorageService {
       return null;
     }
     try {
-      return normalizeAppSettings(JSON.parse(settingsJson) as AppSettings & Record<string, unknown>);
+      const settings = normalizeAppSettings(JSON.parse(settingsJson) as AppSettings & Record<string, unknown>);
+      const { stripped, secret: plaintext } = splitSettingsSecrets(settings);
+      const secretKey = googleApiKeyStorageKey();
+      if (plaintext) {
+        // Pre-#167 builds kept the Google API key inside this row. Move it
+        // to the credential store; drop the plaintext only once the store
+        // confirmed the write.
+        if (await secretStore.setDurably(secretKey, plaintext)) {
+          await this.saveSetting('app_settings', JSON.stringify(stripped));
+        }
+        return settings;
+      }
+      await keyStoreSettled();
+      const stored = secretStore.get(secretKey);
+      if (stored && settings.translation) settings.translation.google_api_key = stored;
+      return settings;
     } catch (error) {
       if (error instanceof SyntaxError) {
         console.warn('[StorageService] Failed to parse JSON for app_settings; returning null');

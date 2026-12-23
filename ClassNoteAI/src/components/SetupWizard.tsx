@@ -5,6 +5,7 @@
  */
 
 import { useState, useCallback, useRef } from 'react';
+import { credentialStoreName } from '../services/llm/keyStore';
 import {
     CheckCircle,
     XCircle,
@@ -77,11 +78,36 @@ export const SETUP_VISUAL_STEPS: WizardStep[] = [
     'complete',
 ];
 
+const TRANSLATION_MODEL_ID = 'translation_model';
+
+/** 851 → "851 MB", 2374 → "2.5 GB" (decimal GB, matching the settings page). */
+function formatDownloadSize(mb: number): string {
+    if (mb < 1000) return `${mb} MB`;
+    return `${((mb * 1024 * 1024) / 1_000_000_000).toFixed(1)} GB`;
+}
+
+/** Start the bundled translation server for the model that was just
+ *  installed. Never fatal: setup still finishes, and the app retries on its
+ *  next launch. */
+async function startLocalTranslation(): Promise<void> {
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const { gemmaLaunchArgs } = await import('../services/gemmaSidecar');
+        const status = await invoke<Parameters<typeof gemmaLaunchArgs>[0]>('get_gemma_status');
+        if (status?.sidecar_running) return;
+        const args = gemmaLaunchArgs(status);
+        if (args) await invoke<string>('start_gemma_sidecar', args);
+    } catch (err) {
+        console.warn('[SetupWizard] could not start local translation (non-fatal):', err);
+    }
+}
+
 export default function SetupWizard({ onComplete }: SetupWizardProps) {
     const [step, setStep] = useState<WizardStep>('welcome');
     const [status, setStatus] = useState<SetupStatus | null>(null);
     const [error, setError] = useState<string | null>(null);
-    const [includeOptional, setIncludeOptional] = useState(false);
+    // Optional downloads the user ticked on the review step (none by default).
+    const [selectedOptional, setSelectedOptional] = useState<string[]>([]);
     const [progressMap, setProgressMap] = useState<Record<string, Progress>>({});
     const [isInstalling, setIsInstalling] = useState(false);
     const cancelRequested = useRef(false);
@@ -165,7 +191,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         setError(null);
 
         // Get IDs of requirements to install
-        const idsToInstall = setupService.getAllMissingIds(status, includeOptional);
+        const idsToInstall = setupService.getAllMissingIds(status, selectedOptional);
 
         // Initialize progress for all tasks
         const initialProgress: Record<string, Progress> = {};
@@ -191,6 +217,12 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             });
             if (cancelRequested.current) return;
             await setupService.startInstallation(idsToInstall);
+            // The translation model was just installed on request: bring the
+            // local translation service up now, so the first recording already
+            // has Chinese subtitles without a trip to the settings page.
+            if (!cancelRequested.current && idsToInstall.includes(TRANSLATION_MODEL_ID)) {
+                await startLocalTranslation();
+            }
             if (!cancelRequested.current) await finishSetup();
         } catch (err) {
             if (!cancelRequested.current) setError(`安裝失敗：${err}`);
@@ -200,7 +232,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             setIsInstalling(false);
             unlisten?.();
         }
-    }, [status, includeOptional, finishSetup]);
+    }, [status, selectedOptional, finishSetup]);
 
     // Wait for the installer to exit before offering a retry. Starting a
     // second download early would reset the first one's cancellation flag.
@@ -301,10 +333,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 若選擇 Google，字幕文字會傳給 Google，即使未填 API 金鑰也會傳送。
             </p>
 
-            {/* v0.5.2 styling fix: the prior inline `background: 'white'`
-                + no explicit `color` produced white-on-white selected text
-                in the dark-themed wizard. Switch to a dark-native styled
-                select so the chosen option is actually visible. */}
             <div className="w-full max-w-md mx-auto mt-6 mb-4 flex flex-col gap-4 text-left">
                 <label className="block">
                     <span className="block text-sm font-medium mb-1.5">
@@ -313,7 +341,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     <select
                         value={targetLang}
                         onChange={(e) => setTargetLang(e.target.value)}
-                        className="w-full px-3 py-2.5 rounded-lg border border-white/20 bg-slate-800 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                        className="setup-select"
                     >
                         <option value="zh-TW">繁體中文 (Traditional Chinese)</option>
                         <option value="zh-CN">簡體中文 (Simplified Chinese)</option>
@@ -441,7 +469,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     ? '輸入網址並按「讀取模型」。選好模型後，可按「測試對話」確認能收到回覆。'
                     : selectedProviderId === 'chatgpt-oauth'
                     ? '完成瀏覽器授權後，點「繼續」。'
-                    : '輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}
+                    : `輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會存放在${credentialStoreName()}，向 GitHub 發出請求時用來驗證身分。`}
             </p>
 
             <div className="w-full max-w-lg mx-auto my-4 text-left">
@@ -495,7 +523,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         setConsentChecked(e.target.checked);
                         if (e.target.checked) setConsentError(null);
                     }}
-                    className="mt-1 h-4 w-4 rounded border-white/30 bg-slate-900 text-blue-500"
+                    className="setup-consent-checkbox"
                 />
                 <span className="text-sm">
                     我了解錄音前須取得必要的同意，並遵守相關規定。
@@ -711,25 +739,36 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             </div>
 
             <div className="setup-actions" style={{ marginTop: 24 }}>
-                <button
-                    className="setup-button secondary"
-                    onClick={() => saveCanvasCalendarRssAndContinue(true)}
-                    disabled={canvasIntegrationBusy}
-                >
-                    略過
-                </button>
-                <button
-                    className="setup-button primary"
-                    onClick={() => saveCanvasCalendarRssAndContinue(false)}
-                    disabled={canvasIntegrationBusy}
-                >
-                    {canvasIntegrationBusy
-                        ? '儲存中…'
-                        : canvasCalendarRssDraft.trim()
-                          ? '儲存並繼續'
-                          : '繼續 (空白)'}
-                    {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
-                </button>
+                {/* 沒填連結時「略過」和「繼續」是同一件事，只留一顆；填了才有
+                    「不存，略過」和「儲存並繼續」兩種選擇。 */}
+                {canvasCalendarRssDraft.trim() ? (
+                    <>
+                        <button
+                            className="setup-button secondary"
+                            onClick={() => saveCanvasCalendarRssAndContinue(true)}
+                            disabled={canvasIntegrationBusy}
+                        >
+                            略過
+                        </button>
+                        <button
+                            className="setup-button primary"
+                            onClick={() => saveCanvasCalendarRssAndContinue(false)}
+                            disabled={canvasIntegrationBusy}
+                        >
+                            {canvasIntegrationBusy ? '儲存中…' : '儲存並繼續'}
+                            {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
+                        </button>
+                    </>
+                ) : (
+                    <button
+                        className="setup-button primary"
+                        onClick={() => saveCanvasCalendarRssAndContinue(true)}
+                        disabled={canvasIntegrationBusy}
+                    >
+                        略過，之後再設定
+                        {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
+                    </button>
+                )}
             </div>
 
         </div>
@@ -748,8 +787,13 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         <div className="setup-step review-step">
             <h2 className="setup-subtitle">本機轉錄與硬體資訊</h2>
             <p className="setup-description">
-                Nemotron 即時英語轉錄使用 CPU，無需安裝額外的顯示卡驅動程式。
+                即時英語轉錄使用 CPU 執行，這台電腦可以直接錄音，不需要顯示卡，也不用安裝驅動程式。
             </p>
+            {hardwareInfo.length > 0 && (
+                <p className="setup-hardware-note">
+                    另外偵測到下列圖形加速。它只會用來加快本機翻譯，和錄音轉錄無關：
+                </p>
+            )}
             {hardwareInfo.length > 0 && (
                 <div className="requirements-list">
                     {hardwareInfo.map(({ label, detail }) => (
@@ -789,7 +833,9 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         const allInstalled = missingRequired.length === 0;
         const systemBlocked = missingRequired.some(r => r.category === 'System');
         const downloadSize = status.total_download_size_mb +
-            (includeOptional ? missingOptional.reduce((sum, req) => sum + req.install_size_mb, 0) : 0);
+            missingOptional
+                .filter((req) => selectedOptional.includes(req.id))
+                .reduce((sum, req) => sum + req.install_size_mb, 0);
 
         return (
             <div className="setup-step review-step">
@@ -821,7 +867,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                             <div className="requirement-status">
                                 {getStatusIcon(req)}
                                 {!isInstalled(req.status) && req.install_size_mb > 0 && (
-                                    <span className="requirement-size">~{req.install_size_mb}MB</span>
+                                    <span className="requirement-size">~{formatDownloadSize(req.install_size_mb)}</span>
                                 )}
                             </div>
                         </div>
@@ -837,19 +883,25 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         <p className="install-estimate">
                             {systemBlocked
                                 ? '請先確認作業系統及可用磁碟空間，再重新檢查。'
-                                : `預計下載約 ${downloadSize} MB`}
+                                : `預計下載約 ${formatDownloadSize(downloadSize)}`}
                         </p>
 
-                        {missingOptional.length > 0 && (
-                            <label className="optional-checkbox">
+                        {missingOptional.map((req) => (
+                            <label className="optional-checkbox" key={req.id}>
                                 <input
                                     type="checkbox"
-                                    checked={includeOptional}
-                                    onChange={(e) => setIncludeOptional(e.target.checked)}
+                                    checked={selectedOptional.includes(req.id)}
+                                    onChange={(e) =>
+                                        setSelectedOptional((prev) =>
+                                            e.target.checked
+                                                ? [...prev, req.id]
+                                                : prev.filter((id) => id !== req.id),
+                                        )
+                                    }
                                 />
-                                同時安裝可選項目
+                                同時安裝 {req.name}（{formatDownloadSize(req.install_size_mb)}）
                             </label>
-                        )}
+                        ))}
                     </div>
                 )}
 
