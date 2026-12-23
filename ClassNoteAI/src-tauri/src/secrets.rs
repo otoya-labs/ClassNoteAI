@@ -23,7 +23,10 @@
 //!
 //! A chunked write stores the new generation's chunks first, flips the
 //! header, then removes the previous generation — a crash at any point
-//! leaves either the old or the new vault fully readable.
+//! leaves either the old or the new vault fully readable. A write that
+//! fails part-way invalidates the in-memory state, so the next write
+//! starts from the header really in the store and never reuses the
+//! generation that header references.
 //!
 //! Debug builds default to a file in the app data dir (`DevFileBackend`)
 //! so rebuilding never triggers a keychain prompt; release builds always
@@ -233,7 +236,24 @@ impl<B: Backend> Vault<B> {
         Ok(self.state.as_ref().map(|s| s.0.clone()).unwrap_or_default())
     }
 
+    /// Replace the stored vault with `map`.
+    ///
+    /// If ANY step fails we no longer know what the store holds — the
+    /// header may or may not have been switched — so the cached state is
+    /// dropped and the next call re-reads the store. That is also what
+    /// keeps generations safe: the next chunked write derives its
+    /// generation from the header actually in the store, never from a
+    /// stale cache, so it cannot write over the chunks that header
+    /// references.
     fn write(&mut self, map: BTreeMap<String, String>) -> Result<(), String> {
+        let result = self.write_unchecked(map);
+        if result.is_err() {
+            self.state = None;
+        }
+        result
+    }
+
+    fn write_unchecked(&mut self, map: BTreeMap<String, String>) -> Result<(), String> {
         let old_layout = self.state.as_ref().map(|s| s.1).unwrap_or(Layout::Empty);
         let new_layout = if map.is_empty() {
             self.backend.delete(HEADER_ACCOUNT)?;
@@ -482,6 +502,9 @@ mod tests {
         /// Fail the Nth `set` call from now (1-based); 0 = never.
         fail_set_at: usize,
         sets: usize,
+        /// Fail the Nth `get` call (1-based, absolute); 0 = never.
+        fail_get_at: usize,
+        gets: usize,
         max_units: usize,
     }
 
@@ -501,7 +524,12 @@ mod tests {
 
     impl Backend for Mem {
         fn get(&self, account: &str) -> Result<Option<String>, String> {
-            Ok(self.0.lock().unwrap().items.get(account).cloned())
+            let mut s = self.0.lock().unwrap();
+            s.gets += 1;
+            if s.fail_get_at != 0 && s.gets == s.fail_get_at {
+                return Err("injected read failure".into());
+            }
+            Ok(s.items.get(account).cloned())
         }
         fn set(&self, account: &str, value: &str) -> Result<(), String> {
             let mut s = self.0.lock().unwrap();
@@ -609,6 +637,79 @@ mod tests {
         v.put(entries(&[("new", &"n".repeat(200))])).unwrap();
         let mut fresh = Vault::new(mem.clone(), 64);
         assert_eq!(fresh.load().unwrap().len(), 2);
+    }
+
+    /// Review round 2: the header already points at the new generation when
+    /// the read-back fails. The cached layout was left stale, so the next
+    /// write reused the generation the header references and overwrote the
+    /// live chunks in place — a failure half-way corrupted the vault.
+    #[test]
+    fn failed_readback_after_header_switch_never_overwrites_the_live_generation() {
+        let mem = Mem::limited(64);
+        let mut v = Vault::new(mem.clone(), 64);
+        v.put(entries(&[("a", &"1".repeat(200))])).unwrap();
+        assert!(mem.items()["vault"].starts_with("2|1|"));
+
+        // Chunks of generation 2 are written, the header flips, then the
+        // very first read of the read-back fails.
+        {
+            let mut s = mem.0.lock().unwrap();
+            s.fail_get_at = s.gets + 1;
+        }
+        assert!(v.put(entries(&[("b", &"2".repeat(200))])).is_err());
+        assert!(
+            mem.items()["vault"].starts_with("2|2|"),
+            "the header did switch to generation 2"
+        );
+
+        // The next write dies half-way through its chunks. Its key sorts
+        // first, so its very first chunk differs from the live one.
+        {
+            let mut s = mem.0.lock().unwrap();
+            s.fail_set_at = s.sets + 2;
+        }
+        assert!(v.put(entries(&[("0", &"3".repeat(200))])).is_err());
+
+        // What the header references must still be one complete vault.
+        let mut fresh = Vault::new(mem.clone(), 64);
+        let loaded = fresh
+            .load()
+            .expect("the live generation must not have been overwritten");
+        assert_eq!(loaded["a"], "1".repeat(200));
+        assert_eq!(loaded["b"], "2".repeat(200));
+        assert!(!loaded.contains_key("0"));
+
+        // And a later write moves to a generation the header never used.
+        v.put(entries(&[("0", &"3".repeat(200))])).unwrap();
+        assert!(mem.items()["vault"].starts_with("2|3|"));
+        let mut fresh = Vault::new(mem.clone(), 64);
+        assert_eq!(fresh.load().unwrap().len(), 3);
+    }
+
+    /// Review round 2 (inline case): after a failed read-back the cache must
+    /// not claim to know what the store holds — the next call re-reads it.
+    #[test]
+    fn any_failed_write_drops_the_cached_state() {
+        let mem = Mem::default();
+        let mut v = Vault::new(mem.clone(), usize::MAX);
+        v.put(entries(&[("a", "1")])).unwrap();
+        {
+            let mut s = mem.0.lock().unwrap();
+            s.fail_get_at = s.gets + 1; // read-back of the next write
+        }
+        assert!(v.put(entries(&[("a", "2")])).is_err());
+
+        // Someone else (another process) changes the store meanwhile.
+        mem.0
+            .lock()
+            .unwrap()
+            .items
+            .insert("vault".into(), r#"1|{"a":"other"}"#.into());
+        assert_eq!(
+            v.load().unwrap()["a"],
+            "other",
+            "state is re-read from the store, not served from a stale cache"
+        );
     }
 
     #[test]
