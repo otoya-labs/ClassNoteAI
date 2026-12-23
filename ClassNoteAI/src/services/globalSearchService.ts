@@ -56,6 +56,13 @@ class GlobalSearchService {
     private mini = new MiniSearch<SearchItem>({
         idField: 'id',
         fields: ['indexText', 'label', 'sub'],
+        // A lecture's sub-line repeats its course name for display. Don't index
+        // it: otherwise searching the course name lists every lecture in the
+        // course, including empty ones, under the one that really matched.
+        extractField: (doc, fieldName) =>
+            fieldName === 'sub' && doc.kind === 'NOTE'
+                ? ''
+                : (doc as unknown as Record<string, string>)[fieldName],
         storeFields: [
             'kind',
             'group',
@@ -188,8 +195,6 @@ class GlobalSearchService {
                             (transcripts.get(lec.id) ?? [])
                                 .map((line) => `${line.en} ${line.zh}`)
                                 .join(' '),
-                            c.title,
-                            c.keywords,
                         ]
                             .filter(Boolean)
                             .join(' '),
