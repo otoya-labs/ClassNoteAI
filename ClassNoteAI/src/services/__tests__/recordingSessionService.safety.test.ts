@@ -10,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordingSessionService } from '../recordingSessionService';
 import { subtitleStream } from '../streaming/subtitleStream';
 import { recordingSessionSafetyService } from '../recordingSessionSafetyService';
+import { translationPipeline } from '../streaming/translationPipeline';
+import { acquireAsr, asrOwner, releaseAsr, resetAsrExclusiveForTest } from '../asrExclusive';
+import { isTranscriptMarkedIncomplete } from '../transcriptRepairFlag';
 
 // 模擬數十分鐘到數小時的計時器跳動，機器忙的時候會超過預設的 5 秒。
 vi.setConfig({ testTimeout: 60_000 });
@@ -139,6 +142,9 @@ beforeEach(() => {
     capture.sec = null;
     toastShown.length = 0;
     mockRecorderInstance.finalizeToDisk.mockClear();
+    mockRecorderInstance.start.mockClear();
+    localStorage.clear();
+    resetAsrExclusiveForTest();
     recordingSessionService.reset();
 });
 
@@ -371,6 +377,140 @@ describe('關閉 App 時字幕還沒轉完', () => {
         await untilStopped();
         expect(await closing).toBe(true);
         expect(toastShown).toHaveLength(0);
+    });
+});
+
+describe('第六輪審查：辨識收尾卡住但積壓是 0', () => {
+    it('最後那一步沒完成就不算成功：不能關 App、明講字幕可能不完整、回放頁會提示可補', async () => {
+        await recordingSessionService.start('c', 'l');
+        backlog.sec = 0; // 聲音都送進引擎了，卡的是「收掉辨識段、吐出最後幾句」那一步
+        const { transcriptionService } = await import('../transcriptionService');
+        vi.mocked(transcriptionService.stop).mockImplementationOnce(
+            () => new Promise<void>(() => undefined),
+        );
+
+        const closing = recordingSessionService.mustFinalizeSync();
+        await vi.advanceTimersByTimeAsync(31_000);
+        await untilStopped();
+
+        expect(await closing).toBe(false);
+        expect(storageState.savedLectures[0]?.status).toBe('completed'); // 錄音有存好
+        const notice = toastShown.find((t) => t.message === '錄音已完整儲存，最後一段還沒有字幕');
+        expect(notice?.detail).toContain('最後幾句可能沒有轉成字幕');
+        expect(notice?.detail).toContain('補上字幕');
+        expect(notice?.durationMs).toBe(0);
+        expect(isTranscriptMarkedIncomplete('l')).toBe(true);
+    });
+
+    it('收尾那一步自己報錯也一樣不算成功', async () => {
+        await recordingSessionService.start('c', 'l');
+        const { transcriptionService } = await import('../transcriptionService');
+        vi.mocked(transcriptionService.stop).mockRejectedValueOnce(new Error('engine gone'));
+
+        const closing = recordingSessionService.mustFinalizeSync();
+        await untilStopped();
+
+        expect(await closing).toBe(false);
+        expect(isTranscriptMarkedIncomplete('l')).toBe(true);
+    });
+
+    it('正常收尾：不留標記', async () => {
+        await recordingSessionService.start('c', 'l');
+        const stopping = recordingSessionService.stop();
+        await untilStopped();
+        await stopping;
+        expect(isTranscriptMarkedIncomplete('l')).toBe(false);
+    });
+});
+
+describe('結束時翻譯還沒做完', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('還有句子陸續翻好就繼續等（舊做法 10 秒就放掉），畫面知道還剩幾句', async () => {
+        await recordingSessionService.start('c', 'l');
+        // 結束時還有 40 句等翻譯，每 2 秒翻好一句（共 80 秒）。
+        let left = 40;
+        let finish!: () => void;
+        vi.spyOn(translationPipeline, 'getPendingCount').mockImplementation(() => left);
+        vi.spyOn(translationPipeline, 'awaitDrain').mockImplementation(
+            () => new Promise<void>((resolve) => { finish = resolve; }),
+        );
+        const work = setInterval(() => {
+            left = Math.max(0, left - 1);
+            if (left === 0) finish();
+        }, 2000);
+
+        const stopping = recordingSessionService.stop();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(recordingSessionService.getState().stopPhase).toBe('transcribe');
+        expect(recordingSessionService.getState().translationBacklog).toBeGreaterThan(20);
+        expect(mockRecorderInstance.finalizeToDisk).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(52_000);
+        clearInterval(work);
+        await untilStopped();
+        await stopping;
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(recordingSessionService.getState().translationBacklog).toBeUndefined();
+        // 全部翻完：不該有「還沒有中文翻譯」的通知。
+        expect(toastShown.filter((t) => t.message.includes('還沒有中文翻譯'))).toHaveLength(0);
+    });
+
+    it('翻譯完全不動 30 秒才放棄：錄音與字幕照存，明講少了幾句的中文、去哪裡補', async () => {
+        await recordingSessionService.start('c', 'l');
+        vi.spyOn(translationPipeline, 'getPendingCount').mockReturnValue(7);
+        vi.spyOn(translationPipeline, 'awaitDrain').mockImplementation(() => new Promise<void>(() => undefined));
+
+        const stopping = recordingSessionService.stop();
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(recordingSessionService.getState().stopPhase).toBe('transcribe');
+        await vi.advanceTimersByTimeAsync(1_500);
+        await untilStopped();
+        await stopping;
+
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(storageState.savedLectures[0]?.status).toBe('completed');
+        const notice = toastShown.find((t) => t.message === '錄音與字幕已儲存，最後 7 句還沒有中文翻譯');
+        expect(notice?.detail).toContain('補上譯文');
+        expect(notice?.durationMs).toBe(0);
+    });
+
+    it('關閉 App 時翻譯沒做完：不當成功悄悄關掉', async () => {
+        await recordingSessionService.start('c', 'l');
+        vi.spyOn(translationPipeline, 'getPendingCount').mockReturnValue(3);
+        vi.spyOn(translationPipeline, 'awaitDrain').mockImplementation(() => new Promise<void>(() => undefined));
+
+        const closing = recordingSessionService.mustFinalizeSync();
+        await vi.advanceTimersByTimeAsync(31_000);
+        await untilStopped();
+
+        expect(await closing).toBe(false);
+        expect(toastShown.some((t) => t.message === '錄音與字幕已儲存，最後 3 句還沒有中文翻譯')).toBe(true);
+    });
+});
+
+describe('辨識引擎一次只給一件事用', () => {
+    it('正在從錄音重新產生字幕時不能開始錄音；結束後就可以', async () => {
+        expect(acquireAsr('retranscribe', 'other-lecture')).toBe(true);
+        await expect(recordingSessionService.start('c', 'l')).rejects.toThrow('正在從錄音重新產生字幕');
+        expect(recordingSessionService.getState().status).toBe('idle');
+        expect(mockRecorderInstance.start).not.toHaveBeenCalled();
+        expect(asrOwner()).toBe('retranscribe'); // 沒有搶走別人的鎖
+
+        releaseAsr('retranscribe');
+        await recordingSessionService.start('c', 'l');
+        expect(recordingSessionService.getState().status).toBe('recording');
+        expect(asrOwner()).toBe('recording');
+    });
+
+    it('錄音存好之後放掉引擎', async () => {
+        await recordingSessionService.start('c', 'l');
+        const stopping = recordingSessionService.stop();
+        await untilStopped();
+        await stopping;
+        expect(asrOwner()).toBeNull();
     });
 });
 

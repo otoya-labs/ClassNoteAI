@@ -47,6 +47,8 @@ import { summarizeStream } from './llm/tasks';
 import { resolveActiveProvider } from './llm/registry';
 import { buildDeviceChangeWarning, type RecordingInputSnapshot } from './recordingDeviceMonitor';
 import { toRelativeSeconds } from '../utils/subtitleTimestamp';
+import { acquireAsr, asrOwner, releaseAsr } from './asrExclusive';
+import { markTranscriptIncomplete } from './transcriptRepairFlag';
 import {
     recordingSessionSafetyService,
     resolveMaxRecordingHours,
@@ -228,6 +230,13 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private totalPausedMs = 0;
     /** 結束時來不及轉成字幕的錄音秒數（引擎卡死或等太久才會大於 0）。 */
     private untranscribedSec = 0;
+    /**
+     * 結束時辨識的收尾有沒有真的做完。積壓算出來是 0 不代表做完：最後那一步
+     * （收掉辨識段、吐出最後幾句）也可能卡住。成功與否看這個，不看積壓。
+     */
+    private transcriptIncomplete = false;
+    /** 結束時放棄等待、還沒翻成中文的句數。 */
+    private untranslatedCount = 0;
     /** Lazy-imported handle to toastService. We avoid top-level import so
      *  test bundles that don't render toasts (most of them) skip pulling
      *  the React tree. */
@@ -296,6 +305,15 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             );
         }
 
+        // 辨識引擎一次只能給一件事用。這把鎖是同步拿的，「重新產生字幕」
+        // 進行中按開始錄音會在這裡被擋下，不會兩邊搶同一個引擎。
+        if (!acquireAsr('recording', lectureId)) {
+            throw new Error(
+                asrOwner() === 'retranscribe'
+                    ? '正在從錄音重新產生字幕，完成後才能開始錄音。'
+                    : '錄音仍在進行中，請稍後再開始。',
+            );
+        }
         this.startInProgress = this._doStart(courseId, lectureId, opts);
         try {
             await this.startInProgress;
@@ -702,10 +720,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // Stopping from pause must release the final queued sentence.
             // Keep receiving translation_ready until it has been processed.
             translationPipeline.resume();
-            await withStopTimeout(
-                translationPipeline.awaitDrain(),
-                'translationPipeline.awaitDrain',
-            );
+            await this.drainTranslations();
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 1 (translation drain) failed:',
@@ -936,7 +951,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
         // 關閉 App 時平常不跳通知；但字幕沒轉完一定要講，不然視窗一關就沒人知道。
-        if (!exiting || this.untranscribedSec > 0) await this.emitFinalStopToast(segmentSaved);
+        if (this.transcriptIncomplete) markTranscriptIncomplete(lectureId);
+        if (!exiting || this.transcriptIncomplete || this.untranslatedCount > 0) {
+            await this.emitFinalStopToast(segmentSaved);
+        }
     }
 
     /**
@@ -950,6 +968,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
      */
     private async drainTranscription(): Promise<void> {
         this.untranscribedSec = 0;
+        this.transcriptIncomplete = false;
         const backlog = (): number => {
             try {
                 return typeof transcriptionService.getBacklogSec === 'function'
@@ -989,19 +1008,83 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 const shown = remaining >= 1 ? Math.ceil(remaining) : undefined;
                 if (shown !== this.state.asrLagSec) this.setState({ asrLagSec: shown });
                 if (now - lastProgressAt >= STOP_DRAIN_STALL_MS) {
+                    this.transcriptIncomplete = true;
                     this.untranscribedSec = Math.ceil(remaining);
                     throw new Error(
                         `transcriptionService.stop made no progress for ${STOP_DRAIN_STALL_MS}ms`,
                     );
                 }
                 if (now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    this.transcriptIncomplete = true;
                     this.untranscribedSec = Math.ceil(remaining);
                     throw new Error(`transcriptionService.stop exceeded ${STOP_DRAIN_MAX_MS}ms`);
                 }
             }
-            if (failure) throw failure;
+            if (failure) {
+                // 收尾那一步自己報錯：最後幾句一樣沒進來。
+                this.transcriptIncomplete = true;
+                throw failure;
+            }
         } finally {
             if (this.state.asrLagSec !== undefined) this.setState({ asrLagSec: undefined });
+        }
+    }
+
+    /**
+     * 結束錄音時等翻譯把剩下的句子翻完，做法比照 drainTranscription：
+     * 還有句子陸續翻好就繼續等；連續 30 秒一句都沒翻完，或超過總上限才放棄，
+     * 放棄時記下還有幾句沒有中文。
+     */
+    private async drainTranslations(): Promise<void> {
+        this.untranslatedCount = 0;
+        const pending = (): number | null => {
+            try {
+                return typeof translationPipeline.getPendingCount === 'function'
+                    ? translationPipeline.getPendingCount()
+                    : null;
+            } catch {
+                return null;
+            }
+        };
+        if (pending() === null) {
+            // 舊的替身沒有句數可問：維持原本固定 10 秒的等法。
+            await withStopTimeout(translationPipeline.awaitDrain(), 'translationPipeline.awaitDrain');
+            return;
+        }
+        let done = false;
+        const draining = translationPipeline.awaitDrain().then(
+            () => {
+                done = true;
+            },
+            () => {
+                done = true;
+            },
+        );
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        let best = pending() ?? 0;
+        try {
+            while (!done) {
+                await Promise.race([
+                    draining,
+                    new Promise<void>((resolve) => setTimeout(resolve, 500)),
+                ]);
+                if (done) break;
+                const now = Date.now();
+                const remaining = pending() ?? 0;
+                if (remaining < best) {
+                    best = remaining;
+                    lastProgressAt = now;
+                }
+                const shown = remaining > 0 ? remaining : undefined;
+                if (shown !== this.state.translationBacklog) this.setState({ translationBacklog: shown });
+                if (now - lastProgressAt >= STOP_DRAIN_STALL_MS || now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    this.untranslatedCount = remaining;
+                    throw new Error(`translationPipeline.awaitDrain gave up with ${remaining} sentence(s) left`);
+                }
+            }
+        } finally {
+            if (this.state.translationBacklog !== undefined) this.setState({ translationBacklog: undefined });
         }
     }
 
@@ -1096,15 +1179,29 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     '錄音儲存發生問題',
                     `字幕${segmentSaved ? '已' : '部分'}保留。${error ?? ''}`.trim(),
                 );
-            } else if (this.untranscribedSec > 0) {
+            } else if (this.transcriptIncomplete) {
                 const minutes = Math.floor(this.untranscribedSec / 60);
                 const seconds = this.untranscribedSec % 60;
                 const span = minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+                const translationNote =
+                    this.untranslatedCount > 0 ? `另有 ${this.untranslatedCount} 句還沒有中文翻譯。` : '';
                 // 少了字幕要讓使用者回來時看得到，所以不自動消失。
                 toast.show({
                     type: 'warning',
                     message: '錄音已完整儲存，最後一段還沒有字幕',
-                    detail: `最後約 ${span} 的錄音來不及轉成字幕（電腦太忙）。聲音都在，可以在課堂裡播放。`,
+                    detail:
+                        (this.untranscribedSec > 0
+                            ? `最後約 ${span} 的錄音來不及轉成字幕（電腦太忙）。`
+                            : '辨識在收尾時沒有回應，最後幾句可能沒有轉成字幕。') +
+                        '聲音都在，可以在這堂課的回放頁按「補上字幕」。' +
+                        translationNote,
+                    durationMs: 0,
+                });
+            } else if (this.untranslatedCount > 0) {
+                toast.show({
+                    type: 'warning',
+                    message: `錄音與字幕已儲存，最後 ${this.untranslatedCount} 句還沒有中文翻譯`,
+                    detail: '翻譯來不及做完。英文字幕都在，可以在這堂課的回放頁按「補上譯文」。',
                     durationMs: 0,
                 });
             } else {
@@ -1640,7 +1737,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // 再按一次關閉時狀態已是 stopped，會直接關。
         return this.state.lectureId === lectureId &&
             this.state.status === 'stopped' && this.state.stopPhase === 'done' &&
-            this.untranscribedSec === 0;
+            !this.transcriptIncomplete && this.untranslatedCount === 0;
     }
 
     // ─── Internals ──────────────────────────────────────────────────────
@@ -1926,6 +2023,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     }
 
     private cleanupListeners(): void {
+        // 每一條結束的路（正常存好、各步失敗、開始失敗、測試重設）都會經過這裡。
+        releaseAsr('recording');
         if (this.subtitleUnsub) {
             try {
                 this.subtitleUnsub();

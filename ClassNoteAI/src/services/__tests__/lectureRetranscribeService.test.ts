@@ -84,8 +84,13 @@ import {
     untranscribedTailSec,
 } from '../lectureRetranscribeService';
 import { subtitleStream } from '../streaming/subtitleStream';
+import { acquireAsr, asrOwner, releaseAsr, resetAsrExclusiveForTest } from '../asrExclusive';
+import { isTranscriptMarkedIncomplete, markTranscriptIncomplete } from '../transcriptRepairFlag';
+import { transcriptRepairHint } from '../lectureRetranscribeService';
 
 const order: string[] = [];
+type SavedRow = { id: string; timestamp: number; text_en: string; lecture_id: string };
+const replace = { fail: null as Error | null, calls: [] as Array<{ lectureId: string; subtitles: SavedRow[] }> };
 beforeEach(() => {
     fileBytes = wavBytes(25);
     pushed.length = 0;
@@ -94,6 +99,10 @@ beforeEach(() => {
     storage.lecture = { id: 'lec', audio_path: '/audio/lecture_lec.wav', duration: 25 };
     storage.saved = [];
     session.status = 'idle';
+    replace.fail = null;
+    replace.calls = [];
+    resetAsrExclusiveForTest();
+    localStorage.clear();
     // 每送進 10 秒的聲音就定稿一句。
     let committed = 0;
     asr.onPush = (totalSamples) => {
@@ -107,8 +116,12 @@ beforeEach(() => {
             committed += 1;
         }
     };
-    invoke.mockImplementation(async (cmd: string) => {
-        if (cmd === 'delete_subtitles_by_lecture') order.push('delete');
+    invoke.mockImplementation(async (cmd: string, args?: { lectureId: string; subtitles: SavedRow[] }) => {
+        order.push(cmd);
+        if (cmd === 'replace_lecture_subtitles') {
+            if (replace.fail) throw replace.fail;
+            replace.calls.push(args!);
+        }
         return null;
     });
 });
@@ -147,18 +160,21 @@ describe('untranscribedTailSec', () => {
 });
 
 describe('retranscribeLecture', () => {
-    it('把整段錄音重新辨識，轉完才用新字幕換掉舊的', async () => {
+    it('把整段錄音重新辨識，轉完才用一次交易把舊字幕換成新的', async () => {
         const progress: number[] = [];
-        const saveSpy = (await import('../storageService')).storageService.saveSubtitles as ReturnType<typeof vi.fn>;
-        saveSpy.mockImplementationOnce(async (rows: never) => { order.push('save'); storage.saved.push(rows); });
+        markTranscriptIncomplete('lec');
 
         const result = await retranscribeLecture('lec', (p) => progress.push(p.fraction));
 
         // 25 秒的 48 kHz 錄音 → 三塊（10+10+5 秒），都轉成 16 kHz 再送辨識。
         expect(pushed).toEqual([160000, 160000, 80000]);
         expect(result).toEqual({ segmentCount: 2, durationSec: 25 });
-        expect(order).toEqual(['delete', 'save']);
-        expect(storage.saved[0].map((r) => [r.id, r.timestamp, r.text_en, r.lecture_id])).toEqual([
+        // 只有一次「整堂更換」的呼叫：沒有先刪再存的兩段式，也不經過一般的存字幕。
+        expect(order).toEqual(['replace_lecture_subtitles']);
+        expect(storage.saved).toEqual([]);
+        expect(replace.calls[0].lectureId).toBe('lec');
+        expect(isTranscriptMarkedIncomplete('lec')).toBe(false);
+        expect(replace.calls[0].subtitles.map((r) => [r.id, r.timestamp, r.text_en, r.lecture_id])).toEqual([
             ['sub-lec-r0', 0, 'Sentence 0.', 'lec'],
             ['sub-lec-r1', 10, 'Sentence 1.', 'lec'],
         ]);
@@ -189,5 +205,88 @@ describe('retranscribeLecture', () => {
     it('沒有錄音檔的課堂直接說明原因', async () => {
         storage.lecture = { id: 'lec', audio_path: null };
         await expect(retranscribeLecture('lec')).rejects.toThrow('沒有錄音檔');
+    });
+});
+
+describe('第六輪審查的反例', () => {
+    it('更換字幕那一步失敗：錯誤照實回報，沒有任何「先刪掉舊字幕」的呼叫，標記也留著', async () => {
+        replace.fail = new Error('disk full');
+        markTranscriptIncomplete('lec');
+
+        await expect(retranscribeLecture('lec')).rejects.toThrow('disk full');
+
+        // 舊字幕的去留完全交給後端那一次交易（Rust 測試驗證失敗會還原）；
+        // 前端不能自己先刪。
+        expect(order).toEqual(['replace_lecture_subtitles']);
+        expect(order).not.toContain('delete_subtitles_by_lecture');
+        expect(storage.saved).toEqual([]);
+        expect(isTranscriptMarkedIncomplete('lec')).toBe(true);
+        expect(asrOwner()).toBeNull();
+    });
+
+    it('連按兩次：只有一個會進去，另一個馬上被擋下', async () => {
+        const results = await Promise.allSettled([retranscribeLecture('lec'), retranscribeLecture('lec')]);
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+        expect(String(rejected.reason)).toContain('正在重新產生字幕');
+        // 引擎只被餵了一輪（三塊），不是兩輪交錯。
+        expect(pushed).toEqual([160000, 160000, 80000]);
+        expect(replace.calls).toHaveLength(1);
+    });
+
+    it('每一條離開的路都會放掉鎖：成功、辨識失敗、沒有錄音檔、錄音中被擋', async () => {
+        await retranscribeLecture('lec');
+        expect(asrOwner()).toBeNull();
+
+        asr.failAt = pushed.length + 1;
+        await expect(retranscribeLecture('lec')).rejects.toThrow('engine crashed');
+        expect(asrOwner()).toBeNull();
+
+        storage.lecture = { id: 'lec', audio_path: null };
+        await expect(retranscribeLecture('lec')).rejects.toThrow('沒有錄音檔');
+        expect(asrOwner()).toBeNull();
+
+        session.status = 'stopping';
+        await expect(retranscribeLecture('lec')).rejects.toThrow('錄音進行中');
+        expect(asrOwner()).toBeNull();
+    });
+
+    it('錄音占著辨識引擎時不能重轉，而且不會搶走錄音的鎖', async () => {
+        expect(acquireAsr('recording', 'other')).toBe(true);
+        await expect(retranscribeLecture('lec')).rejects.toThrow('錄音進行中');
+        expect(asrOwner()).toBe('recording');
+        expect(pushed).toEqual([]);
+        releaseAsr('recording');
+    });
+
+    it('重轉進行中，retranscribingLectureId 回報是哪一堂', async () => {
+        let seen: string | null = null;
+        const original = asr.onPush;
+        asr.onPush = (total) => {
+            seen = retranscribingLectureId();
+            original(total);
+        };
+        await retranscribeLecture('lec');
+        expect(seen).toBe('lec');
+        expect(retranscribingLectureId()).toBeNull();
+    });
+});
+
+describe('transcriptRepairHint', () => {
+    const live = (last: number) => [{ id: 'sub-lec-1', lecture_id: 'lec', timestamp: last }];
+
+    it('尾端缺一大段：回報少了幾秒', () => {
+        expect(transcriptRepairHint('lec', 2434, live(1726), true)).toEqual({ kind: 'tail', missingSec: 708 });
+    });
+
+    it('字幕看起來到結尾，但結束時標記過沒轉完：仍然提示', () => {
+        expect(transcriptRepairHint('lec', 2434, live(2420), true)).toBeNull();
+        markTranscriptIncomplete('lec');
+        expect(transcriptRepairHint('lec', 2434, live(2420), true)).toEqual({ kind: 'flag' });
+    });
+
+    it('沒有錄音就沒有東西可以補', () => {
+        markTranscriptIncomplete('lec');
+        expect(transcriptRepairHint('lec', 2434, live(10), false)).toBeNull();
     });
 });

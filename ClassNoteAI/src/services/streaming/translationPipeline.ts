@@ -155,6 +155,11 @@ class TranslationPipeline {
     });
   }
 
+  /** 還沒翻完的句數：排隊中的，加上正在翻的那一句。 */
+  getPendingCount(): number {
+    return this.queue.length + (this.processing ? 1 : 0);
+  }
+
   /** Test-only: read current queue length. */
   getQueueLength(): number {
     return this.queue.length;

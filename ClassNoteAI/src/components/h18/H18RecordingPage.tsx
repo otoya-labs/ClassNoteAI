@@ -577,6 +577,8 @@ export default function H18RecordingPage({
                                     ? '可以回到課程了。'
                                     : session.stopPhase === 'transcribe' && shared.state.asrLagSec
                                     ? `還有約 ${fmtElapsed(shared.state.asrLagSec)} 的錄音正在轉成字幕，錄音已完整保留。`
+                                    : session.stopPhase === 'transcribe' && shared.state.translationBacklog
+                                    ? `還有 ${shared.state.translationBacklog} 句字幕正在翻成中文，錄音與英文字幕已完整保留。`
                                     : '處理中…請稍候。'}
                             </span>
                             <button
