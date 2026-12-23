@@ -36,6 +36,13 @@ export type SearchAction =
     | { kind: 'open-ai' }
     | { kind: 'open-settings' };
 
+function formatSnippetTime(seconds: number): string {
+    const total = Math.max(0, Math.floor(seconds));
+    const mm = String(Math.floor(total / 60)).padStart(2, '0');
+    const ss = String(total % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+}
+
 function itemToAction(item: SearchItem): SearchAction | null {
     if (item.kind === 'COURSE' && item.courseId) {
         return { kind: 'open-course', courseId: item.courseId };
@@ -169,8 +176,8 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
                             }
                             description={
                                 query
-                                    ? '試試較短的關鍵字、課程名稱或課堂標題。'
-                                    : '可搜尋課程、課堂、筆記或常用動作。'
+                                    ? '試試較短的關鍵字，或課堂上講過的詞。'
+                                    : '可搜尋課程、課堂、逐字稿、筆記或常用動作。'
                             }
                         />
                     ) : (
@@ -200,6 +207,16 @@ export default function SearchOverlay({ open, onClose, onAction }: SearchOverlay
                                             <div className={s.rowBody}>
                                                 <div className={s.rowLabel}>{item.label}</div>
                                                 <div className={s.rowSub}>{item.sub}</div>
+                                                {item.snippet && (
+                                                    <div className={s.rowSnippet}>
+                                                        {item.snippetTime != null && (
+                                                            <span className={s.snippetTime}>
+                                                                {formatSnippetTime(item.snippetTime)}
+                                                            </span>
+                                                        )}
+                                                        {item.snippet}
+                                                    </div>
+                                                )}
                                             </div>
                                             <div className={s.rowRight}>
                                                 {item.shortcutAction && (

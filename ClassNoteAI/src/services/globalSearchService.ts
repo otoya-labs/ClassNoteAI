@@ -39,6 +39,10 @@ export interface SearchItem {
     courseId?: string;
     /** lectureId for note kind */
     lectureId?: string;
+    /** 逐字稿裡命中的那一句（只在搜尋結果上有，索引內不存） */
+    snippet?: string;
+    /** snippet 那一句在錄音中的秒數 */
+    snippetTime?: number;
     /** Action id for kind=ACTION */
     action?:
         | 'home'
@@ -70,6 +74,8 @@ class GlobalSearchService {
     });
 
     private items: SearchItem[] = [];
+    /** lectureId → 逐字稿各句（原文＋譯文），用來在結果上顯示命中的那一句 */
+    private transcripts = new Map<string, TranscriptLine[]>();
     private built = false;
     private buildingPromise: Promise<void> | null = null;
     private generation = 0;
@@ -87,6 +93,7 @@ class GlobalSearchService {
     invalidate() {
         this.generation++;
         this.items = [];
+        this.transcripts.clear();
         this.mini.removeAll();
         this.built = false;
         this.buildingPromise = null;
@@ -146,6 +153,16 @@ class GlobalSearchService {
                     });
                 }
 
+                // 逐字稿：課堂上講過的話也要搜得到（原文與譯文）。
+                const transcriptLists = await Promise.all(
+                    lectures.map((lec) => loadTranscript(lec.id)),
+                );
+                if (generation !== this.generation) return;
+                const transcripts = new Map<string, TranscriptLine[]>();
+                lectures.forEach((lec, i) => {
+                    if (transcriptLists[i].length > 0) transcripts.set(lec.id, transcriptLists[i]);
+                });
+
                 // Lectures (notes)
                 const courseById = new Map(courses.map((c) => [c.id, c]));
                 for (const lec of lectures) {
@@ -168,6 +185,9 @@ class GlobalSearchService {
                             lec.title,
                             lec.keywords,
                             loadUserNotes(lec.id),
+                            (transcripts.get(lec.id) ?? [])
+                                .map((line) => `${line.en} ${line.zh}`)
+                                .join(' '),
                             c.title,
                             c.keywords,
                         ]
@@ -222,6 +242,7 @@ class GlobalSearchService {
                 );
 
                 this.items = items;
+                this.transcripts = transcripts;
                 this.mini.removeAll();
                 this.mini.addAll(items);
                 this.built = true;
@@ -264,6 +285,7 @@ class GlobalSearchService {
             }
         }
         return matches.slice(0, 24).map((h) => ({
+            ...(h.lectureId ? findSnippet(this.transcripts.get(h.lectureId), q) : {}),
             id: h.id,
             kind: h.kind,
             group: h.group,
@@ -289,3 +311,64 @@ function shortDate(iso?: string): string {
 }
 
 export const globalSearchService = new GlobalSearchService();
+
+interface TranscriptLine {
+    /** 秒 */
+    t: number;
+    en: string;
+    zh: string;
+}
+
+async function loadTranscript(lectureId: string): Promise<TranscriptLine[]> {
+    try {
+        const subs = (await storageService.getSubtitles?.(lectureId)) ?? [];
+        return subs
+            .map((sub) => ({
+                t: sub.timestamp,
+                en: sub.fine_text || sub.text_en || '',
+                zh: sub.fine_translation || sub.text_zh || '',
+            }))
+            .filter((line) => line.en || line.zh)
+            .sort((a, b) => a.t - b.t);
+    } catch {
+        return [];
+    }
+}
+
+const SNIPPET_MAX = 72;
+
+/**
+ * 找出逐字稿裡第一句含查詢字串的句子；整句沒有就退而找含任一查詢詞的句子。
+ * 回傳以命中處為中心裁過的片段，讓使用者看得出為什麼這堂課會出現在結果裡。
+ */
+function findSnippet(
+    lines: TranscriptLine[] | undefined,
+    query: string,
+): { snippet?: string; snippetTime?: number } {
+    if (!lines || lines.length === 0) return {};
+    const phrase = query.toLowerCase();
+    const terms = phrase.split(/\s+/).filter((term) => term.length >= 2);
+
+    const locate = (needles: string[]) => {
+        for (const line of lines) {
+            for (const text of [line.en, line.zh]) {
+                const lower = text.toLowerCase();
+                for (const needle of needles) {
+                    const at = lower.indexOf(needle);
+                    if (at >= 0) return { line, text, at, len: needle.length };
+                }
+            }
+        }
+        return null;
+    };
+
+    const hit = locate([phrase]) ?? (terms.length > 1 ? locate(terms) : null);
+    if (!hit) return {};
+
+    let start = Math.max(0, hit.at - Math.floor((SNIPPET_MAX - hit.len) / 2));
+    const end = Math.min(hit.text.length, start + SNIPPET_MAX);
+    start = Math.max(0, end - SNIPPET_MAX);
+    const snippet =
+        (start > 0 ? '…' : '') + hit.text.slice(start, end).trim() + (end < hit.text.length ? '…' : '');
+    return { snippet, snippetTime: hit.line.t };
+}
