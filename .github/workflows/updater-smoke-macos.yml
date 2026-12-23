@@ -41,3 +41,11 @@ jobs:
           SMOKE_RUNNER: ${{ runner.environment }}
           SMOKE_BASELINE: ${{ inputs.baseline }}
           SMOKE_TARGET: ${{ inputs.target }}
+      - name: Keep screenshots of the observed app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-smoke-screenshots-macos
+          path: ${{ env.SMOKE_SHOTS }}/*.png
+          if-no-files-found: warn
+          retention-days: 30

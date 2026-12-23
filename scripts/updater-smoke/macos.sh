@@ -16,7 +16,10 @@ extract() {
 version_of() {
   /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/ClassNoteAI.app/Contents/Info.plist"
 }
-mkdir "$work/old" "$work/new"
+mkdir "$work/old" "$work/new" "$work/screenshots"
+# Evidence for the run page. A capture failure must not hide the real result.
+shot() { screencapture -x "$work/screenshots/$1.png" 2>/dev/null || echo "::warning::Screenshot $1 failed"; }
+echo "SMOKE_SHOTS=$work/screenshots" >> "$GITHUB_ENV"
 baseline=$SMOKE_BASELINE
 expected=$SMOKE_TARGET
 node -e '
@@ -55,6 +58,7 @@ if pgrep -x "$exe" >/dev/null; then exit 1; fi
 "$binary" >"$work/app.log" 2>&1 &
 original=$!
 echo "Launched original $baseline PID $original"
+(sleep 8; shot "upgrade-1-prompt-$baseline") &
 for ((i=0;i<100;i++)); do
   sleep 3
   if kill -0 "$original" 2>/dev/null; then continue; fi
@@ -66,6 +70,7 @@ for ((i=0;i<100;i++)); do
   codesign --verify --deep --strict "$app"
   sleep 12
   [[ "$(ps -p "$pid" -o comm=)" == "$binary" ]]
+  shot "upgrade-2-restarted-$expected"
   result="macOS arm64 original $baseline (PID $original) automatically upgraded to $expected (PID $pid). Both signatures verified, binary matched, alive after 12s."
   echo "$result" | tee -a "$GITHUB_STEP_SUMMARY"
   exit 0
