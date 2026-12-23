@@ -25,6 +25,10 @@
 //! header, then removes the previous generation — a crash at any point
 //! leaves either the old or the new vault fully readable.
 //!
+//! Debug builds default to a file in the app data dir (`DevFileBackend`)
+//! so rebuilding never triggers a keychain prompt; release builds always
+//! use the OS store.
+//!
 //! Secret values are never logged.
 
 use std::collections::{BTreeMap, HashMap};
@@ -311,10 +315,77 @@ impl<B: Backend> Vault<B> {
     }
 }
 
+/// Debug-build default: a JSON file in the app data dir instead of the OS
+/// credential store.
+///
+/// A dev binary is re-signed ad hoc on every rebuild, so macOS treats each
+/// build as a different app and shows a "wants to use your confidential
+/// information" prompt for keychain items the previous build created.
+/// Developers and automated UI runs must never trigger that, so debug
+/// builds only use the OS store when asked to
+/// (`CLASSNOTEAI_SECRETS_BACKEND=keychain`). Release builds always do.
+pub struct DevFileBackend {
+    path: std::path::PathBuf,
+}
+
+impl DevFileBackend {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn read_all(&self) -> Result<BTreeMap<String, String>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|_| "dev secrets file is corrupt".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn write_all(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        if map.is_empty() {
+            return match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+impl Backend for DevFileBackend {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self.read_all()?.get(account).cloned())
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        let mut map = self.read_all()?;
+        map.insert(account.to_string(), value.to_string());
+        self.write_all(&map)
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        let mut map = self.read_all()?;
+        if map.remove(account).is_some() {
+            self.write_all(&map)?;
+        }
+        Ok(())
+    }
+}
+
 fn service_name() -> String {
     if cfg!(debug_assertions) {
-        // Dev builds never share a vault with the installed app. The env
-        // override lets automated checks use a throwaway service name.
+        // Dev builds never share a vault with the installed app.
         std::env::var("CLASSNOTEAI_SECRETS_SERVICE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -325,12 +396,17 @@ fn service_name() -> String {
 }
 
 fn make_backend() -> Box<dyn Backend> {
-    if cfg!(debug_assertions)
-        && std::env::var("CLASSNOTEAI_SECRETS_BACKEND").as_deref() == Ok("off")
-    {
-        return Box::new(DisabledBackend);
+    if !cfg!(debug_assertions) {
+        return Box::new(KeyringBackend::new(service_name()));
     }
-    Box::new(KeyringBackend::new(service_name()))
+    match std::env::var("CLASSNOTEAI_SECRETS_BACKEND").as_deref() {
+        Ok("keychain") => Box::new(KeyringBackend::new(service_name())),
+        Ok("off") => Box::new(DisabledBackend),
+        _ => match crate::paths::get_app_data_dir() {
+            Ok(dir) => Box::new(DevFileBackend::new(dir.join("dev-secrets.json"))),
+            Err(_) => Box::new(DisabledBackend),
+        },
+    }
 }
 
 impl Backend for Box<dyn Backend> {
@@ -589,8 +665,9 @@ mod tests {
     }
 
     /// Talks to the REAL OS credential store under a throwaway service
-    /// name and removes everything it created. Not part of the default
-    /// run (CI keychains may be locked / absent):
+    /// name and removes everything it created. Never part of the default
+    /// run: on macOS it uses the login keychain and can raise an OS
+    /// prompt, so only run it deliberately, with the machine owner present:
     ///
     ///   cargo test --lib secrets::tests::real_credential_store -- --ignored --nocapture
     #[test]
@@ -631,6 +708,39 @@ mod tests {
             }
         }
         println!("real credential store roundtrip ok (service {service}, chunk limit {CHUNK_LIMIT})");
+    }
+
+    #[test]
+    fn dev_file_backend_roundtrip_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("dev-secrets.json");
+        let mut v = Vault::new(DevFileBackend::new(&path), usize::MAX);
+        assert!(v.load().unwrap().is_empty());
+        v.put(entries(&[("llm.a.openai.apiKey", "test-key-not-real-123")]))
+            .unwrap();
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut again = Vault::new(DevFileBackend::new(&path), usize::MAX);
+        assert_eq!(again.load().unwrap()["llm.a.openai.apiKey"], "test-key-not-real-123");
+        again.remove(&["llm.a.openai.apiKey".to_string()]).unwrap();
+        assert!(!path.exists(), "an empty vault leaves no file behind");
+    }
+
+    #[test]
+    fn dev_file_backend_reports_a_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dev-secrets.json");
+        std::fs::write(&path, "not json").unwrap();
+        let mut v = Vault::new(DevFileBackend::new(&path), usize::MAX);
+        assert!(v.load().is_err());
+        assert!(v.put(entries(&[("a", "b")])).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 
     #[test]
