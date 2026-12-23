@@ -903,50 +903,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
 
         if (!exiting) {
-            // ──────────────────────────────────────────────────────────────
-            // Step 4 · summary — kick off background task. We do NOT await
-            // — stop() should return to the user in seconds, not the 30-60s
-            // a long lecture's reduce phase takes.
-            // ──────────────────────────────────────────────────────────────
-            try {
-                // Local recording and indexing work without a cloud provider.
-                // Only create a summary task if the user configured one.
-                if (await resolveActiveProvider()) {
-                    this.setState({ stopPhase: 'summary' });
-                    const summaryTaskId = taskTrackerService.start({
-                        kind: 'summarize',
-                        label: lectureTitle || '生成課堂摘要',
-                        lectureId,
-                    });
-                    void this.runBackgroundSummary(summaryTaskId, lectureId);
-                }
-            } catch (err) {
-                console.warn(
-                    '[recordingSession.stop] step 4 (summary kick-off) failed:',
-                    err,
-                );
-                // not fatal — review page can manually retry from the regen
-                // button.
-            }
-
-            // ──────────────────────────────────────────────────────────────
-            // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
-            // pattern as step 4.
-            // ──────────────────────────────────────────────────────────────
-            try {
-                const indexTaskId = taskTrackerService.start({
-                    kind: 'index',
-                    label: lectureTitle || '建立課堂索引',
-                    lectureId,
-                });
-                void this.runBackgroundIndex(indexTaskId, lectureId, owner);
-            } catch (err) {
-                console.warn(
-                    '[recordingSession.stop] step 5 (index kick-off) failed:',
-                    err,
-                );
-                // not fatal — RAG retrieval will fall back to BM25 only.
-            }
+            await this.launchBackgroundTasks(lectureId, lectureTitle, owner, true);
         }
 
         this.cleanupListeners();
@@ -966,6 +923,75 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
         if (!exiting) await this.emitFinalStopToast(segmentSaved);
+    }
+
+    /**
+     * 錄音存好之後的背景工作：摘要（有設定 AI 服務才做）與課堂索引。
+     * 正常結束和當機救回都走這裡，救回的課堂才不會少了索引和摘要。
+     * 不等它們跑完；失敗只記在任務清單，不影響已存好的錄音。
+     */
+    private async launchBackgroundTasks(
+        lectureId: string,
+        lectureTitle: string,
+        owner: string,
+        showSummaryPhase: boolean,
+    ): Promise<void> {
+        // ──────────────────────────────────────────────────────────────
+        // Step 4 · summary — kick off background task. We do NOT await
+        // — stop() should return to the user in seconds, not the 30-60s
+        // a long lecture's reduce phase takes.
+        // ──────────────────────────────────────────────────────────────
+        try {
+            // Local recording and indexing work without a cloud provider.
+            // Only create a summary task if the user configured one.
+            if (await resolveActiveProvider()) {
+                if (showSummaryPhase) this.setState({ stopPhase: 'summary' });
+                const summaryTaskId = taskTrackerService.start({
+                    kind: 'summarize',
+                    label: lectureTitle || '生成課堂摘要',
+                    lectureId,
+                });
+                void this.runBackgroundSummary(summaryTaskId, lectureId);
+            }
+        } catch (err) {
+            console.warn(
+                '[recordingSession.stop] step 4 (summary kick-off) failed:',
+                err,
+            );
+            // not fatal — review page can manually retry from the regen
+            // button.
+        }
+
+        // ──────────────────────────────────────────────────────────────
+        // Step 5 · index lecture — RAG embeddings. Same fire-and-forget
+        // pattern as step 4.
+        // ──────────────────────────────────────────────────────────────
+        try {
+            const indexTaskId = taskTrackerService.start({
+                kind: 'index',
+                label: lectureTitle || '建立課堂索引',
+                lectureId,
+            });
+            void this.runBackgroundIndex(indexTaskId, lectureId, owner);
+        } catch (err) {
+            console.warn(
+                '[recordingSession.stop] step 5 (index kick-off) failed:',
+                err,
+            );
+            // not fatal — RAG retrieval will fall back to BM25 only.
+        }
+    }
+
+    /** 當機救回成功後呼叫：補跑正常結束時會做的摘要與索引。 */
+    async processRecoveredLecture(lectureId: string): Promise<void> {
+        let title = '';
+        try {
+            const lecture = await (await this.storage()).getLecture(lectureId);
+            title = lecture?.title?.trim() ?? '';
+        } catch (err) {
+            console.warn('[recordingSession] recovered lecture title lookup failed', err);
+        }
+        await this.launchBackgroundTasks(lectureId, title, authService.getUserIdSegment(), false);
     }
 
     /**
