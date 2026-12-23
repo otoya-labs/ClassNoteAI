@@ -1,5 +1,4 @@
 import { getPlatform } from '../utils/platform';
-import { isDevAudioFileSourceEnabled } from './devAudioFileSource';
 
 export type MicrophonePermissionState =
   | 'granted'
@@ -81,7 +80,7 @@ class MediaPermissionService {
     }
 
     // 開發用音檔來源啟用時絕不開真的麥克風：回一條無聲的假音訊流。
-    if (isDevAudioFileSourceEnabled()) {
+    if (typeof __CNAI_DEV_AUDIO__ !== 'undefined' && __CNAI_DEV_AUDIO__) {
       return new AudioContext().createMediaStreamDestination().stream;
     }
 

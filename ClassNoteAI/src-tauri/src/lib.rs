@@ -3024,8 +3024,13 @@ pub fn run() {
     // 測試用例外：CNAI_ALLOW_MULTI_INSTANCE=1 時不掛這把鎖。鎖的位置寫死在
     // /tmp/com_classnoteai_si.sock，和資料夾無關，所以用獨立 HOME 啟動的
     // 測試實例會被使用者正在用的那個擋掉。只給各自有獨立資料夾的自動化
-    // 測試用；一般啟動不會設這個變數。
-    if std::env::var_os("CNAI_ALLOW_MULTI_INSTANCE").is_none() {
+    // 測試用。
+    //
+    // 發行的正式版不認這個變數：只有除錯版，或編譯時加了
+    // `--features test-multi-instance` 的建置才會看它。
+    let allow_multi_instance = (cfg!(debug_assertions) || cfg!(feature = "test-multi-instance"))
+        && std::env::var_os("CNAI_ALLOW_MULTI_INSTANCE").is_some();
+    if !allow_multi_instance {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
@@ -3317,6 +3322,7 @@ pub fn run() {
             hard_delete_lectures_by_ids,
             // Sync Extensions (New)
             delete_subtitles_by_lecture,
+            replace_lecture_subtitles,
             get_all_chat_sessions,
             save_chat_session,
             get_all_chat_messages,
@@ -4022,6 +4028,25 @@ async fn hard_delete_lectures_by_ids(
 /// cp75.34 — verify the parent lecture belongs to the caller before
 /// truncating the subtitle table for it. The single-row `delete_subtitle`
 /// has been gated since cp75.21; this whole-lecture variant was missed.
+/// 一次交易換掉整堂課的字幕（從錄音重新產生字幕用）。失敗時舊字幕原封不動。
+#[tauri::command]
+async fn replace_lecture_subtitles(
+    lecture_id: String,
+    subtitles: Vec<storage::Subtitle>,
+    user_id: Option<String>,
+) -> Result<usize, String> {
+    let manager = storage::get_db_manager()
+        .await
+        .map_err(|e| format!("數據庫未初始化: {}", e))?;
+    let db = manager
+        .get_db()
+        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+    let user = user_id.unwrap_or_else(|| "default_user".to_string());
+    verify_lecture_ownership(&db, &lecture_id, &user)?;
+    db.replace_lecture_subtitles(&lecture_id, &subtitles)
+        .map_err(|e| format!("更換字幕失敗，原本的字幕沒有更動: {}", e))
+}
+
 #[tauri::command]
 async fn delete_subtitles_by_lecture(
     lecture_id: String,

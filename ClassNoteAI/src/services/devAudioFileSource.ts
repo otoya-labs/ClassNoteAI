@@ -1,8 +1,10 @@
 /**
  * 開發用：把音檔當成麥克風來源。
  *
- * 只有在建置時設了 `VITE_CNAI_DEV_AUDIO_FILE` 才會啟用；正式版的建置流程
- * 不設這個變數，所以預設關閉，錄音一律走真的麥克風。
+ * 只有在建置時設了 `VITE_CNAI_DEV_AUDIO_FILE` 才會存在：vite.config.ts 把它變成
+ * 建置時常數 `__CNAI_DEV_AUDIO__`，audioRecorder 用這個常數包住對本檔的動態
+ * import。正式版建置不設這個變數，常數是 false，整個模組不會進成品
+ * （`npm run check:dist` 會檢查）。
  *
  * 變數值是「App 音訊資料夾（get_audio_dir）底下的相對路徑」，例如
  * `dev-source/lecture.wav`。只吃 16-bit PCM 的 WAV。
@@ -21,6 +23,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import { parseWavHeader, pcm16ToMonoFloat } from '../utils/wavFile';
 
 const DEV_AUDIO_FILE: string = (import.meta.env.VITE_CNAI_DEV_AUDIO_FILE ?? '').trim();
 
@@ -35,73 +38,8 @@ export interface DevAudioFileStream {
   stop: () => void;
 }
 
-export interface WavFormat {
-  sampleRate: number;
-  channels: number;
-  dataOffset: number;
-  dataBytes: number;
-}
-
-export function isDevAudioFileSourceEnabled(): boolean {
-  return DEV_AUDIO_FILE.length > 0;
-}
-
-/** 讀 WAV 檔頭，找出 PCM 資料的位置。只接受 16-bit PCM。 */
-export function parseWavHeader(head: Uint8Array, fileBytes: number): WavFormat {
-  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-  const tag = (offset: number) =>
-    String.fromCharCode(head[offset], head[offset + 1], head[offset + 2], head[offset + 3]);
-  if (head.byteLength < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') {
-    throw new Error('開發用音檔不是 WAV');
-  }
-
-  let sampleRate = 0;
-  let channels = 0;
-  let offset = 12;
-  while (offset + 8 <= head.byteLength) {
-    const id = tag(offset);
-    const size = view.getUint32(offset + 4, true);
-    if (id === 'fmt ') {
-      if (offset + 24 > head.byteLength) break;
-      const format = view.getUint16(offset + 8, true);
-      channels = view.getUint16(offset + 10, true);
-      sampleRate = view.getUint32(offset + 12, true);
-      const bits = view.getUint16(offset + 22, true);
-      // 1 = PCM；0xFFFE = extensible（ffmpeg 有時會寫），內容一樣是 PCM。
-      if ((format !== 1 && format !== 0xfffe) || bits !== 16) {
-        throw new Error('開發用音檔必須是 16-bit PCM 的 WAV');
-      }
-    } else if (id === 'data') {
-      if (!sampleRate || !channels) break;
-      const dataOffset = offset + 8;
-      const available = Math.max(0, fileBytes - dataOffset);
-      // 串流寫出的 WAV 可能把長度寫成 0 或 0xFFFFFFFF，以檔案實際大小為準。
-      const dataBytes = size === 0 || size > available ? available : size;
-      const frameBytes = channels * 2;
-      return { sampleRate, channels, dataOffset, dataBytes: dataBytes - (dataBytes % frameBytes) };
-    }
-    offset += 8 + size + (size % 2);
-  }
-  throw new Error('開發用音檔的 WAV 檔頭讀不懂');
-}
-
-/** 16-bit PCM（可多聲道）→ 單聲道浮點樣本。 */
-export function pcm16ToMonoFloat(bytes: Uint8Array, channels: number): Float32Array {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const frames = Math.floor(bytes.byteLength / (channels * 2));
-  const out = new Float32Array(frames);
-  for (let frame = 0; frame < frames; frame += 1) {
-    let sum = 0;
-    for (let ch = 0; ch < channels; ch += 1) {
-      sum += view.getInt16((frame * channels + ch) * 2, true);
-    }
-    out[frame] = sum / channels / 32768;
-  }
-  return out;
-}
-
 export async function openDevAudioFileStream(): Promise<DevAudioFileStream | null> {
-  if (!isDevAudioFileSourceEnabled()) return null;
+  if (!DEV_AUDIO_FILE) return null;
   if (DEV_AUDIO_FILE.split(/[\\/]/).includes('..')) {
     throw new Error('VITE_CNAI_DEV_AUDIO_FILE 不能含 ..');
   }

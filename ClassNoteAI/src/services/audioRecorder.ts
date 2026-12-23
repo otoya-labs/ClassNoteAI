@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { AudioProcessor } from '../utils/audioProcessor';
 import { mediaPermissionService } from './mediaPermissionService';
 import { toastService } from './toastService';
-import { openDevAudioFileStream, type DevAudioFileStream } from './devAudioFileSource';
+import type { DevAudioFileStream } from './devAudioFileSource';
 
 export interface AudioRecorderConfig {
   sampleRate?: number; // 採樣率，默認 48000（後續會轉換為 16kHz）
@@ -123,8 +123,13 @@ export class AudioRecorder {
    * 請求麥克風權限並獲取音頻流
    */
   private async getMediaStream(): Promise<MediaStream> {
-    this.devAudioFile = await openDevAudioFileStream();
-    if (this.devAudioFile) return this.devAudioFile.stream;
+    // 測試建置才有這一段；正式版的 __CNAI_DEV_AUDIO__ 是 false，連同下面的
+    // 動態 import 一起被移除，成品裡沒有「讀音檔當麥克風」的路。
+    if (typeof __CNAI_DEV_AUDIO__ !== 'undefined' && __CNAI_DEV_AUDIO__) {
+      const { openDevAudioFileStream } = await import('./devAudioFileSource');
+      this.devAudioFile = await openDevAudioFileStream();
+      if (this.devAudioFile) return this.devAudioFile.stream;
+    }
 
     console.log('[AudioRecorder] 請求麥克風權限...');
 

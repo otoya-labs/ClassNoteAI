@@ -12,8 +12,10 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { AudioProcessor } from '../utils/audioProcessor';
+import { acquireAsr, asrOwner, asrOwnerDetail, releaseAsr } from './asrExclusive';
 import { authService } from './authService';
-import { parseWavHeader, pcm16ToMonoFloat } from './devAudioFileSource';
+import { clearTranscriptIncomplete, isTranscriptMarkedIncomplete } from './transcriptRepairFlag';
+import { parseWavHeader, pcm16ToMonoFloat } from '../utils/wavFile';
 import { storageService } from './storageService';
 import { asrPipeline } from './streaming/asrPipeline';
 import { subtitleStream } from './streaming/subtitleStream';
@@ -60,31 +62,39 @@ export function untranscribedTailSec(
     return gap >= TRANSCRIPT_GAP_NOTICE_SEC ? Math.round(gap) : 0;
 }
 
-let running: string | null = null;
-
 /** 正在重新轉錄的課堂；沒有就是 null。 */
 export function retranscribingLectureId(): string | null {
-    return running;
+    return asrOwner() === 'retranscribe' ? asrOwnerDetail() : null;
+}
+
+/**
+ * 回放頁要不要提示「可以補上字幕」，以及原因。
+ * 'tail'＝錄音尾端有一大段沒有字幕；'flag'＝結束錄音時字幕沒轉完（可能只少幾句）。
+ */
+export function transcriptRepairHint(
+    lectureId: string,
+    durationSec: number | undefined,
+    subtitles: ReadonlyArray<Pick<Subtitle, 'timestamp'> & { id?: string; lecture_id?: string }>,
+    hasAudio: boolean,
+): { kind: 'tail'; missingSec: number } | { kind: 'flag' } | null {
+    if (!hasAudio) return null;
+    const missingSec = untranscribedTailSec(durationSec, subtitles, hasAudio);
+    if (missingSec > 0) return { kind: 'tail', missingSec };
+    return isTranscriptMarkedIncomplete(lectureId) ? { kind: 'flag' } : null;
 }
 
 export async function retranscribeLecture(
     lectureId: string,
     onProgress?: (progress: RetranscribeProgress) => void,
 ): Promise<RetranscribeResult> {
-    if (running) throw new Error('另一堂課正在重新產生字幕，請等它完成。');
-    const { recordingSessionService } = await import('./recordingSessionService');
-    const recording = recordingSessionService.getState().status;
-    if (recording === 'recording' || recording === 'paused' || recording === 'stopping') {
-        throw new Error('錄音進行中，結束錄音後才能重新產生字幕。');
+    // 鎖要在第一個 await 之前拿：連按兩次時第二次在這裡就被擋下。
+    if (!acquireAsr('retranscribe', lectureId)) {
+        throw new Error(
+            asrOwner() === 'recording'
+                ? '錄音進行中，結束錄音後才能重新產生字幕。'
+                : '另一堂課正在重新產生字幕，請等它完成。',
+        );
     }
-
-    const lecture = await storageService.getLecture(lectureId);
-    if (!lecture?.audio_path) throw new Error('這堂課沒有錄音檔，無法重新產生字幕。');
-    if (!/\.wav$/i.test(lecture.audio_path)) {
-        throw new Error('目前只能從 App 自己錄下的 WAV 重新產生字幕。');
-    }
-
-    running = lectureId;
     const rows: Subtitle[] = [];
     const byId = new Map<string, Subtitle>();
     let sessionId: string | null = null;
@@ -93,6 +103,19 @@ export async function retranscribeLecture(
     let started = false;
 
     try {
+        // 錄音服務自己也會拿這把鎖；這裡再看一次狀態，擋掉「正在儲存」的那幾秒。
+        const { recordingSessionService } = await import('./recordingSessionService');
+        const recording = recordingSessionService.getState().status;
+        if (recording === 'recording' || recording === 'paused' || recording === 'stopping') {
+            throw new Error('錄音進行中，結束錄音後才能重新產生字幕。');
+        }
+
+        const lecture = await storageService.getLecture(lectureId);
+        if (!lecture?.audio_path) throw new Error('這堂課沒有錄音檔，無法重新產生字幕。');
+        if (!/\.wav$/i.test(lecture.audio_path)) {
+            throw new Error('目前只能從 App 自己錄下的 WAV 重新產生字幕。');
+        }
+
         const { open, SeekMode } = await import('@tauri-apps/plugin-fs');
         const handle = await open(lecture.audio_path, { read: true });
         file = handle;
@@ -169,10 +192,11 @@ export async function retranscribeLecture(
             throw new Error('這段錄音沒有辨識出任何字幕，原本的字幕沒有更動。');
         }
 
-        // 全部轉完才換：先清掉舊的，再存新的。
+        // 全部轉完才換，而且是後端一次交易：刪舊的、存新的要嘛都成功，
+        // 要嘛都不發生。存到一半失敗或 App 被關掉，舊字幕原封不動。
         const userId = authService.getUser()?.username || 'default_user';
-        await invoke('delete_subtitles_by_lecture', { lectureId, userId });
-        await storageService.saveSubtitles(rows);
+        await invoke('replace_lecture_subtitles', { lectureId, subtitles: rows, userId });
+        clearTranscriptIncomplete(lectureId);
         onProgress?.({ fraction: 1, segments: rows.length });
         return { segmentCount: rows.length, durationSec };
     } finally {
@@ -185,6 +209,6 @@ export async function retranscribeLecture(
         }
         unsubscribe?.();
         await file?.close().catch(() => undefined);
-        running = null;
+        releaseAsr('retranscribe');
     }
 }

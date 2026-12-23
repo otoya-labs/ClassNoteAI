@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  isDevAudioFileSourceEnabled,
-  parseWavHeader,
-  pcm16ToMonoFloat,
-} from '../devAudioFileSource';
+import { parseWavHeader, pcm16ToMonoFloat } from '../wavFile';
 
 function wavHeader(opts: {
   sampleRate: number;
@@ -37,11 +33,7 @@ function wavHeader(opts: {
   return bytes;
 }
 
-describe('開發用音檔來源', () => {
-  it('沒設建置變數時是關的（正式版預設）', () => {
-    expect(isDevAudioFileSourceEnabled()).toBe(false);
-  });
-
+describe('WAV 檔工具', () => {
   it('讀得出取樣率、聲道與資料位置', () => {
     const head = wavHeader({ sampleRate: 16000, channels: 1, dataSize: 345_600_000 });
     expect(parseWavHeader(head, 345_600_044)).toEqual({
