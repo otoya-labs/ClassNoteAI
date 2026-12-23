@@ -112,12 +112,14 @@ export const setupService = {
     /**
      * Get list of all missing requirement IDs
      */
-    getAllMissingIds(status: SetupStatus, includeOptional: boolean = false): string[] {
+    getAllMissingIds(status: SetupStatus, optional: boolean | string[] = false): string[] {
+        const wantsOptional = (id: string) =>
+            Array.isArray(optional) ? optional.includes(id) : optional;
         return status.requirements
             .filter(r => {
                 const isMissing = !isInstalled(r.status);
                 // OS version and disk space are checks, never install targets.
-                return r.category !== 'System' && isMissing && (includeOptional || !r.is_optional);
+                return r.category !== 'System' && isMissing && (!r.is_optional || wantsOptional(r.id));
             })
             .map(r => r.id);
     }

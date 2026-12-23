@@ -378,10 +378,29 @@ pub async fn check_all_requirements() -> Result<Vec<Requirement>, String> {
         install_source: Some("https://huggingface.co/BAAI/bge-small-en-v1.5".to_string()),
     });
 
+    // Local translation model (TranslateGemma 4B). Optional and large, so
+    // the wizard offers it unchecked — but it is offered: without it, live
+    // subtitles stay English-only until the user finds the settings page.
+    requirements.push(Requirement {
+        id: TRANSLATION_MODEL_ID.to_string(),
+        name: "TranslateGemma 4B 翻譯模型".to_string(),
+        description: "用於本機即時中文翻譯（2.5 GB，可之後再裝）".to_string(),
+        category: RequirementCategory::Model,
+        status: if crate::translation::gemma_model::is_present() {
+            RequirementStatus::Installed
+        } else {
+            RequirementStatus::NotInstalled
+        },
+        is_optional: true,
+        install_size_mb: crate::translation::gemma_model::EXPECTED_SIZE / (1024 * 1024),
+        install_source: Some(crate::translation::gemma_model::MODEL_URL.to_string()),
+    });
+
     Ok(requirements)
 }
 
 pub(super) const ASR_MODEL_ID: &str = "nemotron_model";
+pub(super) const TRANSLATION_MODEL_ID: &str = "translation_model";
 
 fn asr_requirement(installed: Option<Variant>) -> Requirement {
     let variant = installed.unwrap_or(Variant::Int8);
