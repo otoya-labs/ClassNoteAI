@@ -289,6 +289,59 @@ describe('字幕落後提示', () => {
     });
 });
 
+describe('結束時字幕還有積壓', () => {
+    it('積壓還在消化就繼續等，不會因為固定秒數到了就丟掉尾段字幕', async () => {
+        await recordingSessionService.start('c', 'l');
+
+        // 結束時還有 5 分鐘的聲音沒轉成字幕；引擎每秒消化 2 秒的聲音（共需 150 秒）。
+        backlog.sec = 300;
+        let finishAsr!: () => void;
+        const { transcriptionService } = await import('../transcriptionService');
+        vi.mocked(transcriptionService.stop).mockImplementationOnce(
+            () => new Promise<void>((resolve) => { finishAsr = resolve; }),
+        );
+        const drain = setInterval(() => {
+            backlog.sec = Math.max(0, backlog.sec - 1);
+            if (backlog.sec === 0) finishAsr();
+        }, 500);
+
+        const stopping = recordingSessionService.stop();
+        // 這裡要讓等待迴圈的每一輪都真的跑到，所以用逐步推進。
+        await vi.advanceTimersByTimeAsync(60_000);
+        // 一分鐘後仍在等辨識收尾（舊做法 10 秒就放棄了），並告訴畫面還剩多少。
+        expect(recordingSessionService.getState().status).toBe('stopping');
+        expect(recordingSessionService.getState().stopPhase).toBe('transcribe');
+        expect(recordingSessionService.getState().asrLagSec).toBeGreaterThan(100);
+        expect(mockRecorderInstance.finalizeToDisk).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(95_000);
+        clearInterval(drain);
+        await untilStopped();
+        await stopping;
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(recordingSessionService.getState().asrLagSec).toBeUndefined();
+        expect(mockRecorderInstance.finalizeToDisk).toHaveBeenCalledTimes(1);
+    });
+
+    it('引擎卡死（積壓完全不動）10 秒就放棄等待，錄音照樣存', async () => {
+        await recordingSessionService.start('c', 'l');
+        backlog.sec = 300;
+        const { transcriptionService } = await import('../transcriptionService');
+        vi.mocked(transcriptionService.stop).mockImplementationOnce(
+            () => new Promise<void>(() => undefined),
+        );
+
+        const stopping = recordingSessionService.stop();
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(recordingSessionService.getState().stopPhase).toBe('transcribe');
+        await vi.advanceTimersByTimeAsync(1_500);
+        await untilStopped();
+        await stopping;
+        expect(recordingSessionService.getState().stopPhase).toBe('done');
+        expect(storageState.savedLectures[0]?.status).toBe('completed');
+    });
+});
+
 describe('聲音沒錄到的提示', () => {
     it('錄到的聲音跟得上計時就不提示；少了 15 秒以上才提示', async () => {
         await recordingSessionService.start('c', 'l');

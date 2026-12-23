@@ -120,6 +120,8 @@ const ELAPSED_TICK_MS = 250;
  * save instead of trapping the user on "processing final transcription".
  */
 const STOP_FINALIZE_STEP_TIMEOUT_MS = 10_000;
+/** 收尾辨識的總上限：再慢也不讓使用者等超過這麼久，錄音照樣存。 */
+const STOP_DRAIN_MAX_MS = 20 * 60_000;
 // A long recording may need considerably longer to wrap the PCM as WAV.
 // A stalled IPC must still leave the user with a warning and an exit path.
 const SAVE_TIMEOUT_MS = 120_000;
@@ -684,21 +686,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // everything that was already committed by step-2 onward.
         // ──────────────────────────────────────────────────────────────
         try {
-            // 字幕若落後錄音，引擎要先消化完積壓的音訊。固定 10 秒會把
-            // 還沒辨識完的最後幾分鐘字幕丟掉，所以依積壓量放寬（上限 3 分鐘）。
-            let backlogSec = 0;
-            try {
-                backlogSec = typeof transcriptionService.getBacklogSec === 'function'
-                    ? transcriptionService.getBacklogSec()
-                    : 0;
-            } catch {
-                backlogSec = 0;
-            }
-            await withStopTimeout(
-                transcriptionService.stop({ keepSubtitleBridge: true }),
-                'transcriptionService.stop',
-                Math.min(180_000, STOP_FINALIZE_STEP_TIMEOUT_MS + Math.ceil(backlogSec) * 1000),
-            );
+            await this.drainTranscription();
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 1 (transcribe) failed:',
@@ -944,6 +932,68 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
         if (!exiting) await this.emitFinalStopToast(segmentSaved);
+    }
+
+    /**
+     * 結束錄音時等辨識把剩下的聲音轉完。
+     *
+     * 字幕若落後錄音（慢的電腦、電腦太忙），引擎要先消化完積壓的音訊。固定
+     * 等 10 秒會把還沒辨識完的最後幾分鐘字幕丟掉（實測：積壓 4 分鐘時結束，
+     * 尾段 12 分鐘沒有字幕）。所以改成：只要積壓還在減少就繼續等；連續
+     * 10 秒沒有進展（引擎卡死）才放棄，錄音與已有的字幕照樣存。
+     */
+    private async drainTranscription(): Promise<void> {
+        const backlog = (): number => {
+            try {
+                return typeof transcriptionService.getBacklogSec === 'function'
+                    ? transcriptionService.getBacklogSec()
+                    : 0;
+            } catch {
+                return 0;
+            }
+        };
+        let done = false;
+        let failure: unknown;
+        const stopping = transcriptionService.stop({ keepSubtitleBridge: true }).then(
+            () => {
+                done = true;
+            },
+            (err) => {
+                done = true;
+                failure = err;
+            },
+        );
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        let best = backlog();
+        try {
+            while (!done) {
+                await Promise.race([
+                    stopping,
+                    new Promise<void>((resolve) => setTimeout(resolve, 500)),
+                ]);
+                if (done) break;
+                const now = Date.now();
+                const remaining = backlog();
+                if (remaining < best - 0.25) {
+                    best = remaining;
+                    lastProgressAt = now;
+                }
+                const shown = remaining >= 1 ? Math.ceil(remaining) : undefined;
+                if (shown !== this.state.asrLagSec) this.setState({ asrLagSec: shown });
+                if (now - lastProgressAt >= STOP_FINALIZE_STEP_TIMEOUT_MS) {
+                    throw new Error(
+                        `transcriptionService.stop made no progress for ${STOP_FINALIZE_STEP_TIMEOUT_MS}ms`,
+                    );
+                }
+                if (now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    throw new Error(`transcriptionService.stop exceeded ${STOP_DRAIN_MAX_MS}ms`);
+                }
+            }
+            if (failure) throw failure;
+        } finally {
+            if (this.state.asrLagSec !== undefined) this.setState({ asrLagSec: undefined });
+        }
     }
 
     /**

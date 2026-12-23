@@ -575,6 +575,8 @@ export default function H18RecordingPage({
                                     ? '儲存失敗，請檢查錄音和字幕。'
                                     : finishedDone
                                     ? '可以回到課程了。'
+                                    : session.stopPhase === 'transcribe' && shared.state.asrLagSec
+                                    ? `還有約 ${fmtElapsed(shared.state.asrLagSec)} 的錄音正在轉成字幕，錄音已完整保留。`
                                     : '處理中…請稍候。'}
                             </span>
                             <button

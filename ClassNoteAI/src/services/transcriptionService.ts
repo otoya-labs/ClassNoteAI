@@ -218,9 +218,9 @@ class TranscriptionService {
     this.paused = false;
   }
 
-  /** 字幕落後錄音幾秒；沒在轉錄時是 0。 */
+  /** 字幕落後錄音幾秒。結束錄音後、積壓還沒消化完時仍會回報剩餘量。 */
   getBacklogSec(): number {
-    return this.active ? asrPipeline.getBacklogSec() : 0;
+    return asrPipeline.getBacklogSec();
   }
 
   /**
