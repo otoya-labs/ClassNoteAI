@@ -98,6 +98,7 @@ type AgentActionResult = {
 };
 
 const autoIds = new WeakMap<Element, string>();
+let autoIdSeq = 0;
 
 export function collectAgentUiState(doc: Document = document): AgentUiState {
   const elements = Array.from(doc.querySelectorAll(INTERACTIVE_SELECTOR))
@@ -297,7 +298,14 @@ function getAgentId(element: Element, index: number): string {
     || element.textContent
     || '',
   ).slice(0, 32).replace(/[^a-z0-9]+/giu, '-').replace(/^-|-$/gu, '').toLowerCase();
-  const id = `auto:${tag}:${index}${label ? `:${label}` : ''}`;
+  // Number from a counter, not from the element's position in this snapshot:
+  // ids are remembered per element, so a button that appears later could be
+  // handed a position another live element already owns. Two different
+  // buttons then shared one id and `ui click --target` hit the wrong one
+  // (labels are stripped to ASCII, so Chinese-labelled buttons collide often).
+  void index;
+  autoIdSeq += 1;
+  const id = `auto:${tag}:${autoIdSeq}${label ? `:${label}` : ''}`;
   autoIds.set(element, id);
   element.setAttribute('data-agent-auto-id', id);
   return id;
