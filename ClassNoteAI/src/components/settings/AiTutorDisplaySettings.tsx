@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bot, Move, PanelRight, ExternalLink } from 'lucide-react';
 import { storageService } from '../../services/storageService';
+import { toastService } from '../../services/toastService';
 
 type DisplayMode = 'floating' | 'sidebar' | 'detached';
 
@@ -64,6 +65,7 @@ export default function AiTutorDisplaySettings() {
     }, []);
 
     const handleChange = async (next: DisplayMode) => {
+        const previous = mode;
         setMode(next);
         try {
             const existing = await storageService.getAppSettings();
@@ -75,6 +77,9 @@ export default function AiTutorDisplaySettings() {
             setSavedAt(Date.now());
         } catch (err) {
             console.error('[AiTutorDisplaySettings] Failed to save:', err);
+            // Don't leave the screen showing a choice that was not saved.
+            setMode((current) => (current === next ? previous : current));
+            toastService.error('設定未儲存', '請重試。');
         }
     };
 
