@@ -1,7 +1,7 @@
 name: PR Check
 
 # Runs on every PR against main. Intentionally lightweight: tsc + vitest
-# + vite build smoke + cargo check on both platforms. We do NOT build the
+# + vite build smoke (once, on ubuntu) + cargo check on macOS and Windows. We do NOT build the
 # full Tauri bundle here — that happens on tag push via the release
 # workflows.
 #
@@ -9,12 +9,10 @@ name: PR Check
 # refactor PR that's 30–40 min of CI for a change that doesn't need an
 # installer. This trims PR feedback to roughly 5–10 min per platform.
 #
-# Step ordering principle: FRONTEND first (cheap, fails fast on the
-# class of bugs we hit most), Rust second (expensive). When tsc fails
-# on a frontend-only PR, we never wait on the Rust toolchain install.
-# When the npm install fails, we never compile native C++. Caches are
-# restored BEFORE the step that uses them; cache keys hash only files
-# that genuinely affect the cached artifact, so day-to-day src/**
+# Job layout (#118): pr-check-frontend (ubuntu) covers TypeScript;
+# pr-check-macos / pr-check-windows cover Rust. The jobs run in parallel.
+# Caches are restored BEFORE the step that uses them; cache keys hash only
+# files that genuinely affect the cached artifact, so day-to-day src/**
 # commits don't bust the warm caches.
 
 on:
@@ -25,9 +23,9 @@ on:
       # NOTE: docs/** and release workflow files intentionally NOT ignored. Bot manifest PRs
       # (from merge-update-manifest.yml) touch `docs/updater/`, while release-flow
       # PRs can touch `.github/workflows/release-*.yml`; both must report
-      # our ruleset requires pr-check-{macos,windows} to report. If
-      # pr-check skips the PR, the ruleset says "2 of 2 required
-      # checks are expected" and auto-merge forever blocks. ~5-10 min
+      # our ruleset requires the pr-check jobs to report. If
+      # pr-check skips the PR, the ruleset says the required
+      # checks are still expected and auto-merge forever blocks. ~5-10 min
       # of extra CI per manifest PR is the cost; they're rare (one
       # per release) so net cost is marginal.
   workflow_dispatch:
@@ -56,29 +54,17 @@ defaults:
     working-directory: ClassNoteAI
 
 jobs:
-  pr-check-macos:
-    name: pr-check-macos
-    runs-on: macos-latest
+  # Frontend checks are platform-independent, so they run once on the
+  # cheapest runner and report in about a minute (#118). The macOS and
+  # Windows jobs below only compile Rust.
+  pr-check-frontend:
+    name: pr-check-frontend
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate source version consistency
-        working-directory: .
-        run: python3 scripts/check_version_consistency.py --repo-root . source
-
-      - name: Validate updater manifest PR consistency
-        if: startsWith(github.head_ref, 'updater-manifest/v')
-        working-directory: .
-        env:
-          MANIFEST_TAG: ${{ github.head_ref }}
-        run: |
-          python3 scripts/check_version_consistency.py \
-            --repo-root . \
-            manifest \
-            --tag "${MANIFEST_TAG#updater-manifest/}"
-
       # ============================================================
-      # Frontend pipeline (cheap; fails fast on the most common
+      # Frontend pipeline (platform-independent; the most common
       # regression class — TS / vitest / vite-plugin breakage).
       # ============================================================
 
@@ -104,9 +90,9 @@ jobs:
           path: |
             ClassNoteAI/node_modules/.vite
             ClassNoteAI/node_modules/.cache
-          key: pr-check-vite-macos-${{ hashFiles('ClassNoteAI/package-lock.json', 'ClassNoteAI/vite.config.ts', 'ClassNoteAI/vitest.config.ts', 'ClassNoteAI/tsconfig.json', 'ClassNoteAI/tsconfig.node.json') }}
+          key: pr-check-vite-ubuntu-${{ hashFiles('ClassNoteAI/package-lock.json', 'ClassNoteAI/vite.config.ts', 'ClassNoteAI/vitest.config.ts', 'ClassNoteAI/tsconfig.json', 'ClassNoteAI/tsconfig.node.json') }}
           restore-keys: |
-            pr-check-vite-macos-
+            pr-check-vite-ubuntu-
 
       - name: Frontend tests
         run: npx vitest run
@@ -121,8 +107,29 @@ jobs:
       - name: Build smoke
         run: npm run build
 
+  pr-check-macos:
+    name: pr-check-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate source version consistency
+        working-directory: .
+        run: python3 scripts/check_version_consistency.py --repo-root . source
+
+      - name: Validate updater manifest PR consistency
+        if: startsWith(github.head_ref, 'updater-manifest/v')
+        working-directory: .
+        env:
+          MANIFEST_TAG: ${{ github.head_ref }}
+        run: |
+          python3 scripts/check_version_consistency.py \
+            --repo-root . \
+            manifest \
+            --tag "${MANIFEST_TAG#updater-manifest/}"
+
       # ============================================================
-      # Rust pipeline (expensive — only runs after frontend passes).
+      # Rust pipeline (frontend checks live in pr-check-frontend).
       # ============================================================
 
       - uses: dtolnay/rust-toolchain@stable
@@ -215,37 +222,6 @@ jobs:
             --repo-root . \
             manifest \
             --tag "${MANIFEST_TAG#updater-manifest/}"
-
-      # ============================================================
-      # Frontend pipeline (see macos job for ordering rationale).
-      # ============================================================
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: ClassNoteAI/package-lock.json
-
-      - name: Install npm deps
-        run: npm ci --prefer-offline
-
-      - name: Cache vite + vitest transforms
-        uses: actions/cache@v4
-        with:
-          path: |
-            ClassNoteAI/node_modules/.vite
-            ClassNoteAI/node_modules/.cache
-          key: pr-check-vite-windows-${{ hashFiles('ClassNoteAI/package-lock.json', 'ClassNoteAI/vite.config.ts', 'ClassNoteAI/vitest.config.ts', 'ClassNoteAI/tsconfig.json', 'ClassNoteAI/tsconfig.node.json') }}
-          restore-keys: |
-            pr-check-vite-windows-
-
-      - name: Frontend tests
-        run: npx vitest run
-
-      # `build` is `tsc && vite build`, so this also covers type-check
-      # (separate `tsc --noEmit` would just duplicate the compile).
-      - name: Build smoke
-        run: npm run build
 
       # ============================================================
       # Rust pipeline.
