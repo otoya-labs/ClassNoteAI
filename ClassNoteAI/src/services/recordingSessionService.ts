@@ -120,6 +120,8 @@ const ELAPSED_TICK_MS = 250;
  * save instead of trapping the user on "processing final transcription".
  */
 const STOP_FINALIZE_STEP_TIMEOUT_MS = 10_000;
+/** 收尾辨識連續這麼久完全沒進展，才判定引擎卡死。電腦很忙時單一塊也可能要好幾秒。 */
+const STOP_DRAIN_STALL_MS = 30_000;
 /** 收尾辨識的總上限：再慢也不讓使用者等超過這麼久，錄音照樣存。 */
 const STOP_DRAIN_MAX_MS = 20 * 60_000;
 // A long recording may need considerably longer to wrap the PCM as WAV.
@@ -224,6 +226,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     // first.
     private pauseStartedAtMs: number | null = null;
     private totalPausedMs = 0;
+    /** 結束時來不及轉成字幕的錄音秒數（引擎卡死或等太久才會大於 0）。 */
+    private untranscribedSec = 0;
     /** Lazy-imported handle to toastService. We avoid top-level import so
      *  test bundles that don't render toasts (most of them) skip pulling
      *  the React tree. */
@@ -940,9 +944,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
      * 字幕若落後錄音（慢的電腦、電腦太忙），引擎要先消化完積壓的音訊。固定
      * 等 10 秒會把還沒辨識完的最後幾分鐘字幕丟掉（實測：積壓 4 分鐘時結束，
      * 尾段 12 分鐘沒有字幕）。所以改成：只要積壓還在減少就繼續等；連續
-     * 10 秒沒有進展（引擎卡死）才放棄，錄音與已有的字幕照樣存。
+     * 30 秒沒有進展（引擎卡死）才放棄，錄音與已有的字幕照樣存，並明白告訴
+     * 使用者最後有幾秒沒有字幕。
      */
     private async drainTranscription(): Promise<void> {
+        this.untranscribedSec = 0;
         const backlog = (): number => {
             try {
                 return typeof transcriptionService.getBacklogSec === 'function'
@@ -981,12 +987,14 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 }
                 const shown = remaining >= 1 ? Math.ceil(remaining) : undefined;
                 if (shown !== this.state.asrLagSec) this.setState({ asrLagSec: shown });
-                if (now - lastProgressAt >= STOP_FINALIZE_STEP_TIMEOUT_MS) {
+                if (now - lastProgressAt >= STOP_DRAIN_STALL_MS) {
+                    this.untranscribedSec = Math.ceil(remaining);
                     throw new Error(
-                        `transcriptionService.stop made no progress for ${STOP_FINALIZE_STEP_TIMEOUT_MS}ms`,
+                        `transcriptionService.stop made no progress for ${STOP_DRAIN_STALL_MS}ms`,
                     );
                 }
                 if (now - startedAt >= STOP_DRAIN_MAX_MS) {
+                    this.untranscribedSec = Math.ceil(remaining);
                     throw new Error(`transcriptionService.stop exceeded ${STOP_DRAIN_MAX_MS}ms`);
                 }
             }
@@ -1087,6 +1095,17 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     '錄音儲存發生問題',
                     `字幕${segmentSaved ? '已' : '部分'}保留。${error ?? ''}`.trim(),
                 );
+            } else if (this.untranscribedSec > 0) {
+                const minutes = Math.floor(this.untranscribedSec / 60);
+                const seconds = this.untranscribedSec % 60;
+                const span = minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+                // 少了字幕要讓使用者回來時看得到，所以不自動消失。
+                toast.show({
+                    type: 'warning',
+                    message: '錄音已完整儲存，最後一段還沒有字幕',
+                    detail: `最後約 ${span} 的錄音來不及轉成字幕（電腦太忙）。聲音都在，可以在課堂裡播放。`,
+                    durationMs: 0,
+                });
             } else {
                 toast.success(
                     '錄音已儲存',

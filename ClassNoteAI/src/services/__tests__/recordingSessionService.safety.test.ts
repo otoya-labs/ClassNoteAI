@@ -323,7 +323,7 @@ describe('結束時字幕還有積壓', () => {
         expect(mockRecorderInstance.finalizeToDisk).toHaveBeenCalledTimes(1);
     });
 
-    it('引擎卡死（積壓完全不動）10 秒就放棄等待，錄音照樣存', async () => {
+    it('引擎卡死（積壓完全不動）30 秒才放棄等待；錄音照樣存，並說明最後多久沒有字幕', async () => {
         await recordingSessionService.start('c', 'l');
         backlog.sec = 300;
         const { transcriptionService } = await import('../transcriptionService');
@@ -332,13 +332,16 @@ describe('結束時字幕還有積壓', () => {
         );
 
         const stopping = recordingSessionService.stop();
-        await vi.advanceTimersByTimeAsync(9_000);
+        await vi.advanceTimersByTimeAsync(29_000);
         expect(recordingSessionService.getState().stopPhase).toBe('transcribe');
         await vi.advanceTimersByTimeAsync(1_500);
         await untilStopped();
         await stopping;
         expect(recordingSessionService.getState().stopPhase).toBe('done');
         expect(storageState.savedLectures[0]?.status).toBe('completed');
+        const notice = toastShown.find((t) => t.message === '錄音已完整儲存，最後一段還沒有字幕');
+        expect(notice?.detail).toContain('5 分 0 秒');
+        expect(notice?.durationMs).toBe(0);
     });
 });
 
