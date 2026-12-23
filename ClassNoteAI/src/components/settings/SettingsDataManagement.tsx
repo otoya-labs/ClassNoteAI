@@ -34,10 +34,17 @@ export default function SettingsDataManagement() {
     if (!confirm("導入數據將覆蓋現有數據，是否繼續？")) return;
     try {
       const result = await storageService.importDataFromFile();
-      setImportStatus({
-        success: true,
-        message: `成功導入 ${result.imported} 個課程${result.errors.length > 0 ? `，${result.errors.length} 個錯誤` : ""}`,
-      });
+      if (result.errors.length > 0) {
+        // Not a plain success: say what did not go through, and leave it
+        // on screen long enough to read.
+        setImportStatus({
+          success: false,
+          message: `已導入 ${result.imported} 個課程，但有 ${result.errors.length} 個問題：${result.errors.join("；")}`,
+        });
+        setTimeout(() => setImportStatus(null), 20000);
+        return;
+      }
+      setImportStatus({ success: true, message: `成功導入 ${result.imported} 個課程` });
       setTimeout(() => setImportStatus(null), 5000);
     } catch (error) {
       setImportStatus({
