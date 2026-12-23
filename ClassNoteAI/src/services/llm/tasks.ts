@@ -854,7 +854,7 @@ function parseSegmenterOutput(raw: string, durationSec: number): Section[] {
     const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
     if (!Number.isFinite(ts) || !title) continue;
     out.push({
-      title: title.slice(0, 30),
+      title: clampSectionTitle(title),
       content: summary.slice(0, 500),
       // cp75.23 — `durationSec || ts` short-circuits when durationSec === 0
       // (recovered lecture, mock test): the formula collapses to
@@ -1824,4 +1824,24 @@ export async function* chatStream(
   if (!hasText) {
     throw new LLMError('模型未回傳回答，請重試或檢查模型設定。', 'provider', provider!.descriptor.id);
   }
+}
+
+/** Longest chapter title kept as-is. The prompt asks for ≤ 15 characters /
+ *  words; English titles routinely run to 35–50 letters, so the old hard
+ *  cut at 30 chopped them mid-word ("Introduction to Gradient Desce"). */
+const SECTION_TITLE_MAX = 60;
+
+/**
+ * Keep a model-written chapter title whole when it is reasonably short.
+ * An over-long one is cut at the last word boundary (or at the limit for
+ * text without spaces, e.g. Chinese) and marked with an ellipsis, so the
+ * reader can tell it was shortened instead of seeing half a word.
+ */
+export function clampSectionTitle(raw: string): string {
+  const title = raw.replace(/\s+/g, ' ').trim();
+  if (title.length <= SECTION_TITLE_MAX) return title;
+  const head = title.slice(0, SECTION_TITLE_MAX);
+  const lastSpace = head.lastIndexOf(' ');
+  const cut = lastSpace >= SECTION_TITLE_MAX / 2 ? head.slice(0, lastSpace) : head;
+  return `${cut.replace(/[\s,;:.\-–—]+$/u, '')}…`;
 }

@@ -873,7 +873,7 @@ export default function H18ReviewPage({
                                     title={sec.title}
                                 >
                                     <div className={s.tocTime}>{fmtTime(sec.timestamp)}</div>
-                                    <div className={s.tocTitle}>{sec.title}</div>
+                                    <div className={s.tocTitle} title={sec.title}>{sec.title}</div>
                                 </button>
                             );
                         })
