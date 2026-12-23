@@ -49,6 +49,7 @@ describe('keyStore — storage failure safety (W14)', () => {
             keyStore.set('anthropic', 'apiKey', 'sk-ant-foo');
             await __flushKeyStoreWrites();
             expect(setSpy).not.toHaveBeenCalled();
+            expect(localStorage.getItem('llm.default_user.anthropic.apiKey')).toBeNull();
         } finally {
             setSpy.mockRestore();
         }

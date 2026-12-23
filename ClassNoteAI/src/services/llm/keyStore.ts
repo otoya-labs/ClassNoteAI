@@ -8,9 +8,14 @@
  * js/clear-text-storage-of-sensitive-data).
  *
  * The public API stays synchronous because ~40 call sites read keys
- * during render: an in-memory cache is filled once at boot
- * (`initKeyStore()`, awaited in main.tsx before the first render) and
- * every write goes cache-first, then to the credential store.
+ * during render: an in-memory cache is filled in the background at boot
+ * (`initKeyStore()` — the first paint never waits for it) and every
+ * write goes cache-first, then to the credential store.
+ *
+ * The credential store is not contacted at all until there is something
+ * in it: a user who never saved a key starts the app with zero keychain
+ * calls (so no OS prompt can appear). A non-secret marker in
+ * localStorage records that the store is in use.
  *
  * Older builds kept the same entries in localStorage as plain text.
  * `initKeyStore()` moves them over on first launch — see
@@ -40,8 +45,43 @@ const NON_SECRET_PREFIXES = [
 /** Field names that held a credential in the pre-cp75.3 `llm.<provider>.<field>` layout. */
 const PRE_USER_SCOPE_SECRET_FIELDS = new Set(['apiKey', 'pat', 'accessToken', 'refreshToken']);
 
-/** How long boot waits for the credential store (an OS prompt may be open). */
+/**
+ * How long the background load may take before we tell the user the
+ * credential store is not answering (an OS prompt may be open). The UI
+ * is already on screen by then — nothing waits on this.
+ */
 const LOAD_TIMEOUT_MS = 20_000;
+
+/** Non-secret flag: "this install has put something in the credential store". */
+const IN_USE_MARKER = 'classnote-credential-store-in-use';
+
+/** Fired on `window` when keys become available or change behind the UI's back. */
+const PROVIDER_STATUS_EVT = 'classnote-provider-status-changed';
+
+function storeInUse(): boolean {
+    try {
+        return localStorage.getItem(IN_USE_MARKER) === '1';
+    } catch {
+        return false;
+    }
+}
+
+function setStoreInUse(inUse: boolean): void {
+    try {
+        if (inUse) localStorage.setItem(IN_USE_MARKER, '1');
+        else localStorage.removeItem(IN_USE_MARKER);
+    } catch {
+        /* marker is an optimisation only */
+    }
+}
+
+function announceKeysChanged(): void {
+    try {
+        window.dispatchEvent(new CustomEvent(PROVIDER_STATUS_EVT));
+    } catch {
+        /* non-DOM environment */
+    }
+}
 
 export interface KeyStore {
   get(providerId: string, field: string): string | null;
@@ -53,6 +93,8 @@ export interface KeyStore {
 export type KeyStoreStatus =
     /** `initKeyStore()` has not finished yet. */
     | 'pending'
+    /** Nothing has ever been stored — the credential store has not been contacted. */
+    | 'idle'
     /** Secrets are read from / written to the OS credential store. */
     | 'secure'
     /** Credential store unusable — keys entered now last for this session only. */
@@ -182,6 +224,8 @@ async function persistPut(k: string, value: string): Promise<boolean> {
         async () => {
             await invoke('secure_store_put', { entries: { [k]: value } });
             stored = true;
+            setStoreInUse(true);
+            if (status === 'idle') status = 'secure';
             if (cache.get(k) === value) unsaved.delete(k);
             // Safely stored — a leftover plaintext copy is now redundant.
             legacyRemove(k);
@@ -232,11 +276,13 @@ export const secretStore = {
         return persistPut(k, value);
     },
     clear(k: string): void {
+        const known = cache.has(k);
         cache.delete(k);
         legacyRemove(k);
         // Reflect intent even when the plaintext delete failed.
         cleared.add(k);
-        void persistRemove([k]);
+        // Nothing of ours can be in the credential store → don't touch it.
+        if (known || status !== 'idle') void persistRemove([k]);
     },
 };
 
@@ -290,6 +336,7 @@ async function migrateLegacy(): Promise<number> {
     // A legacy value is the most recent thing an old build wrote (this
     // build never leaves one behind), so it wins over the vault copy.
     await invoke('secure_store_put', { entries });
+    setStoreInUse(true);
     for (const k of keys) {
         if (!cache.has(k)) cache.set(k, entries[k]);
         legacyRemove(k);
@@ -305,10 +352,15 @@ function adoptVault(vault: Record<string, string> | null | undefined): void {
 }
 
 async function loadAndMigrate(load: Promise<Record<string, string> | null>): Promise<number> {
-    adoptVault(await load);
+    const vault = await load;
+    adoptVault(vault);
     const migrated = await migrateLegacy();
     status = 'secure';
-    void watchOtherWindows();
+    // An empty vault needs no visit next launch.
+    if (migrated === 0 && Object.keys(vault ?? {}).length === 0 && unsaved.size === 0) {
+        setStoreInUse(false);
+    }
+    announceKeysChanged();
     return migrated;
 }
 
@@ -324,7 +376,7 @@ async function watchOtherWindows(): Promise<void> {
         ]);
         const self = getCurrentWindow().label;
         await listen<string>('secure-store-changed', (event) => {
-            if (event.payload !== self) void refreshFromVault();
+            if (event.payload !== self) void refreshFromVault().then(announceKeysChanged);
         });
     } catch (err) {
         console.warn('[keyStore] cross-window sync unavailable:', String(err));
@@ -351,16 +403,47 @@ async function refreshFromVault(): Promise<void> {
 let initPromise: Promise<KeyStoreInitResult> | null = null;
 
 /**
- * Fill the cache from the OS credential store and migrate legacy
- * plaintext keys. Call once, before the first render. Never rejects.
+ * Start loading keys from the OS credential store and migrating legacy
+ * plaintext keys — in the background. main.tsx calls this WITHOUT
+ * awaiting it, so the first paint never depends on the credential store
+ * (a locked keychain makes macOS show a password prompt and the call
+ * blocks until the user answers).
+ *
+ * The returned promise resolves once the outcome is known; it never
+ * rejects. If nothing was ever stored (`idle`) the credential store is
+ * not contacted at all.
  */
 export function initKeyStore(): Promise<KeyStoreInitResult> {
     initPromise ??= runInit();
     return initPromise;
 }
 
+/**
+ * For async callers that are about to read a key: wait — briefly — for
+ * the background load, so a request fired in the first moments after
+ * launch still sees the stored key. Resolves immediately when there is
+ * nothing to wait for; never waits longer than `maxMs`.
+ */
+export async function keyStoreSettled(maxMs = 1500): Promise<void> {
+    if (status !== 'pending' || !initPromise) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+        initPromise,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); }),
+    ]);
+    if (timer) clearTimeout(timer);
+}
+
 async function runInit(): Promise<KeyStoreInitResult> {
+    // Listening for other windows' changes does not touch the store.
+    void watchOtherWindows();
+
     const hadLegacy = listLegacyKeys().length > 0;
+    if (!hadLegacy && !storeInUse()) {
+        status = 'idle';
+        return { status, migrated: 0 };
+    }
+
     const work = loadAndMigrate(invoke<Record<string, string> | null>('secure_store_load'));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<'timeout'>((resolve) => {
@@ -370,8 +453,8 @@ async function runInit(): Promise<KeyStoreInitResult> {
     try {
         const outcome = await Promise.race([work, timeout]);
         if (outcome === 'timeout') {
-            // An OS permission prompt is probably still open. Let the app
-            // start; if the user answers later the keys appear then.
+            // An OS permission prompt is probably still open. If the user
+            // answers later the keys appear then.
             work.then(
                 (n) => { if (n > 0) announceMigrated(); },
                 (err) => console.warn('[keyStore] credential store unavailable:', String(err)),
@@ -383,15 +466,15 @@ async function runInit(): Promise<KeyStoreInitResult> {
     } catch (err) {
         console.warn('[keyStore] credential store unavailable:', String(err));
         if (status !== 'secure') status = 'unavailable';
-        if (hadLegacy) {
-            // Existing keys keep working (read from the old location), but
-            // the user must know they are still unprotected.
-            toast(
-                'warning',
-                `${credentialStoreName()}無法使用`,
-                '已存的金鑰暫時維持原本未加密的存放方式；下次啟動會再試一次。',
-            );
-        }
+        // The user must know: either existing keys are still unprotected
+        // (legacy), or saved keys could not be read this session.
+        toast(
+            'warning',
+            `${credentialStoreName()}無法使用`,
+            hadLegacy
+                ? '已存的金鑰暫時維持原本未加密的存放方式；下次啟動會再試一次。'
+                : '暫時讀不到已存的金鑰；解鎖後重新啟動 App 即可。',
+        );
         return { status, migrated: 0 };
     } finally {
         if (timer) clearTimeout(timer);

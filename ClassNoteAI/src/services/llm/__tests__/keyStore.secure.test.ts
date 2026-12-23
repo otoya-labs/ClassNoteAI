@@ -12,14 +12,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
 const FAKE = 'test-key-not-real-123';
+/** Non-secret flag keyStore keeps in localStorage once the credential store holds something. */
+const MARKER = 'classnote-credential-store-in-use';
+
+/** localStorage writes other than the non-secret marker — must always be none. */
+function plaintextWrites(): unknown[][] {
+    return vi.mocked(localStorage.setItem).mock.calls.filter(([k]) => k !== MARKER);
+}
+
+function credentialStoreCalls(): string[] {
+    return vi.mocked(invoke).mock.calls
+        .map(([cmd]) => cmd as string)
+        .filter((cmd) => cmd.startsWith('secure_store_'));
+}
 
 /** Stand-in for the Rust vault. */
 function installVault(initial: Record<string, string> = {}) {
     const vault = new Map(Object.entries(initial));
-    const fail = { load: false, put: false, remove: false };
+    // An install that already stored something carries the marker.
+    if (vault.size > 0) localStorage.setItem(MARKER, '1');
+    const fail = { load: false, put: false, remove: false, hang: false };
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         const a = (args ?? {}) as { entries?: Record<string, string>; keys?: string[] };
         if (cmd === 'secure_store_load') {
+            if (fail.hang) return new Promise(() => {}); // OS prompt nobody answers
             if (fail.load) throw new Error('keyring unavailable');
             return Object.fromEntries(vault);
         }
@@ -97,7 +113,7 @@ describe('keyStore · OS credential store', () => {
 
             expect(vault.get('llm.default_user.openai.apiKey')).toBe(FAKE);
             expect(keyStore.get('openai', 'apiKey')).toBe(FAKE);
-            expect(localStorage.setItem).not.toHaveBeenCalled();
+            expect(plaintextWrites()).toEqual([]);
             expect(localStorage.getItem('llm.default_user.openai.apiKey')).toBeNull();
         });
 
@@ -242,9 +258,8 @@ describe('keyStore · OS credential store', () => {
             makeStorageEnumerable({});
             fail.load = true;
             fail.put = true;
-            const { keyStore, initKeyStore, __flushKeyStoreWrites, getKeyStoreStatus, warning } = await load();
+            const { keyStore, initKeyStore, __flushKeyStoreWrites, warning } = await load();
             await initKeyStore();
-            expect(getKeyStoreStatus()).toBe('unavailable');
             // No stored keys → nothing to warn about yet.
             expect(warning).not.toHaveBeenCalled();
 
@@ -253,16 +268,19 @@ describe('keyStore · OS credential store', () => {
 
             expect(keyStore.get('openai', 'apiKey')).toBe(FAKE);
             expect(vault.size).toBe(0);
-            expect(localStorage.setItem).not.toHaveBeenCalled();
+            expect(plaintextWrites()).toEqual([]);
             await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(1));
             expect(warning.mock.calls[0].join(' ')).toContain('只保留到關閉 App');
         });
 
-        it('never rejects', async () => {
-            const { fail } = installVault();
+        it('never rejects, and warns that saved keys could not be read', async () => {
+            const { fail } = installVault({ 'llm.default_user.openai.apiKey': FAKE });
             fail.load = true;
-            const { initKeyStore } = await load();
+            const { initKeyStore, keyStore, warning } = await load();
             await expect(initKeyStore()).resolves.toEqual({ status: 'unavailable', migrated: 0 });
+            expect(keyStore.has('openai', 'apiKey')).toBe(false);
+            await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(1));
+            expect(warning.mock.calls[0].join(' ')).toContain('讀不到已存的金鑰');
         });
     });
 
@@ -303,6 +321,112 @@ describe('keyStore · OS credential store', () => {
 
             expect(localStorage.getItem('llm.default_user.openai.apiKey')).toBeNull();
             expect(keyStore.has('openai', 'apiKey')).toBe(false);
+        });
+    });
+
+    describe('launch never waits on, or needlessly touches, the credential store', () => {
+        it('a user who never saved a key: zero credential-store calls at launch', async () => {
+            installVault();
+            makeStorageEnumerable({ 'classnote.user': '{"username":"alex"}', 'llm.defaultProvider': 'openai' });
+            const { initKeyStore, keyStore, keyStoreSettled, getKeyStoreStatus } = await load();
+
+            expect(await initKeyStore()).toEqual({ status: 'idle', migrated: 0 });
+            await keyStoreSettled();
+            // Reading, checking and clearing an absent key must not reach the store either.
+            expect(keyStore.get('openai', 'apiKey')).toBeNull();
+            expect(keyStore.has('github-models', 'pat')).toBe(false);
+            keyStore.clear('openai', 'apiKey');
+
+            expect(getKeyStoreStatus()).toBe('idle');
+            expect(credentialStoreCalls()).toEqual([]);
+        });
+
+        it('the first save is what first contacts the store, and the next launch loads it', async () => {
+            const { vault } = installVault();
+            makeStorageEnumerable({});
+            const first = await load();
+            await first.initKeyStore();
+            first.keyStore.set('openai', 'apiKey', FAKE);
+            await first.__flushKeyStoreWrites();
+            expect(credentialStoreCalls()).toEqual(['secure_store_put']);
+            expect(first.getKeyStoreStatus()).toBe('secure');
+            expect(vault.get('llm.default_user.openai.apiKey')).toBe(FAKE);
+            expect(plaintextWrites()).toEqual([]);
+
+            vi.resetModules();
+            const second = await load();
+            expect(await second.initKeyStore()).toEqual({ status: 'secure', migrated: 0 });
+            expect(second.keyStore.get('openai', 'apiKey')).toBe(FAKE);
+        });
+
+        it('stops visiting the store once it is empty again', async () => {
+            installVault({ 'llm.default_user.openai.apiKey': FAKE });
+            makeStorageEnumerable({ [MARKER]: '1' });
+            const first = await load();
+            await first.initKeyStore();
+            first.keyStore.clear('openai', 'apiKey');
+            await first.__flushKeyStoreWrites();
+
+            vi.resetModules();
+            const second = await load();
+            await second.initKeyStore(); // sees the empty vault, drops the marker
+            vi.resetModules();
+            vi.mocked(invoke).mockClear();
+            const third = await load();
+            expect(await third.initKeyStore()).toEqual({ status: 'idle', migrated: 0 });
+            expect(credentialStoreCalls()).toEqual([]);
+        });
+
+        it('a credential store that never answers does not hold up launch', async () => {
+            const { fail } = installVault({ 'llm.default_user.openai.apiKey': FAKE });
+            makeStorageEnumerable({
+                [MARKER]: '1',
+                'llm.default_user.github-models.pat': 'legacy-not-real',
+            });
+            fail.hang = true;
+            const { initKeyStore, keyStore, keyStoreSettled, getKeyStoreStatus } = await load();
+
+            const started = Date.now();
+            const init = initKeyStore(); // main.tsx does not await this
+            let settled = false;
+            void init.then(() => { settled = true; });
+
+            // Everything the UI needs is synchronous and already usable.
+            expect(getKeyStoreStatus()).toBe('pending');
+            expect(keyStore.get('github-models', 'pat')).toBe('legacy-not-real'); // legacy still readable
+            expect(keyStore.has('openai', 'apiKey')).toBe(false);
+            // Async readers wait only briefly, then carry on.
+            await keyStoreSettled(50);
+            expect(Date.now() - started).toBeLessThan(1000);
+            expect(settled).toBe(false);
+            expect(localStorage.getItem('llm.default_user.github-models.pat')).toBe('legacy-not-real');
+        });
+
+        it('says so when the store has not answered after 20 s, and recovers if it answers later', async () => {
+            vi.useFakeTimers();
+            try {
+                let answer: (v: Record<string, string>) => void = () => {};
+                localStorage.setItem(MARKER, '1');
+                vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+                    if (cmd === 'secure_store_load') {
+                        return new Promise<Record<string, string>>((resolve) => { answer = resolve; });
+                    }
+                    return null;
+                });
+                const { initKeyStore, keyStore, getKeyStoreStatus, warning } = await load();
+                const init = initKeyStore();
+                await vi.advanceTimersByTimeAsync(20_000);
+                expect(await init).toEqual({ status: 'unavailable', migrated: 0 });
+                await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(1));
+
+                // The user finally unlocks the keychain.
+                answer({ 'llm.default_user.openai.apiKey': FAKE });
+                await vi.advanceTimersByTimeAsync(0);
+                expect(getKeyStoreStatus()).toBe('secure');
+                expect(keyStore.get('openai', 'apiKey')).toBe(FAKE);
+            } finally {
+                vi.useRealTimers();
+            }
         });
     });
 

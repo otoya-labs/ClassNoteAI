@@ -4,7 +4,7 @@ import { save, open } from '@tauri-apps/plugin-dialog';
 import { authService } from './authService';
 import { extractSyllabus } from './llm';
 import { toastService } from './toastService';
-import { secretStore } from './llm/keyStore';
+import { keyStoreSettled, secretStore } from './llm/keyStore';
 // Note: pdfService is imported lazily inside generateCourseSyllabusInBackground.
 // Eager import pulls in pdfjs-dist at module-load time, which references
 // browser-only globals (DOMMatrix). Several vitest suites (consentService,
@@ -822,6 +822,7 @@ class StorageService {
         }
         return settings;
       }
+      await keyStoreSettled();
       const stored = secretStore.get(secretKey);
       if (stored && settings.translation) settings.translation.google_api_key = stored;
       return settings;
