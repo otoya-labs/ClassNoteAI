@@ -4,6 +4,7 @@ import {
     recordingRecoveryService,
     type RecoverableSession,
 } from '../services/recordingRecoveryService';
+import { confirmService } from '../services/confirmService';
 import { toastService } from '../services/toastService';
 import s from './RecoveryPromptModal.module.css';
 
@@ -45,6 +46,10 @@ export default function RecoveryPromptModal({
                 session.finalizedPath,
             );
             console.log(`[Recovery] Recovered ${session.lectureId} → ${path}`);
+            // 補跑正常結束時會做的索引與摘要；失敗只記在任務清單。
+            void import('../services/recordingSessionService')
+                .then((m) => m.recordingSessionService.processRecoveredLecture(session.lectureId))
+                .catch((err) => console.warn('[Recovery] background tasks failed to start', err));
             setActionState(session.lectureId, { inFlight: false, done: true });
             onSessionResolved(session.lectureId);
             // 還原完對話框就關了，使用者要知道還原到哪一堂、去哪裡聽。
@@ -78,9 +83,14 @@ export default function RecoveryPromptModal({
     };
 
     const handleDiscard = async (session: RecoverableSession) => {
-        if (!window.confirm(`確定要丟棄「${session.lecture.title || '(未命名)'}」的錄音嗎？此動作無法復原。`)) {
-            return;
-        }
+        const ok = await confirmService.ask({
+            title: '丟棄這段錄音？',
+            message: `「${session.lecture.title || '未命名課堂'}」約 ${formatDuration(session.durationSeconds)} 的錄音和字幕會被刪除，無法復原。`,
+            confirmLabel: '丟棄',
+            cancelLabel: '保留',
+            variant: 'danger',
+        });
+        if (!ok) return;
         setActionState(session.lectureId, { inFlight: true });
         try {
             await recordingRecoveryService.discard(session.lectureId, true);
@@ -141,12 +151,14 @@ export default function RecoveryPromptModal({
 
     const handleRecoverAll = () => bulkRun(handleRecover);
     const handleDiscardAll = async () => {
-        if (
-            !window.confirm(
-                `確定要丟棄全部 ${remaining.length} 筆未完成錄音嗎？此動作無法復原。`,
-            )
-        )
-            return;
+        const ok = await confirmService.ask({
+            title: `丟棄全部 ${remaining.length} 筆錄音？`,
+            message: '這些未完成的錄音和字幕會被刪除，無法復原。',
+            confirmLabel: '全部丟棄',
+            cancelLabel: '保留',
+            variant: 'danger',
+        });
+        if (!ok) return;
         await bulkRun(async (sess) => {
             setActionState(sess.lectureId, { inFlight: true });
             try {

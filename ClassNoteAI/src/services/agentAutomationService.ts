@@ -348,6 +348,22 @@ function setElementText(element: HTMLElement, text: string, clear: boolean) {
     element.dispatchEvent(new Event('change', { bubbles: true }));
     return;
   }
+  if (element instanceof HTMLSelectElement) {
+    // 下拉選單：用選項的值或顯示文字來選，讓 React 的 onChange 收得到。
+    const wanted = text.trim();
+    const option = Array.from(element.options).find(
+      (o) => o.value === wanted || (o.textContent ?? '').trim() === wanted,
+    );
+    if (!option) return;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    if (setter) {
+      setter.call(element, option.value);
+    } else {
+      element.value = option.value;
+    }
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
   if (element.isContentEditable) {
     if (clear) element.textContent = '';
     document.execCommand?.('insertText', false, text);

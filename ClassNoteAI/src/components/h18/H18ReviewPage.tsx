@@ -62,6 +62,11 @@ import {
 } from '../../services/taskTrackerService';
 import { H18EmptyState } from './H18EmptyState';
 import { RegenerateMenu, type RegenerateTarget } from './RegenerateMenu';
+import { toastService } from '../../services/toastService';
+import {
+    retranscribeLecture,
+    untranscribedTailSec,
+} from '../../services/lectureRetranscribeService';
 import s from './H18ReviewPage.module.css';
 
 export interface H18ReviewPageProps {
@@ -82,9 +87,19 @@ function openCloudSettings() {
 
 function fmtTime(sec: number): string {
     if (!isFinite(sec) || sec < 0) return '00:00';
-    const m = Math.floor(sec / 60);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
     const s2 = Math.floor(sec % 60);
-    return `${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
+    const mmss = `${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
+    // 超過一小時的課堂顯示成 時:分:秒（2:40:14），不要 160:14。
+    return h > 0 ? `${h}:${mmss}` : mmss;
+}
+
+/** 「11 分 48 秒」這種給人讀的長度。 */
+function fmtSpan(sec: number): string {
+    const m = Math.floor(sec / 60);
+    const s2 = Math.round(sec % 60);
+    return m > 0 ? `${m} 分 ${s2} 秒` : `${s2} 秒`;
 }
 
 function translationOf(sub: Subtitle) {
@@ -124,6 +139,8 @@ export default function H18ReviewPage({
     });
     const [course, setCourse] = useState<Course | null>(null);
     const [subs, setSubs] = useState<Subtitle[]>([]);
+    // 錄音完整但字幕不完整（結束時來不及轉完）時，從錄音重新產生字幕。
+    const [retranscribe, setRetranscribe] = useState<{ lectureId: string; percent: number } | null>(null);
     const [note, setNote] = useState<Note | null>(null);
     const [loading, setLoading] = useState(true);
 
@@ -904,6 +921,48 @@ export default function H18ReviewPage({
                     </div>
                 ) : (
                 <div className={s.transcript} ref={transcriptRef}>
+                    {(() => {
+                        const busy = retranscribe?.lectureId === lectureId;
+                        const missing = untranscribedTailSec(lecture.duration, subs, !!lecture.audio_path);
+                        if (!busy && missing === 0) return null;
+                        const run = async () => {
+                            setRetranscribe({ lectureId, percent: 0 });
+                            try {
+                                const result = await retranscribeLecture(lectureId, (p) =>
+                                    setRetranscribe({ lectureId, percent: Math.floor(p.fraction * 100) }),
+                                );
+                                const fresh = await storageService.getSubtitles(lectureId);
+                                setSubs(fresh);
+                                toastService.success('字幕已補上', `這堂課現在有 ${result.segmentCount} 句字幕。`);
+                            } catch (err) {
+                                toastService.error(
+                                    '沒有補上字幕',
+                                    err instanceof Error ? err.message : String(err),
+                                );
+                            } finally {
+                                setRetranscribe(null);
+                            }
+                        };
+                        return (
+                            <div className={s.tailNotice} role="status">
+                                <span className={s.tailNoticeText}>
+                                    {busy
+                                        ? `正在從錄音重新產生字幕… ${retranscribe?.percent ?? 0}%（完成前原本的字幕不會動）`
+                                        : subs.length === 0
+                                          ? '這堂課有錄音，但還沒有字幕。'
+                                          : `錄音的最後 ${fmtSpan(missing)}沒有字幕（當時來不及轉完）。錄音是完整的。`}
+                                </span>
+                                <button
+                                    type="button"
+                                    className={s.tailNoticeBtn}
+                                    disabled={busy}
+                                    onClick={() => void run()}
+                                >
+                                    {busy ? '處理中…' : '補上字幕'}
+                                </button>
+                            </div>
+                        );
+                    })()}
                     {subs.length > 0 && <div className={s.transcriptControls}>
                         <span className={s.transcriptHead}>
                             完整逐字稿 · {paragraphs.length} 段 · {subs.length} 句

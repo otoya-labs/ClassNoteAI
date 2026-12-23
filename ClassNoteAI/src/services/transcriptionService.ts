@@ -218,6 +218,11 @@ class TranscriptionService {
     this.paused = false;
   }
 
+  /** 字幕落後錄音幾秒。結束錄音後、積壓還沒消化完時仍會回報剩餘量。 */
+  getBacklogSec(): number {
+    return asrPipeline.getBacklogSec();
+  }
+
   /**
    * Forward a chunk from the mic recorder to the ASR sidecar. The
    * pipeline auto-starts on first chunk if the caller didn't explicitly

@@ -242,6 +242,8 @@ export interface AppSettings {
   recording?: {
     consentAcknowledgedAt?: string;
     consentReminderVersion?: number;
+    /** 單次錄音時數上限（小時）。到上限自動結束並儲存；預設 4。 */
+    maxDurationHours?: number;
   };
   subtitle: {
     font_size: number;

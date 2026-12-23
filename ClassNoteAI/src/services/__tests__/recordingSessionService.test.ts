@@ -315,7 +315,7 @@ describe('recordingSessionService — state machine', () => {
         await recordingSessionService.start('c', 'l');
         const stopPromise = recordingSessionService.stop();
 
-        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         await stopPromise;
 
         expect(recordingSessionService.getState().status).toBe('stopped');

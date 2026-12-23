@@ -91,6 +91,21 @@ export default function H18RecordingPage({
     } | null>(null);
     const finishOpen = finishSnapshot?.lectureId === lectureId;
 
+    // 安全閥自動結束（靜音太久／達時數上限）不會經過 handleStop，
+    // 這裡補開同一個儲存進度畫面，使用者回來時看得到結果。
+    const autoFinishShownRef = useRef<string | null>(null);
+    const autoStopped = !differentLecture && !!shared.state.autoStopReason
+        && (session.status === 'stopping' || session.status === 'stopped');
+    useEffect(() => {
+        if (!autoStopped || autoFinishShownRef.current === lectureId) return;
+        autoFinishShownRef.current = lectureId;
+        setFinishSnapshot(prev => prev ?? {
+            lectureId,
+            count: session.segments.length,
+            elapsed: session.elapsed,
+        });
+    }, [autoStopped, lectureId, session.segments.length, session.elapsed]);
+
     // Map session.stopPhase → step index. While the user is on the
     // overlay we read the real phase from useRecordingSession instead
     // of running a dummy timer. The 'idle' phase (before stop ran) maps
@@ -435,6 +450,22 @@ export default function H18RecordingPage({
                  *  shown on next mount). Sprint 2 真實 6-step pipeline 完成後
                  *  才會看到 transcribe → segment → index 全程；目前最常見的
                  *  自然觀察是 transcribe → done 跟 failed。 */}
+                {session.status === 'recording' && !!shared.state.asrLagSec && !differentLecture && (
+                    <span
+                        className={s.transportStatus}
+                        title="這台電腦辨識的速度暫時跟不上講話的速度。錄音完整保留，字幕會慢慢補上。"
+                    >
+                        字幕落後約 {shared.state.asrLagSec} 秒 · 錄音不受影響
+                    </span>
+                )}
+                {isRunning && !!shared.state.audioGapSec && !differentLecture && (
+                    <span
+                        className={s.transportError}
+                        title="計時照時鐘走，錄音長度照實際收到的聲音算。兩者差太多，代表有一段聲音沒有錄進去。請讓這個視窗保持看得到，並關掉其他吃資源的程式。"
+                    >
+                        ⚠ 約 {shared.state.audioGapSec} 秒的聲音沒有錄到
+                    </span>
+                )}
                 {session.stopPhase === 'transcribe' && (
                     <span className={s.transportStatus}>正在收尾字幕…</span>
                 )}
@@ -490,7 +521,13 @@ export default function H18RecordingPage({
                 <div className={s.finishScrim}>
                     <div className={s.finishCard}>
                         <div className={s.finishHead}>
-                            <div className={s.finishEyebrow}>課堂錄音</div>
+                            <div className={s.finishEyebrow}>
+                                {shared.state.autoStopReason === 'long_silence'
+                                    ? '課堂錄音 · 太久沒有人聲，已自動結束'
+                                    : shared.state.autoStopReason === 'hard_duration_cap'
+                                      ? '課堂錄音 · 已達時數上限，自動結束'
+                                      : '課堂錄音'}
+                            </div>
                             <h2 className={s.finishTitle}>
                                 {finishFailed ? '儲存失敗' : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
                             </h2>
@@ -538,6 +575,8 @@ export default function H18RecordingPage({
                                     ? '儲存失敗，請檢查錄音和字幕。'
                                     : finishedDone
                                     ? '可以回到課程了。'
+                                    : session.stopPhase === 'transcribe' && shared.state.asrLagSec
+                                    ? `還有約 ${fmtElapsed(shared.state.asrLagSec)} 的錄音正在轉成字幕，錄音已完整保留。`
                                     : '處理中…請稍候。'}
                             </span>
                             <button

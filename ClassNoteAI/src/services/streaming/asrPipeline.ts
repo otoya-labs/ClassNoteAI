@@ -43,6 +43,18 @@ interface AsrSessionEndedEvent {
 
 const SAMPLE_RATE = 16000;
 
+/**
+ * 長時間錄音的保護：辨識引擎每次回報都帶「這個解碼器從頭到現在的全文」。
+ * 三小時不暫停就是同一個解碼器，全文會長到十幾萬字、每秒送好幾次，前端
+ * 記憶體隨時間平方成長（實測 85 分鐘時網頁程序已多出 300 MB 以上）。
+ *
+ * 做法和「暫停再續錄」完全一樣：在句子剛好講完的空檔收掉目前的解碼器，
+ * 下一塊聲音進來時開新的，時間軸照已錄音訊接續。全文長度因此有上限。
+ */
+const DECODER_ROLLOVER_CHARS = 6000; // 約 6–7 分鐘的講話
+/** 一直等不到句子間的空檔時，超過這個長度就在下一次句子定稿時直接換。 */
+const DECODER_ROLLOVER_HARD_CHARS = DECODER_ROLLOVER_CHARS * 2;
+
 function hasUsableParakeetModel(status: ParakeetStatus): boolean {
   if (status.model_loaded || status.model_present) return true;
   return status.variants?.some((variant) => variant.present) ?? false;
@@ -56,12 +68,17 @@ export class AsrPipeline {
   private decoderOffsetSec = 0;
   private decoderSamples = 0;
   private pending: Promise<void> = Promise.resolve();
+  // 已交給管線、但辨識引擎還沒處理完的音訊量。asr_push_audio 會等引擎
+  // 解完這一塊才回來，所以兩者的差就是「字幕落後幾秒」。
+  private enqueuedSamples = 0;
+  private processedSamples = 0;
   private fallbackAccumulator = new SentenceAccumulator();
   private startedAt = 0;
   private lastAudioEndSec = 0;
   private committedTranscript = '';
   private finalTailStartSec = 0;
   private previewText = '';
+  private rolloverQueued = false;
   private unlistenText: UnlistenFn | null = null;
   private unlistenEnded: UnlistenFn | null = null;
 
@@ -100,11 +117,14 @@ export class AsrPipeline {
     this.decoderId = sessionId;
     this.decoderOffsetSec = 0;
     this.decoderSamples = 0;
+    this.enqueuedSamples = 0;
+    this.processedSamples = 0;
     this.startedAt = Date.now();
     this.lastAudioEndSec = 0;
     this.committedTranscript = '';
     this.finalTailStartSec = 0;
     this.previewText = '';
+    this.rolloverQueued = false;
     this.fallbackAccumulator.reset();
     translationPipeline.reset();
 
@@ -134,9 +154,18 @@ export class AsrPipeline {
     return task;
   }
 
+  /** 字幕落後錄音幾秒（辨識引擎還沒消化完的音訊長度）。 */
+  getBacklogSec(): number {
+    return Math.max(0, this.enqueuedSamples - this.processedSamples) / SAMPLE_RATE;
+  }
+
   pushAudio(pcm: Int16Array): Promise<void> {
+    this.enqueuedSamples += pcm.length;
     return this.enqueue(async () => {
-      if (!this.sessionId || pcm.length === 0) return;
+      if (!this.sessionId || pcm.length === 0) {
+        this.processedSamples += pcm.length;
+        return;
+      }
       try {
         if (!this.decoderId) {
           // Reuse the loaded model. Only open a new decoder on actual
@@ -152,12 +181,35 @@ export class AsrPipeline {
         });
       } catch (error) {
         console.warn('[asrPipeline] pushAudio failed:', error);
+      } finally {
+        this.processedSamples += pcm.length;
       }
     });
   }
 
   pause(): Promise<void> {
     return this.enqueue(() => this.finishDecoder());
+  }
+
+  /** 句子剛定稿時呼叫：全文夠長了就排一次「換解碼器」，排在已送出的聲音之後。 */
+  private maybeQueueRollover(): void {
+    if (this.rolloverQueued || !this.decoderId) return;
+    const length = this.committedTranscript.length;
+    const atSentenceGap = this.previewText === '';
+    if (
+      length < DECODER_ROLLOVER_CHARS ||
+      (!atSentenceGap && length < DECODER_ROLLOVER_HARD_CHARS)
+    ) {
+      return;
+    }
+    this.rolloverQueued = true;
+    void this.enqueue(async () => {
+      try {
+        await this.finishDecoder();
+      } finally {
+        this.rolloverQueued = false;
+      }
+    });
   }
 
   private async finishDecoder(): Promise<void> {
@@ -230,6 +282,7 @@ export class AsrPipeline {
     this.appendPreviewDelta(payload.delta);
     if (payload.transcript && payload.transcript.trim().length > 0) {
       this.consumeTranscriptSnapshot(payload.transcript, audioEndSec, false);
+      this.maybeQueueRollover();
     } else {
       this.consumeLegacyDelta({ ...payload, audio_end_sec: audioEndSec });
     }

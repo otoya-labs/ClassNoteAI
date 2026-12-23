@@ -3014,20 +3014,28 @@ pub fn run() {
     // No-op on macOS/Linux. Must run before any reqwest client is built.
     utils::sys_proxy::apply_system_proxy_env();
 
-    tauri::Builder::default()
-        // Single-instance MUST be the first plugin so it intercepts
-        // before any other plugin grabs a resource lock. Second launch
-        // calls the callback with the new argv and exits; we pull the
-        // existing main window to the front. See Cargo.toml note on
-        // why this app can't run two instances concurrently.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Single-instance MUST be the first plugin so it intercepts
+    // before any other plugin grabs a resource lock. Second launch
+    // calls the callback with the new argv and exits; we pull the
+    // existing main window to the front. See Cargo.toml note on
+    // why this app can't run two instances concurrently.
+    //
+    // 測試用例外：CNAI_ALLOW_MULTI_INSTANCE=1 時不掛這把鎖。鎖的位置寫死在
+    // /tmp/com_classnoteai_si.sock，和資料夾無關，所以用獨立 HOME 啟動的
+    // 測試實例會被使用者正在用的那個擋掉。只給各自有獨立資料夾的自動化
+    // 測試用；一般啟動不會設這個變數。
+    if std::env::var_os("CNAI_ALLOW_MULTI_INSTANCE").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(
             tauri_plugin_log::Builder::new()
                 .targets([

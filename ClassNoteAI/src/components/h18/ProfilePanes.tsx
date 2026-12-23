@@ -49,6 +49,10 @@ import { saveCanvasCache } from '../../services/canvasCacheService';
 import CanvasPairingWizard, { type PairingChanges } from './CanvasPairingWizard';
 import { keymapService, ShortcutConflictError } from '../../services/keymapService';
 import {
+    MAX_RECORDING_HOUR_OPTIONS,
+    resolveMaxRecordingHours,
+} from '../../services/recordingSessionSafetyService';
+import {
     DEFAULT_KEYMAP,
     type ActionId,
 } from '../../services/__contracts__/keymapService.contract';
@@ -2069,6 +2073,26 @@ export function PAudio() {
                                     chunk_duration: 2,
                                     ...audioCfg,
                                     auto_switch_detection: v,
+                                },
+                            })
+                        }
+                    />
+                }
+            />
+
+            <PHead>錄音安全</PHead>
+            <PRow
+                label="單次錄音上限"
+                hint="忘記按結束時，錄到上限會自動結束並儲存。超過 30 分鐘沒有人聲時，也會先詢問要不要結束。"
+                right={
+                    <PSelect
+                        value={`${resolveMaxRecordingHours(settings?.recording?.maxDurationHours)} 小時`}
+                        options={MAX_RECORDING_HOUR_OPTIONS.map((h) => `${h} 小時`)}
+                        onChange={(label) =>
+                            update({
+                                recording: {
+                                    ...settings?.recording,
+                                    maxDurationHours: parseInt(label, 10),
                                 },
                             })
                         }
