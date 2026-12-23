@@ -295,6 +295,124 @@ describe('logout while the background load is still pending', () => {
         });
     });
 
+    // Review round 4: the pending-logout record lives in localStorage, which
+    // can itself fail. Nothing may be reported as done unless it was stored.
+    describe('the pending-logout record itself cannot be written', () => {
+        const PENDING = 'classnote-credential-store-pending-logout';
+
+        /** Store unreadable this session (writes work); the record can be made unwritable on demand. */
+        async function unreadableSession() {
+            const vault = stored();
+            const fail = { record: false, remove: false };
+            installVault(vault);
+            const working = vi.mocked(invoke).getMockImplementation()!;
+            vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+                if (cmd === 'secure_store_load') throw new Error('load unavailable');
+                if (cmd === 'secure_store_remove' && fail.remove) throw new Error('delete unavailable');
+                return working(cmd, args as never);
+            });
+            makeStorageEnumerable({ [MARKER]: '1' }, (k) => k === PENDING && fail.record);
+            const mod = await load();
+            await mod.initKeyStore();
+            return { vault, fail, mod };
+        }
+
+        async function nextLaunch(vault: Vault) {
+            installVault(vault);
+            const mod = await relaunch();
+            await mod.initKeyStore();
+            await mod.__flushKeyStoreWrites();
+            return mod;
+        }
+
+        // F1
+        it('logout reports that it did not finish, and tells the user', async () => {
+            const { fail, mod } = await unreadableSession();
+            fail.record = true;
+
+            const result = await mod.clearAll();
+
+            expect(result).toBe('failed');
+            await vi.waitFor(() => expect(mod.warning).toHaveBeenCalled());
+            expect(mod.warning.mock.calls.map((c) => c.join(' ')).join('\n')).toContain('沒有清乾淨');
+            // Still nothing of that user is served from memory this session.
+            expect(mod.keyStore.has('openai', 'apiKey')).toBe(false);
+        });
+
+        it('logout reports "deferred" (not "cleared") when it could only be recorded', async () => {
+            const { mod } = await unreadableSession();
+            expect(await mod.clearAll()).toBe('deferred');
+        });
+
+        // F2
+        it('a save is never reported durable while its exemption is not on record — also on retry', async () => {
+            const { vault, fail, mod } = await unreadableSession();
+            await mod.clearAll();
+            fail.record = true;
+
+            const k = 'llm.default_user.openai.apiKey';
+            expect(await mod.secretStore.setDurably(k, 'new-key-not-real')).toBe(false);
+            expect(await mod.secretStore.setDurably(k, 'new-key-not-real')).toBe(false); // was true
+
+            // Once the record can be written again the same save does become durable…
+            fail.record = false;
+            expect(await mod.secretStore.setDurably(k, 'new-key-not-real')).toBe(true);
+            // …and "durable" holds across a restart.
+            const second = await nextLaunch(vault);
+            expect(second.secretStore.get(k)).toBe('new-key-not-real');
+            expect(vault.has('llm.default_user.chatgpt-oauth.refreshToken')).toBe(false);
+        });
+
+        // F3
+        it('a key cleared after being re-saved stays cleared even if the delete failed', async () => {
+            const { vault, fail, mod } = await unreadableSession();
+            await mod.clearAll();
+            const k = 'llm.default_user.openai.apiKey';
+            expect(await mod.secretStore.setDurably(k, 'new-key-not-real')).toBe(true);
+
+            fail.remove = true;
+            mod.secretStore.clear(k);
+            await mod.__flushKeyStoreWrites();
+            expect(vault.get(k)).toBe('new-key-not-real'); // the delete really failed
+
+            const second = await nextLaunch(vault);
+            expect(vault.has(k)).toBe(false); // was: back again
+            expect(second.secretStore.has(k)).toBe(false);
+        });
+
+        it('a failed delete at logout is recorded and finished on the next launch', async () => {
+            const vault = stored();
+            const fail = { remove: true };
+            installVault(vault);
+            const working = vi.mocked(invoke).getMockImplementation()!;
+            vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+                if (cmd === 'secure_store_remove' && fail.remove) throw new Error('delete unavailable');
+                return working(cmd, args as never);
+            });
+            makeStorageEnumerable({ [MARKER]: '1' });
+            const first = await load();
+            await first.initKeyStore(); // store readable: status secure
+
+            expect(await first.clearAll()).toBe('deferred');
+
+            fail.remove = false;
+            await nextLaunch(vault);
+            expect(vault.has('llm.default_user.openai.apiKey')).toBe(false);
+            expect(vault.has('llm.default_user.chatgpt-oauth.refreshToken')).toBe(false);
+            expect(vault.has('llm.someone.openai.apiKey')).toBe(true);
+        });
+
+        it('an ordinary logout reports "cleared"', async () => {
+            const vault = stored();
+            installVault(vault);
+            makeStorageEnumerable({ [MARKER]: '1' });
+            const { initKeyStore, clearAll } = await load();
+            await initKeyStore();
+            expect(await clearAll()).toBe('cleared');
+            expect(localStorage.getItem(PENDING)).toBeNull();
+        });
+    });
+
     it('keeps a key the same user saves again after logging back in', async () => {
         const vault = stored();
         let release: () => void = () => {};
