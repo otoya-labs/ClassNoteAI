@@ -29,6 +29,7 @@ pub mod downloads;
 // 同步模塊
 // Localhost OAuth callback listener (for ChatGPT OAuth sign-in)
 mod oauth;
+mod secrets;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;
 // GPU backend detection (CUDA via nvidia-smi, Metal via cfg, Vulkan via filesystem)
@@ -3171,6 +3172,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            secrets::secure_store_load,
+            secrets::secure_store_put,
+            secrets::secure_store_remove,
             open_devtools,
             close_devtools,
             agent_bridge::agent_bridge_update_ui_state,

@@ -184,6 +184,10 @@ if (typeof navigator !== 'undefined') {
 // `registerSingletonReset(this.reset.bind(this))` from their module file.
 const __resetCallbacks: Set<() => void> = new Set();
 
+// Modules that must not import this file (production code) register
+// through the global instead — services/llm/keyStore does.
+(globalThis as { __CNAI_TEST_RESETS__?: Set<() => void> }).__CNAI_TEST_RESETS__ = __resetCallbacks;
+
 export function registerSingletonReset(cb: () => void) {
     __resetCallbacks.add(cb);
 }

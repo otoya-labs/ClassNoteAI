@@ -8,6 +8,7 @@
  */
 
 import { getDefaultProvider } from './defaultProvider';
+import { keyStoreSettled } from './keyStore';
 import { LocalOpenAIProvider, LOCAL_PROVIDER_ID } from './providers/local-openai';
 import { ChatGPTOAuthProvider } from './providers/chatgpt-oauth';
 import { GitHubModelsProvider } from './providers/github-models';
@@ -43,6 +44,9 @@ export function getProvider(id: string): LLMProvider {
  * returns null so callers can show a "set up AI" prompt.
  */
 export async function resolveActiveProvider(preferredId?: string): Promise<LLMProvider | null> {
+  // Keys load from the OS credential store in the background at launch;
+  // give that a moment so an early request still sees a stored key.
+  await keyStoreSettled();
   preferredId ??= getDefaultProvider();
   // A local selection must never send course data to a cloud fallback.
   if (preferredId === LOCAL_PROVIDER_ID) {

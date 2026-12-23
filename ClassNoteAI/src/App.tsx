@@ -268,7 +268,7 @@ function MainWindow({ user }: { user: User | null }) {
     <UpdateProvider installing={installingUpdate}>
       {user
         ? <SignedInApp key={user.username} user={user} onRequestClose={() => void requestClose()} />
-        : <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /></>}
+        : <><FirstRunTitleBar /><LoginScreen onComplete={() => {}} /><ToastContainer /></>}
     </UpdateProvider>
   );
 }
@@ -558,7 +558,9 @@ function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () 
 
   // Show setup wizard if setup is not complete
   if (appState === 'setup') {
-    return <><FirstRunTitleBar /><SetupWizard onComplete={handleSetupComplete} /></>;
+    // Toasts must be visible here too: saving an API key in the wizard can
+    // warn that the system credential store is unavailable (#167).
+    return <><FirstRunTitleBar /><SetupWizard onComplete={handleSetupComplete} /><ToastContainer /></>;
   }
 
   return (

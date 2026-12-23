@@ -107,7 +107,8 @@ it('microphone permission denied: explains what to do, returns to draft, and a r
 
     await click(/開始錄音/);
     await waitFor(() => expect(toast).toHaveBeenCalledWith('無法開始錄音', denied.message));
-    expect(denied.message).toMatch(/系統設定/);
+    // Wording differs per OS; every variant tells the user to allow access.
+    expect(denied.message).toMatch(/允許/);
     expect(backend.lectures.get('l')?.status).toBe('draft');
     expect(button(/開始錄音/)).toBeEnabled();
     expect(button(/結束 · 儲存/)).toBeDisabled();

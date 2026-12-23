@@ -5,6 +5,7 @@
  */
 
 import { useState, useCallback, useRef } from 'react';
+import { credentialStoreName } from '../services/llm/keyStore';
 import {
     CheckCircle,
     XCircle,
@@ -437,7 +438,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     ? '輸入網址並按「讀取模型」。選好模型後，可按「測試對話」確認能收到回覆。'
                     : selectedProviderId === 'chatgpt-oauth'
                     ? '完成瀏覽器授權後，點「繼續」。'
-                    : '輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會儲存在本機，向 GitHub 發出請求時用來驗證身分。'}
+                    : `輸入 GitHub 個人存取權杖，再按「儲存並繼續」。權杖會存放在${credentialStoreName()}，向 GitHub 發出請求時用來驗證身分。`}
             </p>
 
             <div className="w-full max-w-lg mx-auto my-4 text-left">

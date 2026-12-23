@@ -4,7 +4,7 @@ import { fetch } from '@tauri-apps/plugin-http';
 import { expect, it, vi } from 'vitest';
 import { AuthProvider } from '../contexts/AuthContext';
 import { getDefaultProvider } from '../services/llm/defaultProvider';
-import { keyStore } from '../services/llm/keyStore';
+import { keyStore, secretStore } from '../services/llm/keyStore';
 import { useAgentAiStateBridge } from '../services/agentAiStateService';
 import { setMockInvokeResult } from '../test/setup';
 import App from '../App';
@@ -37,8 +37,13 @@ it('first-run provider configuration waits for login and belongs to the named ac
     expect(await screen.findByText('錄音與隱私提醒')).toBeInTheDocument();
     expect(getDefaultProvider()).toBe('github-models');
     expect(keyStore.get('github-models', 'pat')).toBe('test-token');
-    expect(localStorage.getItem('llm.student.github-models.pat')).toBe('test-token');
-    expect(localStorage.getItem('llm.default_user.github-models.pat')).toBeNull();
+    expect(secretStore.get('llm.student.github-models.pat')).toBe('test-token');
+    expect(secretStore.get('llm.default_user.github-models.pat')).toBeNull();
+    // #167 — the token goes to the OS credential store, never localStorage.
+    expect(invoke).toHaveBeenCalledWith('secure_store_put', {
+        entries: { 'llm.student.github-models.pat': 'test-token' },
+    });
+    expect(localStorage.getItem('llm.student.github-models.pat')).toBeNull();
     expect(useAgentAiStateBridge).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
 });
