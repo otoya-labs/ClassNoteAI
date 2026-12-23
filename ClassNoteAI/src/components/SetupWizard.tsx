@@ -708,25 +708,36 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
             </div>
 
             <div className="setup-actions" style={{ marginTop: 24 }}>
-                <button
-                    className="setup-button secondary"
-                    onClick={() => saveCanvasCalendarRssAndContinue(true)}
-                    disabled={canvasIntegrationBusy}
-                >
-                    略過
-                </button>
-                <button
-                    className="setup-button primary"
-                    onClick={() => saveCanvasCalendarRssAndContinue(false)}
-                    disabled={canvasIntegrationBusy}
-                >
-                    {canvasIntegrationBusy
-                        ? '儲存中…'
-                        : canvasCalendarRssDraft.trim()
-                          ? '儲存並繼續'
-                          : '繼續 (空白)'}
-                    {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
-                </button>
+                {/* 沒填連結時「略過」和「繼續」是同一件事，只留一顆；填了才有
+                    「不存，略過」和「儲存並繼續」兩種選擇。 */}
+                {canvasCalendarRssDraft.trim() ? (
+                    <>
+                        <button
+                            className="setup-button secondary"
+                            onClick={() => saveCanvasCalendarRssAndContinue(true)}
+                            disabled={canvasIntegrationBusy}
+                        >
+                            略過
+                        </button>
+                        <button
+                            className="setup-button primary"
+                            onClick={() => saveCanvasCalendarRssAndContinue(false)}
+                            disabled={canvasIntegrationBusy}
+                        >
+                            {canvasIntegrationBusy ? '儲存中…' : '儲存並繼續'}
+                            {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
+                        </button>
+                    </>
+                ) : (
+                    <button
+                        className="setup-button primary"
+                        onClick={() => saveCanvasCalendarRssAndContinue(true)}
+                        disabled={canvasIntegrationBusy}
+                    >
+                        略過，之後再設定
+                        {!canvasIntegrationBusy && <ArrowRight className="w-5 h-5" />}
+                    </button>
+                )}
             </div>
 
         </div>
@@ -745,8 +756,13 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
         <div className="setup-step review-step">
             <h2 className="setup-subtitle">本機轉錄與硬體資訊</h2>
             <p className="setup-description">
-                Nemotron 即時英語轉錄使用 CPU，無需安裝額外的顯示卡驅動程式。
+                即時英語轉錄使用 CPU 執行，這台電腦可以直接錄音，不需要顯示卡，也不用安裝驅動程式。
             </p>
+            {hardwareInfo.length > 0 && (
+                <p className="setup-hardware-note">
+                    另外偵測到下列圖形加速。它只會用來加快本機翻譯，和錄音轉錄無關：
+                </p>
+            )}
             {hardwareInfo.length > 0 && (
                 <div className="requirements-list">
                     {hardwareInfo.map(({ label, detail }) => (

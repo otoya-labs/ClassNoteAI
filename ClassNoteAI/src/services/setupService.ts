@@ -27,7 +27,7 @@ export const setupService = {
         if (platform === 'unknown') return [];
         const info = await invoke<GpuDetection>('detect_gpu_backends', { preference: 'auto' });
         if (platform === 'macos') {
-            return info?.metal ? [{ label: 'Metal', detail: '系統支援' }] : [];
+            return info?.metal ? [{ label: 'Metal', detail: 'macOS 內建的圖形加速' }] : [];
         }
         const rows: HardwareInfo[] = [];
         if (info?.cuda) {
