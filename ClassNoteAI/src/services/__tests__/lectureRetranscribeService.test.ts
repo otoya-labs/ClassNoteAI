@@ -127,6 +127,17 @@ describe('untranscribedTailSec', () => {
         expect(untranscribedTailSec(600, [], true)).toBe(600);
     });
 
+    it('整堂重轉過的課堂不再提示（尾端還是沒字幕＝那段本來就沒人講話）', () => {
+        const rebuilt = [
+            { id: 'sub-lec-r0', lecture_id: 'lec', timestamp: 3 },
+            { id: 'sub-lec-r253', lecture_id: 'lec', timestamp: 2178 },
+        ];
+        expect(untranscribedTailSec(2434, rebuilt, true)).toBe(0);
+        // 錄音時存的字幕（編號沒有 r）照常判斷。
+        const live = [{ id: 'sub-lec-177', lecture_id: 'lec', timestamp: 1726 }];
+        expect(untranscribedTailSec(2434, live, true)).toBe(708);
+    });
+
     it('沒有錄音、長度未知或舊格式的絕對時間都不提示', () => {
         expect(untranscribedTailSec(2434, subs(1726), false)).toBe(0);
         expect(untranscribedTailSec(0, subs(10), true)).toBe(0);

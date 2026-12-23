@@ -35,13 +35,24 @@ export interface RetranscribeResult {
     durationSec: number;
 }
 
-/** 錄音尾端有多少秒沒有字幕；不到門檻、沒有錄音或長度未知時回 0。 */
+/** 重新產生的字幕用這個開頭的編號，用來認出「這堂已經整堂重轉過」。 */
+const rebuiltIdPrefix = (lectureId: string) => `sub-${lectureId}-r`;
+
+/**
+ * 錄音尾端有多少秒沒有字幕；不到門檻、沒有錄音或長度未知時回 0。
+ *
+ * 已經整堂重轉過的課堂一律回 0：重轉之後尾端還是沒有字幕，代表那段本來
+ * 就沒有人講話，再提示一次只會讓使用者白等。
+ */
 export function untranscribedTailSec(
     durationSec: number | undefined,
-    subtitles: ReadonlyArray<Pick<Subtitle, 'timestamp'>>,
+    subtitles: ReadonlyArray<Pick<Subtitle, 'timestamp'> & { id?: string; lecture_id?: string }>,
     hasAudio: boolean,
 ): number {
     if (!hasAudio || !durationSec || durationSec <= 0) return 0;
+    if (subtitles.some((s) => s.id && s.lecture_id && s.id.startsWith(rebuiltIdPrefix(s.lecture_id)))) {
+        return 0;
+    }
     const last = subtitles.reduce((max, s) => Math.max(max, s.timestamp), 0);
     // 舊資料的 timestamp 可能是絕對時間，無法和長度比較。
     if (last >= 1_000_000_000) return 0;
@@ -101,7 +112,7 @@ export async function retranscribeLecture(
             if (!sessionId || !('sessionId' in event) || event.sessionId !== sessionId) return;
             if (event.kind === 'sentence_committed') {
                 const row: Subtitle = {
-                    id: `sub-${lectureId}-r${rows.length}`,
+                    id: `${rebuiltIdPrefix(lectureId)}${rows.length}`,
                     lecture_id: lectureId,
                     // 相對於錄音開頭的秒數，和錄音時存的字幕同一種時間。
                     timestamp: event.audioStartSec,
