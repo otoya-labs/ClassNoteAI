@@ -206,6 +206,14 @@ export function useAgentAutomationBridge() {
       }).catch(() => undefined);
       updateState();
     }).then((dispose) => {
+      // listen() resolves asynchronously. If the effect was already cleaned
+      // up (React StrictMode mounts effects twice in dev), drop this listener
+      // right away — otherwise it leaks and every agent action runs twice,
+      // which un-toggles checkboxes and double-fires buttons.
+      if (disposed) {
+        dispose();
+        return;
+      }
       unlisten = dispose;
     }).catch(() => undefined);
 
