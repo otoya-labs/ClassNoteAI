@@ -34,8 +34,34 @@ export function asrOwnerDetail(): string | null {
     return detail;
 }
 
-/** 測試用：回到沒人持有。 */
+/**
+ * 辨識引擎卡住了：有一個呼叫超過期限還沒回來。
+ *
+ * 這時鎖會照常放掉（不能因為清理卡住就永遠不能錄音），但那個呼叫還占著引擎：
+ * 前端的呼叫是排隊的、後端的引擎也只有一把鎖，新的錄音排在它後面一樣不會動。
+ * 所以不假裝可以錄，而是讓開始錄音時明講「字幕引擎沒有回應，請重新開啟 App」。
+ * 卡住的呼叫如果後來自己回來了，標記會自動解除。
+ */
+export const ASR_ENGINE_STUCK_MESSAGE = '字幕引擎沒有回應，請重新開啟 App 後再錄音。';
+
+let stuckCalls = 0;
+
+/** 登記一個逾時還沒回來的引擎呼叫；它回來（成功或失敗）時自動除名。 */
+export function markAsrEngineStuck(hung: Promise<unknown>): void {
+    stuckCalls += 1;
+    const clear = () => {
+        stuckCalls = Math.max(0, stuckCalls - 1);
+    };
+    hung.then(clear, clear);
+}
+
+export function isAsrEngineStuck(): boolean {
+    return stuckCalls > 0;
+}
+
+/** 測試用：回到沒人持有、引擎正常。 */
 export function resetAsrExclusiveForTest(): void {
     owner = null;
     detail = null;
+    stuckCalls = 0;
 }
