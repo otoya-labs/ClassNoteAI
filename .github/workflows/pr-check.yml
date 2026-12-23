@@ -94,8 +94,9 @@ jobs:
           restore-keys: |
             pr-check-vite-ubuntu-
 
+      # --coverage enforces the floor in vitest.config.ts.
       - name: Frontend tests
-        run: npx vitest run
+        run: npx vitest run --coverage
 
       # Build smoke: catches PostCSS / Tailwind / vite-plugin
       # regressions that tsc + vitest can't see (e.g. the alpha.10

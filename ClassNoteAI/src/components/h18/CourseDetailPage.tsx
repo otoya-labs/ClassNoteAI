@@ -549,6 +549,7 @@ export default function CourseDetailPage({
                             </div>
                         </div>
                         <button
+                            data-agent-id={inProgress ? undefined : 'course.new-lecture'}
                             type="button"
                             onClick={
                                 inProgress
