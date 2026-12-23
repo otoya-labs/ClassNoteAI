@@ -12,8 +12,9 @@
  * 引數 and 局部極小值 became 區域性極小值 in a machine-learning summary.
  *
  * Only Han characters are ever changed, so English, numbers and punctuation
- * pass through untouched. Code (fenced blocks and `inline` spans) is skipped
- * entirely, so identifiers and comments in code samples are left alone.
+ * pass through untouched. Code is skipped entirely — fenced blocks (``` or
+ * ~~~), indented blocks and `inline` spans — so identifiers, strings and
+ * comments in code samples are left alone.
  *
  * The dictionaries (~1 MB) are loaded on first use, not at app start.
  */
@@ -38,15 +39,132 @@ function loadConverter(): Promise<Convert> {
   return converterPromise;
 }
 
-/** Fenced code blocks and inline code spans; kept verbatim. */
-const CODE_PATTERN = /(```[\s\S]*?(?:```|$)|`[^`\n]*`)/g;
 const HAN_PATTERN = /\p{Script=Han}/u;
 
+/** Opening line of a fenced block: up to three spaces, then ``` or ~~~ (or longer). */
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+/** A line indented as code: four spaces or a tab. */
+const INDENTED = /^(?: {4}|\t)/;
+/** A list item (`- x`, `* x`, `1. x`); a deeply indented one is a nested list, not code. */
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
+
+/**
+ * Convert the prose in one stretch of text, leaving inline code spans alone.
+ * A span opens with a run of N backticks and closes at the next run of exactly
+ * N, so `` a `b` c `` (two backticks, containing single ones) is one span.
+ * An unmatched run is ordinary text.
+ */
+function convertOutsideInlineCode(text: string, convert: Convert): string {
+  let out = '';
+  let prose = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '`') {
+      prose += text[i];
+      i += 1;
+      continue;
+    }
+    let open = i;
+    while (open < text.length && text[open] === '`') open += 1;
+    const run = open - i;
+    // Find a closing run of exactly the same length. A span does not cross a
+    // blank line (that would be a new paragraph).
+    let close = -1;
+    let j = open;
+    while (j < text.length) {
+      if (text[j] === '\n' && /^[ \t]*\n/.test(text.slice(j + 1))) break;
+      if (text[j] !== '`') {
+        j += 1;
+        continue;
+      }
+      let end = j;
+      while (end < text.length && text[end] === '`') end += 1;
+      if (end - j === run) {
+        close = end;
+        break;
+      }
+      j = end;
+    }
+    if (close < 0) {
+      prose += text.slice(i, open);
+      i = open;
+      continue;
+    }
+    out += convert(prose) + text.slice(i, close);
+    prose = '';
+    i = close;
+  }
+  return out + convert(prose);
+}
+
+/**
+ * Convert everything except code. Code is whatever Markdown renders as code:
+ *   - fenced blocks opened by ``` or ~~~ (an unclosed fence runs to the end,
+ *     which is what a half-streamed answer looks like);
+ *   - blocks indented by four spaces or a tab that follow a blank line;
+ *   - inline spans delimited by one or more backticks.
+ * Identifiers, strings and comments inside them are left exactly as written.
+ */
 function convertOutsideCode(text: string, convert: Convert): string {
-  return text
-    .split(CODE_PATTERN)
-    .map((part, index) => (index % 2 === 1 ? part : convert(part)))
-    .join('');
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let prose: string[] = [];
+  const flushProse = () => {
+    if (prose.length > 0) {
+      out.push(convertOutsideInlineCode(prose.join('\n'), convert));
+      prose = [];
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = FENCE_OPEN.exec(line);
+    if (fence) {
+      flushProse();
+      const marker = fence[1][0];
+      const closing = new RegExp(`^ {0,3}\\${marker}{${fence[1].length},}[ \\t]*$`);
+      const block = [line];
+      i += 1;
+      while (i < lines.length) {
+        block.push(lines[i]);
+        const closed = closing.test(lines[i]);
+        i += 1;
+        if (closed) break;
+      }
+      out.push(block.join('\n'));
+      continue;
+    }
+
+    const previous = i > 0 ? lines[i - 1] : '';
+    const startsIndentedBlock =
+      INDENTED.test(line) &&
+      line.trim() !== '' &&
+      !LIST_ITEM.test(line) &&
+      (i === 0 || previous.trim() === '');
+    if (startsIndentedBlock) {
+      flushProse();
+      const block: string[] = [];
+      while (i < lines.length && (INDENTED.test(lines[i]) || lines[i].trim() === '')) {
+        block.push(lines[i]);
+        i += 1;
+      }
+      // Trailing blank lines belong to the prose that follows.
+      let trailing = 0;
+      while (block.length > 0 && block[block.length - 1].trim() === '') {
+        block.pop();
+        trailing += 1;
+      }
+      out.push(block.join('\n'));
+      i -= trailing;
+      continue;
+    }
+
+    prose.push(line);
+    i += 1;
+  }
+  flushProse();
+  return out.join('\n');
 }
 
 /**

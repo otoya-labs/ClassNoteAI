@@ -518,7 +518,11 @@ pub fn shutdown() {
 // crashes, its llama-server keeps running: ~3 GB of RAM and the port. We
 // remember the child we spawned in a small file next to the sidecar log and,
 // on the next bring-up, stop exactly that process — by its pid, and only
-// after confirming the pid still belongs to a llama-server running our model.
+// after proving the pid is still that same server: its command line names
+// llama-server, our model file and `--port <our port>`, and its start time
+// matches the one we recorded. A pid is reused freely, and the user may run
+// a llama-server of their own (the local AI provider), so anything we cannot
+// prove is left alone and bring-up reports the port as in use instead.
 // ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,6 +530,10 @@ struct SidecarRecord {
     pid: u32,
     port: u16,
     model: String,
+    /// When the OS says the process started, as reported at spawn time.
+    /// `None` when it could not be read (or for records written by an
+    /// older build); the command line then has to carry the whole proof.
+    started: Option<String>,
 }
 
 fn pid_file_path() -> Option<PathBuf> {
@@ -533,7 +541,13 @@ fn pid_file_path() -> Option<PathBuf> {
 }
 
 fn format_pid_record(record: &SidecarRecord) -> String {
-    format!("{}\n{}\n{}\n", record.pid, record.port, record.model)
+    format!(
+        "{}\n{}\n{}\n{}\n",
+        record.pid,
+        record.port,
+        record.model,
+        record.started.as_deref().unwrap_or("")
+    )
 }
 
 fn parse_pid_record(text: &str) -> Option<SidecarRecord> {
@@ -544,7 +558,12 @@ fn parse_pid_record(text: &str) -> Option<SidecarRecord> {
     if pid == 0 || model.is_empty() {
         return None;
     }
-    Some(SidecarRecord { pid, port, model })
+    let started = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(SidecarRecord { pid, port, model, started })
 }
 
 fn write_pid_file(pid: u32, port: u16, model: &str) {
@@ -552,7 +571,11 @@ fn write_pid_file(pid: u32, port: u16, model: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let record = SidecarRecord { pid, port, model: model.to_string() };
+    let started = match look_up_process(pid) {
+        ProcessLookup::Found { started, .. } => started,
+        ProcessLookup::Gone | ProcessLookup::Unknown => None,
+    };
+    let record = SidecarRecord { pid, port, model: model.to_string(), started };
     if let Err(e) = std::fs::write(&path, format_pid_record(&record)) {
         eprintln!("[gemma_sidecar] could not record sidecar pid: {e}");
     }
@@ -564,36 +587,158 @@ fn clear_pid_file() {
     }
 }
 
-/// True when a process description (its command line on macOS/Linux, its
-/// image name on Windows) is the llama-server we recorded. Guards against
-/// the pid having been reused by something unrelated since.
-fn is_recorded_sidecar(description: &str, record: &SidecarRecord) -> bool {
-    let lower = description.to_lowercase();
-    if !lower.contains("llama-server") {
-        return false;
-    }
-    // Windows' tasklist only reports the image name, never the arguments.
-    cfg!(windows) || description.contains(&record.model)
+/// What the OS currently says about a pid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcessLookup {
+    /// No process has this pid any more.
+    Gone,
+    /// A process exists (or may exist) but we could not read who it is —
+    /// the query tool failed, or the command line was not readable.
+    Unknown,
+    /// A live process and its full command line.
+    Found { command_line: String, started: Option<String> },
 }
 
-/// What the OS currently says about `pid`; `None` when no such process.
-fn describe_process(pid: u32) -> Option<String> {
-    #[cfg(unix)]
-    let output = no_window("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .ok()?;
-    #[cfg(windows)]
-    let output = no_window("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
+/// What to do with the record a previous run left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleDecision {
+    /// The recorded process is gone, or its pid now belongs to something
+    /// else: drop the record, touch nothing.
+    Forget,
+    /// Proven to be the server we started: stop it.
+    Reclaim,
+    /// Cannot prove either way: touch nothing and keep the record. If the
+    /// port really is held, bring-up reports `PortInUse` to the user.
+    LeaveAlone,
+}
+
+/// Does `command_line` contain `--port <port>` (or `--port=<port>`) as
+/// whole arguments? A bare substring test would let 17887 match 178870.
+fn command_line_has_port(command_line: &str, port: u16) -> bool {
+    let wanted = port.to_string();
+    let mut tokens = command_line.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        let token = token.trim_matches('"');
+        if token == "--port" {
+            if tokens.peek().map(|next| next.trim_matches('"')) == Some(wanted.as_str()) {
+                return true;
+            }
+        } else if let Some(value) = token.strip_prefix("--port=") {
+            if value.trim_matches('"') == wanted {
+                return true;
+            }
+        }
     }
+    false
+}
+
+/// True only when a full command line is provably the llama-server this app
+/// recorded: the right program, serving our model file, on our port. A pid
+/// can be reused by anything — including the user's own llama-server for the
+/// local AI provider — so a matching program name alone proves nothing.
+fn is_recorded_sidecar(command_line: &str, record: &SidecarRecord) -> bool {
+    command_line.to_lowercase().contains("llama-server")
+        && command_line.contains(&record.model)
+        && command_line_has_port(command_line, record.port)
+}
+
+fn decide_stale(lookup: &ProcessLookup, record: &SidecarRecord) -> StaleDecision {
+    match lookup {
+        ProcessLookup::Gone => StaleDecision::Forget,
+        ProcessLookup::Unknown => StaleDecision::LeaveAlone,
+        ProcessLookup::Found { command_line, started } => {
+            if !is_recorded_sidecar(command_line, record) {
+                return StaleDecision::Forget;
+            }
+            match (&record.started, started) {
+                // Same program, model and port but a different start time:
+                // another instance took over the pid. Not ours.
+                (Some(recorded), Some(now)) if recorded != now => StaleDecision::Forget,
+                // We recorded a start time but cannot read it now: unproven.
+                (Some(_), None) => StaleDecision::LeaveAlone,
+                _ => StaleDecision::Reclaim,
+            }
+        }
+    }
+}
+
+/// Split `ps -o lstart= -o command=` output ("Wed Dec 23 03:44:06 2026 /bin/x
+/// -a b") into the five-field start time and the command line.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn split_ps_lstart(line: &str) -> Option<(String, String)> {
+    let mut rest = line.trim_start();
+    let mut fields = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let end = rest.find(char::is_whitespace)?;
+        fields.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    Some((fields.join(" "), rest.to_string()))
+}
+
+/// Parse the three-line answer of the Windows query below: a `FOUND` marker,
+/// the creation time, then the command line (empty when Windows refuses to
+/// show another user's or a protected process's arguments).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_process(output: &str) -> ProcessLookup {
+    let mut lines = output.lines().map(str::trim);
+    if lines.next() != Some("FOUND") {
+        return ProcessLookup::Gone;
+    }
+    let started = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+    let command_line = lines.collect::<Vec<_>>().join(" ").trim().to_string();
+    if command_line.is_empty() {
+        // The process exists but its arguments are hidden from us. The image
+        // name alone cannot tell our server from anyone else's.
+        return ProcessLookup::Unknown;
+    }
+    ProcessLookup::Found { command_line, started }
+}
+
+#[cfg(unix)]
+fn look_up_process(pid: u32) -> ProcessLookup {
+    let output = match no_window("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "command="])
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return ProcessLookup::Unknown,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.trim();
+    if line.is_empty() {
+        // `ps -p` prints nothing (and exits non-zero) for a pid that is gone.
+        return ProcessLookup::Gone;
+    }
+    match split_ps_lstart(line) {
+        Some((started, command_line)) => ProcessLookup::Found {
+            command_line,
+            started: Some(started),
+        },
+        None => ProcessLookup::Unknown,
+    }
+}
+
+#[cfg(windows)]
+fn look_up_process(pid: u32) -> ProcessLookup {
+    // tasklist only reports the image name. The command line (and creation
+    // time) come from CIM; if PowerShell is unavailable we learn nothing and
+    // must not guess.
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; \
+         if ($p) {{ 'FOUND'; $p.CreationDate.ToUniversalTime().ToString('o'); $p.CommandLine }}"
+    );
+    let output = match no_window("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return ProcessLookup::Unknown,
+    };
+    parse_windows_process(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn stop_process_by_pid(pid: u32) {
@@ -608,9 +753,10 @@ fn stop_process_by_pid(pid: u32) {
     }
 }
 
-/// Stop the llama-server a previous run of this app left on `port`, if the
-/// record we wrote still matches a live process. Does nothing for a
-/// listener we did not start.
+/// Stop the llama-server a previous run of this app left on `port` — only
+/// when the live process is provably the one we recorded (program, model
+/// file, port and, when known, start time). Anything less certain is left
+/// running; if it holds the port, bring-up then reports `PortInUse`.
 async fn reap_stale_sidecar(port: u16) {
     let Some(path) = pid_file_path() else { return };
     let Ok(text) = std::fs::read_to_string(&path) else { return };
@@ -621,12 +767,20 @@ async fn reap_stale_sidecar(port: u16) {
     if record.port != port {
         return;
     }
-    let ours = describe_process(record.pid)
-        .is_some_and(|description| is_recorded_sidecar(&description, &record));
-    if !ours {
-        // The process is gone (or the pid now belongs to something else).
-        let _ = std::fs::remove_file(&path);
-        return;
+    match decide_stale(&look_up_process(record.pid), &record) {
+        StaleDecision::Forget => {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        StaleDecision::LeaveAlone => {
+            eprintln!(
+                "[gemma_sidecar] cannot confirm that process {} is the sidecar a previous run \
+                 left on port {port}; leaving it alone",
+                record.pid
+            );
+            return;
+        }
+        StaleDecision::Reclaim => {}
     }
 
     println!(
@@ -636,7 +790,7 @@ async fn reap_stale_sidecar(port: u16) {
     stop_process_by_pid(record.pid);
     // Give it a moment to release the port before we try to bind it.
     for _ in 0..30 {
-        if describe_process(record.pid).is_none() {
+        if look_up_process(record.pid) == ProcessLookup::Gone {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -648,11 +802,26 @@ async fn reap_stale_sidecar(port: u16) {
 mod stale_sidecar_tests {
     use super::*;
 
+    const MODEL: &str = "/data/models/llm/translategemma-4b_Q4_K_M.gguf";
+    const STARTED: &str = "Wed Dec 23 03:44:06 2026";
+
     fn record() -> SidecarRecord {
         SidecarRecord {
             pid: 4242,
             port: 17887,
-            model: "/data/models/llm/translategemma-4b_Q4_K_M.gguf".into(),
+            model: MODEL.into(),
+            started: Some(STARTED.into()),
+        }
+    }
+
+    fn our_command_line() -> String {
+        format!("/opt/homebrew/bin/llama-server -m {MODEL} -ngl 99 -c 4096 --port 17887 --host 127.0.0.1 --no-jinja")
+    }
+
+    fn found(command_line: &str, started: Option<&str>) -> ProcessLookup {
+        ProcessLookup::Found {
+            command_line: command_line.to_string(),
+            started: started.map(str::to_string),
         }
     }
 
@@ -660,6 +829,15 @@ mod stale_sidecar_tests {
     fn pid_record_round_trips() {
         let text = format_pid_record(&record());
         assert_eq!(parse_pid_record(&text), Some(record()));
+        let without_start = SidecarRecord { started: None, ..record() };
+        assert_eq!(parse_pid_record(&format_pid_record(&without_start)), Some(without_start));
+    }
+
+    #[test]
+    fn record_from_an_older_build_without_a_start_time_still_parses() {
+        let parsed = parse_pid_record(&format!("4242\n17887\n{MODEL}\n")).unwrap();
+        assert_eq!(parsed.started, None);
+        assert_eq!(parsed.port, 17887);
     }
 
     #[test]
@@ -670,19 +848,134 @@ mod stale_sidecar_tests {
         assert_eq!(parse_pid_record("12\n17887\n"), None);
     }
 
+    #[test]
+    fn our_own_server_is_reclaimed() {
+        let r = record();
+        assert!(is_recorded_sidecar(&our_command_line(), &r));
+        assert_eq!(
+            decide_stale(&found(&our_command_line(), Some(STARTED)), &r),
+            StaleDecision::Reclaim
+        );
+        // `--port=N` spelling and a quoted Windows path are the same server.
+        let windows = format!(
+            "\"C:\\app\\llama-server.exe\" -m {MODEL} --port=17887 --host 127.0.0.1"
+        );
+        assert!(is_recorded_sidecar(&windows, &r));
+    }
+
+    #[test]
+    fn unrelated_program_on_a_reused_pid_is_not_claimed() {
+        let r = record();
+        assert_eq!(
+            decide_stale(&found("/usr/bin/python3 server.py", Some(STARTED)), &r),
+            StaleDecision::Forget
+        );
+        assert_eq!(
+            decide_stale(
+                &found("/opt/homebrew/bin/llama-server -m /other/model.gguf --port 17887", None),
+                &r
+            ),
+            StaleDecision::Forget
+        );
+    }
+
+    /// Review r5: the same model served on a different port is somebody
+    /// else's llama-server (e.g. the user's local AI provider). The old check
+    /// compared only the model path and claimed it.
+    #[test]
+    fn same_model_on_a_different_port_is_not_claimed() {
+        let r = record();
+        let other = format!("/other/llama-server -m {MODEL} --port 9999");
+        assert!(!is_recorded_sidecar(&other, &r));
+        assert_eq!(decide_stale(&found(&other, Some(STARTED)), &r), StaleDecision::Forget);
+        // 17887 must not match a longer number, nor a port given to another flag.
+        assert!(!is_recorded_sidecar(&format!("llama-server -m {MODEL} --port 178870"), &r));
+        assert!(!is_recorded_sidecar(&format!("llama-server -m {MODEL} --threads 17887"), &r));
+        assert!(!is_recorded_sidecar(&format!("llama-server -m {MODEL}"), &r));
+    }
+
+    /// Review r5: on Windows the old check accepted anything whose image name
+    /// contained "llama-server". An image name without arguments proves
+    /// nothing and must never be claimed.
+    #[test]
+    fn windows_image_name_alone_is_not_claimed() {
+        let r = record();
+        let tasklist_row = "\"llama-server.exe\",\"4242\",\"Console\",\"1\",\"123 K\"";
+        assert!(!is_recorded_sidecar(tasklist_row, &r));
+        assert!(!is_recorded_sidecar("llama-server.exe", &r));
+        assert_ne!(decide_stale(&found(tasklist_row, None), &r), StaleDecision::Reclaim);
+    }
+
+    #[test]
+    fn a_process_we_cannot_identify_is_left_alone() {
+        let r = record();
+        assert_eq!(decide_stale(&ProcessLookup::Unknown, &r), StaleDecision::LeaveAlone);
+        assert_eq!(decide_stale(&ProcessLookup::Gone, &r), StaleDecision::Forget);
+        // Windows hides the command line: FOUND + time but no arguments.
+        assert_eq!(
+            parse_windows_process("FOUND\r\n2026-12-23T11:44:06.0000000Z\r\n\r\n"),
+            ProcessLookup::Unknown
+        );
+        assert_eq!(parse_windows_process(""), ProcessLookup::Gone);
+        assert_eq!(
+            parse_windows_process(&format!(
+                "FOUND\r\n2026-12-23T11:44:06.0000000Z\r\n\"C:\\app\\llama-server.exe\" -m {MODEL} --port 17887\r\n"
+            )),
+            found(
+                &format!("\"C:\\app\\llama-server.exe\" -m {MODEL} --port 17887"),
+                Some("2026-12-23T11:44:06.0000000Z")
+            )
+        );
+    }
+
+    #[test]
+    fn same_command_line_with_a_different_start_time_is_not_claimed() {
+        let r = record();
+        // An identical server started later reused the pid: not the one we recorded.
+        assert_eq!(
+            decide_stale(&found(&our_command_line(), Some("Wed Dec 23 09:00:00 2026")), &r),
+            StaleDecision::Forget
+        );
+        // We know when ours started but cannot read the live one's start: unproven.
+        assert_eq!(
+            decide_stale(&found(&our_command_line(), None), &r),
+            StaleDecision::LeaveAlone
+        );
+        // A record from an older build has no start time; the command line decides.
+        let old = SidecarRecord { started: None, ..record() };
+        assert_eq!(
+            decide_stale(&found(&our_command_line(), Some(STARTED)), &old),
+            StaleDecision::Reclaim
+        );
+    }
+
+    #[test]
+    fn ps_lstart_output_is_split_into_start_time_and_command() {
+        assert_eq!(
+            split_ps_lstart(&format!("{STARTED} {}", our_command_line())),
+            Some((STARTED.to_string(), our_command_line()))
+        );
+        // single-digit day is space-padded by ps
+        assert_eq!(
+            split_ps_lstart("Sat Jan  2 09:05:00 2027 /bin/sleep 5"),
+            Some(("Sat Jan 2 09:05:00 2027".to_string(), "/bin/sleep 5".to_string()))
+        );
+        assert_eq!(split_ps_lstart("Wed Dec 23"), None);
+    }
+
+    /// The real lookup on this machine: our own test process is found with a
+    /// start time, and a pid that cannot exist is reported gone.
     #[cfg(unix)]
     #[test]
-    fn only_our_llama_server_with_our_model_is_claimed() {
-        let r = record();
-        let ours = format!("/opt/homebrew/bin/llama-server -m {} --port 17887", r.model);
-        assert!(is_recorded_sidecar(&ours, &r));
-        // pid reused by an unrelated program
-        assert!(!is_recorded_sidecar("/usr/bin/python3 server.py", &r));
-        // someone else's llama-server serving a different model
-        assert!(!is_recorded_sidecar(
-            "/opt/homebrew/bin/llama-server -m /other/model.gguf --port 9188",
-            &r
-        ));
+    fn live_lookup_finds_this_process_and_not_a_missing_one() {
+        match look_up_process(std::process::id()) {
+            ProcessLookup::Found { command_line, started } => {
+                assert!(!command_line.is_empty());
+                assert!(started.is_some());
+            }
+            other => panic!("expected to find the test process, got {other:?}"),
+        }
+        assert_eq!(look_up_process(u32::MAX - 7), ProcessLookup::Gone);
     }
 }
 
