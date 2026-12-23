@@ -6,7 +6,15 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:SMOKE_RUNNER -ne 'github-hosted') {
 
 $baseline = $env:SMOKE_BASELINE
 $expected = $env:SMOKE_TARGET
-if ($baseline -notmatch '^\d+\.\d+\.\d+$' -or $expected -notmatch '^\d+\.\d+\.\d+$' -or
+# upgrade: install the old stable release and watch it update itself.
+# fresh:   install the target release on a clean machine and watch it start.
+$mode = if ($env:SMOKE_MODE) { $env:SMOKE_MODE } else { 'upgrade' }
+if ($mode -notin @('upgrade', 'fresh')) { throw 'Expected upgrade or fresh.' }
+if ($mode -eq 'fresh') {
+    # A prerelease such as 0.7.4-alpha.1 is allowed here, so an installer can
+    # be exercised before the stable tag exists.
+    if ($expected -notmatch '^\d+\.\d+\.\d+(-(alpha|beta)\.\d+)?$') { throw 'Expected a release version.' }
+} elseif ($baseline -notmatch '^\d+\.\d+\.\d+$' -or $expected -notmatch '^\d+\.\d+\.\d+$' -or
     [version]$baseline -lt [version]'0.7.2' -or [version]$expected -le [version]$baseline) {
     throw 'Expected two increasing stable versions starting at 0.7.2 or newer.'
 }
@@ -35,9 +43,74 @@ function Get-AppVersion([string]$Path) {
     }
 }
 
-# Install only the old release. The app must obtain the upgrade itself.
+# Evidence for the run summary. A capture failure must not hide the real result.
+function Save-Screenshot([string]$Name) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+        $file = Join-Path $shots "$Name.png"
+        $bitmap.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+        $graphics.Dispose(); $bitmap.Dispose()
+        Write-Host "Screenshot saved: $file"
+    } catch {
+        Write-Warning "Screenshot $Name failed: $($_.Exception.Message)"
+    }
+}
+
+function Wait-Window([string]$Path, [int]$ExcludeId, [datetime]$Deadline) {
+    do {
+        $app = Get-Process -Name classnoteai -ErrorAction SilentlyContinue |
+            Where-Object { $_.Id -ne $ExcludeId -and $_.Path -eq $Path } | Select-Object -First 1
+        if ($app -and $app.MainWindowHandle.ToInt64()) { return $app }
+        Start-Sleep -Seconds 3
+    } while ((Get-Date) -lt $Deadline)
+}
+
 if (Test-Path -LiteralPath $appDir) { throw 'Refusing to overwrite an existing installation.' }
 New-Item -ItemType Directory -Path $scratch | Out-Null
+$shots = Join-Path $scratch 'screenshots'
+New-Item -ItemType Directory -Path $shots | Out-Null
+
+if ($mode -eq 'fresh') {
+    foreach ($name in @('latest.json', $targetName)) {
+        curl.exe --fail --silent --show-error --location --retry 3 --max-time 360 --output "$scratch\$name" "$releases/download/v$expected/$name"
+        if ($LASTEXITCODE -ne 0) { throw "Download failed for $name" }
+    }
+    node "$PSScriptRoot\..\verify-updater-signatures.cjs" $expected $platform $scratch
+    if ($LASTEXITCODE -ne 0) { throw 'Installer signature verification failed.' }
+    $setup = Start-Process -FilePath (Join-Path $scratch $targetName) -WindowStyle Hidden -ArgumentList '/S' -PassThru -Wait
+    $installed = if (Test-Path -LiteralPath $appPath -PathType Leaf) {
+        [System.Diagnostics.FileVersionInfo]::GetVersionInfo($appPath).ProductVersion
+    }
+    if ($setup.ExitCode -ne 0 -or $installed -ne $expected) {
+        throw "Fresh installation failed. NSIS exit code $($setup.ExitCode), found version '$installed' at $appPath"
+    }
+    if ($variant -eq 'cuda' -and !(Test-Path -LiteralPath "$appDir\cublas64_12.dll")) { throw 'CUDA runtime missing after installation.' }
+    try {
+        $first = Start-Process -FilePath $appPath -WorkingDirectory $appDir -PassThru -RedirectStandardOutput "$scratch\stdout.log" -RedirectStandardError "$scratch\stderr.log"
+        $app = Wait-Window $appPath 0 (Get-Date).AddMinutes(3)
+        if (!$app) { throw 'No window within three minutes of the first launch.' }
+        Start-Sleep -Seconds 20
+        $app.Refresh()
+        if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle.ToInt64()) {
+            throw 'The freshly installed app exited or stopped responding at startup.'
+        }
+        if (!(Test-Path -LiteralPath "$profileDir\classnoteai.db")) { throw 'The first launch did not create its database.' }
+        Save-Screenshot "fresh-$variant-$expected"
+        $result = "Windows x64 $variant fresh install of $expected (PID $($app.Id)). Verified installer signature, silent installation, responsive first window and new database."
+        Write-Host $result
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
+        return
+    } finally {
+        $log = Join-Path $env:LOCALAPPDATA 'com.classnoteai\logs\classnoteai.log'
+        if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination $scratch }
+    }
+}
+
+# Install only the old release. The app must obtain the upgrade itself.
 $installerName = "ClassNoteAI_$($baseline)_x64$suffix-setup.exe"
 foreach ($name in @('latest.json', $installerName)) {
     curl.exe --fail --silent --show-error --location --retry 3 --max-time 360 --output "$scratch\$name" "$releases/download/v$baseline/$name"
@@ -95,9 +168,14 @@ try {
     $old = Start-Process -FilePath $appPath -WorkingDirectory $appDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$scratch\stdout.log" -RedirectStandardError "$scratch\stderr.log"
     $null = $old.Handle
     Write-Host "Launched original $baseline (PID $($old.Id)). Waiting for automatic restart."
+    $promptShot = (Get-Date).AddSeconds(8)
     $deadline = (Get-Date).AddMinutes(10)
     do {
         Start-Sleep -Seconds 3
+        if ($promptShot -and (Get-Date) -ge $promptShot) {
+            Save-Screenshot "upgrade-$variant-1-prompt-$baseline"
+            $promptShot = $null
+        }
         if (Test-Path -LiteralPath "$profileDir\agent-bridge.json") { throw 'Agent bridge unexpectedly enabled.' }
         if (!$old.HasExited) { continue }
         if ($old.ExitCode -ne 0) { throw "Original app exited with $($old.ExitCode)." }
@@ -121,6 +199,7 @@ try {
         }
         if ($variant -eq 'cuda' -and !(Test-Path -LiteralPath "$appDir\cublas64_12.dll")) { throw 'CUDA runtime missing after upgrade.' }
         if ((Get-FileHash -LiteralPath $appPath).Hash -eq $beforeHash) { throw 'Executable did not change.' }
+        Save-Screenshot "upgrade-$variant-2-restarted-$expected"
         $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
