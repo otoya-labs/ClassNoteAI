@@ -1,3 +1,4 @@
+import { httpFetch } from './httpClient';
 import { invoke } from "@tauri-apps/api/core";
 import { offlineQueueService, _setAuthFacade } from './offlineQueueService';
 
@@ -34,13 +35,12 @@ class AuthService {
     }
 
     private async registerOnServer(serverUrl: string, username: string): Promise<void> {
-        // Use Tauri plugin-http fetch to bypass macOS ATS restrictions
-        const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-        const response = await tauriFetch(`${serverUrl}/api/auth/register`, {
+        // Goes through plugin-http to bypass macOS ATS restrictions
+        const response = await httpFetch(`${serverUrl}/api/auth/register`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ username })
-        } as any);
+        });
 
         if (response.ok) {
             // Update user as verified
