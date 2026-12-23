@@ -385,9 +385,40 @@ async function waitForAction(action: AgentUiAction, doc: Document): Promise<Agen
   return { status: 'timeout', message: 'wait-for timed out', state: collectAgentUiState(doc) };
 }
 
+/**
+ * 把 `Meta+k`、`Ctrl+Shift+P` 這類寫法拆成按鍵與修飾鍵。
+ * 沒有 `+` 的（`Enter`、`Escape`、單一個 `+`）原樣當按鍵；修飾鍵名稱不認得時
+ * 也整串原樣當按鍵。`Cmd`／`Command` 等同 `Meta`，`Option` 等同 `Alt`，
+ * `Control` 等同 `Ctrl`。
+ */
+export function parseAgentKey(spec: string): {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+} {
+  const plain = { key: spec, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false };
+  const parts = spec.split('+');
+  if (parts.length < 2 || parts.some((part) => part === '')) {
+    return plain;
+  }
+  const init = { ...plain, key: parts[parts.length - 1] };
+  for (const mod of parts.slice(0, -1)) {
+    const m = mod.trim().toLowerCase();
+    if (m === 'meta' || m === 'cmd' || m === 'command') init.metaKey = true;
+    else if (m === 'ctrl' || m === 'control') init.ctrlKey = true;
+    else if (m === 'shift') init.shiftKey = true;
+    else if (m === 'alt' || m === 'option') init.altKey = true;
+    else return plain;
+  }
+  return init;
+}
+
 function dispatchKeyboard(key: string, target: Element) {
-  target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
-  target.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+  const init = { ...parseAgentKey(key), bubbles: true, cancelable: true };
+  target.dispatchEvent(new KeyboardEvent('keydown', init));
+  target.dispatchEvent(new KeyboardEvent('keyup', init));
 }
 
 function ok(doc: Document): AgentActionResult {

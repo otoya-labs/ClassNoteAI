@@ -1,47 +1,5 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { createReadStream, statSync } from "node:fs";
-import type { Plugin } from "vite";
-
-// 開發用：把 VITE_CNAI_DEV_AUDIO_FILE 指到的音檔掛在 /__cnai_dev_audio，
-// 給 src/dev/audioFileSource.ts 當「假麥克風」的來源。apply: 'serve'
-// → 只存在於 vite dev server，`vite build` 不會帶到。
-function devAudioFileSource(): Plugin {
-  return {
-    name: "cnai-dev-audio-file-source",
-    apply: "serve",
-    configureServer(server) {
-      // 前端回報事件（已安裝、開了幾條假串流、錯誤），印在 vite 的輸出。
-      server.middlewares.use("/__cnai_dev_audio_log", (req, res) => {
-        let body = "";
-        req.on("data", (chunk) => (body += chunk));
-        req.on("end", () => {
-          console.log(`[cnai-dev-audio] ${new Date().toISOString()} ${body.slice(0, 500)}`);
-          res.statusCode = 204;
-          res.end();
-        });
-      });
-      server.middlewares.use("/__cnai_dev_audio", (_req, res) => {
-        const file: string | undefined = process.env.VITE_CNAI_DEV_AUDIO_FILE;
-        if (!file) {
-          res.statusCode = 404;
-          res.end("VITE_CNAI_DEV_AUDIO_FILE is not set");
-          return;
-        }
-        try {
-          const size = statSync(file).size;
-          res.setHeader("Content-Type", "application/octet-stream");
-          res.setHeader("Content-Length", String(size));
-          res.setHeader("Cache-Control", "no-store");
-          createReadStream(file).pipe(res);
-        } catch (error) {
-          res.statusCode = 404;
-          res.end(`cannot read ${file}: ${String(error)}`);
-        }
-      });
-    },
-  };
-}
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -56,7 +14,7 @@ const hmrPort = Number.parseInt(process.env.VITE_HMR_PORT ?? '1421', 10);
 
 // https://vitejs.dev/config/
 export default defineConfig(async ({ mode }) => ({
-  plugins: [react(), devAudioFileSource()],
+  plugins: [react()],
 
   // 測試用音檔來源（src/services/devAudioFileSource.ts）只在建置時設了
   // VITE_CNAI_DEV_AUDIO_FILE 才打包；沒設就是 false，相關程式整段不進成品。
