@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { AudioProcessor } from '../utils/audioProcessor';
 import { mediaPermissionService } from './mediaPermissionService';
 import { toastService } from './toastService';
+import { openDevAudioFileStream, type DevAudioFileStream } from './devAudioFileSource';
 
 export interface AudioRecorderConfig {
   sampleRate?: number; // 採樣率，默認 48000（後續會轉換為 16kHz）
@@ -41,6 +42,8 @@ export class AudioRecorder {
   private onErrorCallback: ((error: Error) => void) | null = null;
   private startTime: number = 0;
   private _deviceFallbackWarned = false;
+  /** 開發用音檔來源（VITE_CNAI_DEV_AUDIO_FILE）；正式版永遠是 null。 */
+  private devAudioFile: DevAudioFileStream | null = null;
 
   // 磁碟持久化時只保留最近 120 秒的 PCM。課堂總時長另計，避免淘汰舊樣本時縮短。
   private recordedChunks: Int16Array[] = [];
@@ -120,6 +123,9 @@ export class AudioRecorder {
    * 請求麥克風權限並獲取音頻流
    */
   private async getMediaStream(): Promise<MediaStream> {
+    this.devAudioFile = await openDevAudioFileStream();
+    if (this.devAudioFile) return this.devAudioFile.stream;
+
     console.log('[AudioRecorder] 請求麥克風權限...');
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -628,6 +634,9 @@ export class AudioRecorder {
       });
       this.mediaStream = null;
     }
+
+    this.devAudioFile?.stop();
+    this.devAudioFile = null;
 
     // 關閉 AudioContext（可選，保留以便後續使用）
     // 如果完全不需要了，可以關閉
