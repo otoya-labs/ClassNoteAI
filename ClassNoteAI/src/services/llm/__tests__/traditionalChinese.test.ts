@@ -58,6 +58,44 @@ describe('toTraditionalChinese', () => {
     expect(output).toContain('然後檢查輸出');
   });
 
+  // Review r5: these three forms of code used to be converted.
+  it('does not touch a ~~~ fenced block', async () => {
+    const input = '请运行：\n~~~python\n# 这是注释\n变量 = "头发"\n~~~\n然后检查输出';
+    const output = await toTraditionalChinese(input);
+    expect(output).toBe('請運行：\n~~~python\n# 这是注释\n变量 = "头发"\n~~~\n然後檢查輸出');
+  });
+
+  it('does not touch a block indented by four spaces or a tab', async () => {
+    const spaces = '范例如下：\n\n    变量 = "头发"\n    打印(变量)\n\n以上是范例';
+    expect(await toTraditionalChinese(spaces)).toBe(
+      '範例如下：\n\n    变量 = "头发"\n    打印(变量)\n\n以上是範例',
+    );
+    const tab = '范例：\n\n\t变量 = 1\n\n结束';
+    expect(await toTraditionalChinese(tab)).toBe('範例：\n\n\t变量 = 1\n\n結束');
+  });
+
+  it('does not touch a span delimited by two backticks, even with a backtick inside', async () => {
+    const input = '调用 \`\` 变量\`名 \`\` 即可，结果是 \`\`头发\`\`';
+    expect(await toTraditionalChinese(input)).toBe('調用 \`\` 变量\`名 \`\` 即可，結果是 \`\`头发\`\`');
+  });
+
+  it('still converts indented prose that is not a code block', async () => {
+    // a nested list item, and an indented line that continues a paragraph
+    const nested = '重点：\n\n    - 损失函数\n    - 学习率';
+    expect(await toTraditionalChinese(nested)).toBe('重點：\n\n    - 損失函數\n    - 學習率');
+    const continued = '第一行说明\n    第二行继续说明';
+    expect(await toTraditionalChinese(continued)).toBe('第一行說明\n    第二行繼續說明');
+  });
+
+  it('treats an unmatched backtick as ordinary text', async () => {
+    expect(await toTraditionalChinese('这个 \` 符号后面的说明')).toBe('這個 \` 符號後面的說明');
+  });
+
+  it('keeps an unclosed fence verbatim to the end (half-streamed answer)', async () => {
+    const input = '说明\n\`\`\`js\nconst 变量 = "发";';
+    expect(await toTraditionalChinese(input)).toBe('說明\n\`\`\`js\nconst 变量 = "发";');
+  });
+
   it('does nothing when the target language is Simplified Chinese or not Chinese', async () => {
     getAppSettings.mockResolvedValue({ translation: { target_language: 'zh-CN' } });
     expect(await toTraditionalChinese('课程介绍')).toBe('课程介绍');
