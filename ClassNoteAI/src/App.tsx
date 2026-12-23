@@ -10,6 +10,7 @@ import SetupWizard from "./components/SetupWizard";
 import RecoveryPromptModal from "./components/RecoveryPromptModal";
 import ToastContainer from "./components/ToastContainer";
 import ConfirmDialog from "./components/ConfirmDialog";
+import RecordingSafetyPrompt from "./components/RecordingSafetyPrompt";
 import AIChatWindow from "./components/AIChatWindow";
 import type { RecoverableSession } from "./services/recordingRecoveryService";
 import { storageService } from "./services/storageService";
@@ -601,6 +602,7 @@ function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () 
       />
       <ToastContainer />
       <ConfirmDialog />
+      <RecordingSafetyPrompt />
     </ErrorBoundary>
   );
 }

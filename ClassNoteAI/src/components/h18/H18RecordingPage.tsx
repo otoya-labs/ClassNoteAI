@@ -91,6 +91,21 @@ export default function H18RecordingPage({
     } | null>(null);
     const finishOpen = finishSnapshot?.lectureId === lectureId;
 
+    // 安全閥自動結束（靜音太久／達時數上限）不會經過 handleStop，
+    // 這裡補開同一個儲存進度畫面，使用者回來時看得到結果。
+    const autoFinishShownRef = useRef<string | null>(null);
+    const autoStopped = !differentLecture && !!shared.state.autoStopReason
+        && (session.status === 'stopping' || session.status === 'stopped');
+    useEffect(() => {
+        if (!autoStopped || autoFinishShownRef.current === lectureId) return;
+        autoFinishShownRef.current = lectureId;
+        setFinishSnapshot(prev => prev ?? {
+            lectureId,
+            count: session.segments.length,
+            elapsed: session.elapsed,
+        });
+    }, [autoStopped, lectureId, session.segments.length, session.elapsed]);
+
     // Map session.stopPhase → step index. While the user is on the
     // overlay we read the real phase from useRecordingSession instead
     // of running a dummy timer. The 'idle' phase (before stop ran) maps
@@ -490,7 +505,13 @@ export default function H18RecordingPage({
                 <div className={s.finishScrim}>
                     <div className={s.finishCard}>
                         <div className={s.finishHead}>
-                            <div className={s.finishEyebrow}>課堂錄音</div>
+                            <div className={s.finishEyebrow}>
+                                {shared.state.autoStopReason === 'long_silence'
+                                    ? '課堂錄音 · 太久沒有人聲，已自動結束'
+                                    : shared.state.autoStopReason === 'hard_duration_cap'
+                                      ? '課堂錄音 · 已達時數上限，自動結束'
+                                      : '課堂錄音'}
+                            </div>
                             <h2 className={s.finishTitle}>
                                 {finishFailed ? '儲存失敗' : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
                             </h2>

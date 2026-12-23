@@ -47,6 +47,11 @@ import { summarizeStream } from './llm/tasks';
 import { resolveActiveProvider } from './llm/registry';
 import { buildDeviceChangeWarning, type RecordingInputSnapshot } from './recordingDeviceMonitor';
 import { toRelativeSeconds } from '../utils/subtitleTimestamp';
+import {
+    recordingSessionSafetyService,
+    resolveMaxRecordingHours,
+    type RecordingSafetyStopReason,
+} from './recordingSessionSafetyService';
 
 // NOTE: `storageService` stays behind the existing dynamic-import
 // `storage()` helper. Static-importing it here makes it visible to the
@@ -87,6 +92,8 @@ const INITIAL_STATE: RecordingSessionState = Object.freeze({
     stopPhase: undefined,
     sessionStartMs: undefined,
     error: undefined,
+    safetyPrompt: undefined,
+    autoStopReason: undefined,
 });
 
 /** Hidden-then-visible threshold for the "system probably slept" toast.
@@ -417,8 +424,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 sessionStartMs: now,
                 error: undefined,
                 stopPhase: undefined,
+                safetyPrompt: undefined,
+                autoStopReason: undefined,
             });
             this.startElapsedTimer();
+            await this.startSafetyValve();
             this.dispatch('start');
         } catch (err) {
             // Best-effort cleanup so callers can retry.
@@ -461,6 +471,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (this.pauseStartedAtMs === null) {
             this.pauseStartedAtMs = Date.now();
         }
+        recordingSessionSafetyService.pause();
         this.stopElapsedTimer();
         this.setState({ status: 'paused' });
         this.dispatch('pause');
@@ -513,6 +524,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             this.totalPausedMs += Date.now() - this.pauseStartedAtMs;
             this.pauseStartedAtMs = null;
         }
+        recordingSessionSafetyService.resume();
         this.startElapsedTimer();
         this.setState({ status: 'recording' });
         this.dispatch('resume');
@@ -520,6 +532,75 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
     async stop(): Promise<void> {
         await this.finishRecording(false);
+    }
+
+    /** 靜音詢問上按「繼續錄音」：收起詢問，重新開始計算靜音時間。 */
+    keepRecordingAfterSilencePrompt(): void {
+        recordingSessionSafetyService.keepRecording();
+    }
+
+    // ─── 安全閥：忘記按停止時自動結束並儲存 ─────────────────────────────
+
+    private async startSafetyValve(): Promise<void> {
+        let maxHours = resolveMaxRecordingHours(undefined);
+        try {
+            const settings = await (await this.storage()).getAppSettings();
+            maxHours = resolveMaxRecordingHours(settings?.recording?.maxDurationHours);
+        } catch (err) {
+            console.warn('[recordingSession] 讀不到錄音上限設定，使用預設值', err);
+        }
+        // 讀設定期間使用者可能已經按了結束。
+        if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
+        recordingSessionSafetyService.start({
+            config: { hardMaxMs: maxHours * 60 * 60 * 1000 },
+            onLongSilenceWarning: (deadlineMs) => {
+                this.setState({ safetyPrompt: { kind: 'long_silence', deadlineMs } });
+            },
+            onLongSilenceCleared: () => {
+                if (this.state.safetyPrompt) this.setState({ safetyPrompt: undefined });
+            },
+            onHardCapSoon: (remainingMs) => {
+                const minutes = Math.max(1, Math.round(remainingMs / 60_000));
+                void this.toast().then((toast) =>
+                    toast.show({
+                        type: 'warning',
+                        message: `再 ${minutes} 分鐘會自動結束錄音`,
+                        detail: `單次錄音上限是 ${maxHours} 小時，到時會自動儲存。`,
+                        durationMs: 30_000,
+                        action: {
+                            label: '調整上限',
+                            navRequest: { kind: 'profile', tab: 'audio' },
+                        },
+                    }),
+                ).catch(() => undefined);
+            },
+            onStop: (reason) => {
+                void this.autoStop(reason, maxHours);
+            },
+        });
+        if (this.state.status === 'paused') recordingSessionSafetyService.pause();
+    }
+
+    private async autoStop(reason: RecordingSafetyStopReason, maxHours: number): Promise<void> {
+        if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
+        this.setState({ safetyPrompt: undefined, autoStopReason: reason });
+        await this.finishRecording(false);
+        const saved = this.state.stopPhase === 'done';
+        try {
+            const toast = await this.toast();
+            toast.show({
+                type: 'warning',
+                message: saved ? '已自動結束錄音並儲存' : '已自動結束錄音',
+                detail:
+                    reason === 'long_silence'
+                        ? '超過 30 分鐘沒有偵測到人聲，而且沒有回應是否繼續。'
+                        : `已達單次錄音上限 ${maxHours} 小時。可在設定的「音訊與字幕」調整。`,
+                // 使用者多半不在電腦前，留著等他回來看。
+                durationMs: 0,
+            });
+        } catch (err) {
+            console.warn('[recordingSession] auto-stop toast failed:', err);
+        }
     }
 
     private async finishRecording(exiting: boolean): Promise<void> {
@@ -545,6 +626,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             this.totalPausedMs += Date.now() - this.pauseStartedAtMs;
             this.pauseStartedAtMs = null;
         }
+
+        recordingSessionSafetyService.stop();
+        if (this.state.safetyPrompt) this.setState({ safetyPrompt: undefined });
 
         const lectureId = this.state.lectureId;
         const courseId = this.state.courseId;
@@ -1410,6 +1494,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // anything async; tests want sync state.
         this.cleanupListeners();
         this.stopElapsedTimer();
+        recordingSessionSafetyService.stop();
         this.startInProgress = null;
         this.recorder = null;
         this.micTrack = null;

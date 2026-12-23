@@ -51,6 +51,10 @@ export interface RecordingSessionState {
   elapsed: number;
   stopPhase?: StopPhase;
   sessionStartMs?: number;
+  /** 安全閥：靜音太久，正在詢問要不要結束。deadlineMs 到了沒回應就自動結束並儲存。 */
+  safetyPrompt?: { kind: 'long_silence'; deadlineMs: number };
+  /** 這次錄音若是被安全閥自動結束的，記下原因（靜音太久／達時數上限）。 */
+  autoStopReason?: 'hard_duration_cap' | 'long_silence';
   error?: string;
 }
 
