@@ -301,10 +301,6 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                 若選擇 Google，字幕文字會傳給 Google，即使未填 API 金鑰也會傳送。
             </p>
 
-            {/* v0.5.2 styling fix: the prior inline `background: 'white'`
-                + no explicit `color` produced white-on-white selected text
-                in the dark-themed wizard. Switch to a dark-native styled
-                select so the chosen option is actually visible. */}
             <div className="w-full max-w-md mx-auto mt-6 mb-4 flex flex-col gap-4 text-left">
                 <label className="block">
                     <span className="block text-sm font-medium mb-1.5">
@@ -313,7 +309,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                     <select
                         value={targetLang}
                         onChange={(e) => setTargetLang(e.target.value)}
-                        className="w-full px-3 py-2.5 rounded-lg border border-white/20 bg-slate-800 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                        className="setup-select"
                     >
                         <option value="zh-TW">繁體中文 (Traditional Chinese)</option>
                         <option value="zh-CN">簡體中文 (Simplified Chinese)</option>
@@ -495,7 +491,7 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
                         setConsentChecked(e.target.checked);
                         if (e.target.checked) setConsentError(null);
                     }}
-                    className="mt-1 h-4 w-4 rounded border-white/30 bg-slate-900 text-blue-500"
+                    className="setup-consent-checkbox"
                 />
                 <span className="text-sm">
                     我了解錄音前須取得必要的同意，並遵守相關規定。

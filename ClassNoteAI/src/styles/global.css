@@ -28,9 +28,14 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  /* 讓瀏覽器知道我們支援雙主題，autocomplete / form / scrollbar 配色
-     會自動跟 */
-  color-scheme: light dark;
+  /* 原生表單元件（核取方塊、下拉選單、捲軸）跟著 App 自己的主題走，
+     不跟系統：系統是深色、App 是淺色時，`light dark` 會讓核取方塊變成
+     看不出有沒有勾的黑色方塊。 */
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
 }
 
 body {

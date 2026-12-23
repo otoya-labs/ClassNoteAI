@@ -324,6 +324,34 @@
     accent-color: var(--h18-accent);
 }
 
+/* ─── Form controls (language select, consent checkbox) ─── */
+.setup-select {
+    width: 100%;
+    padding: 10px 12px;
+    font-size: 14px;
+    font-family: inherit;
+    color: var(--h18-text);
+    background: var(--h18-surface2);
+    border: 1px solid var(--h18-border);
+    border-radius: 8px;
+    cursor: pointer;
+    outline: none;
+    transition: border-color 160ms;
+}
+
+.setup-select:focus-visible {
+    border-color: var(--h18-accent);
+}
+
+.setup-consent-checkbox {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    margin-top: 3px;
+    accent-color: var(--h18-accent);
+    cursor: pointer;
+}
+
 /* ─── Error ─────────────────────────────────────────────── */
 .setup-error {
     display: flex;
