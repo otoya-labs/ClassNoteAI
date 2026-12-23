@@ -12,13 +12,18 @@ const SECRET_KEY = 'settings.default_user.translation.google_api_key';
 
 function installBackend(opts: { row?: string | null; vault?: Record<string, string>; failPut?: boolean } = {}) {
     const state = {
+        /** Make every `get_setting` from now on fail (database busy / locked). */
+        failGet: false,
         row: opts.row ?? null as string | null,
         vault: new Map(Object.entries(opts.vault ?? {})),
         failPut: opts.failPut ?? false,
     };
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         const a = (args ?? {}) as Record<string, unknown>;
-        if (cmd === 'get_setting') return a.key === 'app_settings' ? state.row : null;
+        if (cmd === 'get_setting') {
+            if (state.failGet) throw new Error('database is locked');
+            return a.key === 'app_settings' ? state.row : null;
+        }
         if (cmd === 'save_setting') {
             if (a.key === 'app_settings') state.row = a.value as string;
             return null;
@@ -83,6 +88,33 @@ describe('app settings · Google API key', () => {
         // Re-saving the same settings must not drop the only copy.
         await storageService.saveAppSettings(loaded!);
         expect(state.row).toContain(FAKE);
+    });
+
+    // Review round 2: the old row held the key with stray whitespace; the
+    // "same key as before?" check compared trimmed against untrimmed.
+    it('keeps an old key that was stored with surrounding whitespace when the credential store is unavailable', async () => {
+        const state = installBackend({ row: JSON.stringify(withKey(`  ${FAKE} `)), failPut: true });
+
+        const loaded = await storageService.getAppSettings();
+        await storageService.saveAppSettings({
+            ...loaded!,
+            translation: { ...loaded!.translation, provider: 'local' },
+        } as AppSettings);
+
+        expect(state.row).toContain(FAKE); // the only persisted copy survives
+        expect(JSON.parse(state.row!).translation.provider).toBe('local'); // and the edit is saved
+    });
+
+    // Review round 2: could not store the key AND could not read the old row
+    // → we cannot know whether the row holds the only copy → leave it alone.
+    it('does not rewrite the settings row when neither the credential store nor the old row can be read', async () => {
+        const original = JSON.stringify(withKey(FAKE));
+        const state = installBackend({ row: original, failPut: true });
+        const loaded = await storageService.getAppSettings();
+
+        state.failGet = true;
+        await expect(storageService.saveAppSettings(loaded!)).rejects.toThrow();
+        expect(state.row).toBe(original);
     });
 
     it('never writes a NEW key as plain text when the credential store is unavailable', async () => {
