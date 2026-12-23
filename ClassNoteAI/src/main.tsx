@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router-dom";
 import { AuthProvider } from "./contexts/AuthContext";
 import App from "./App";
 import { installConsoleRedaction } from "./services/loggerService";
+import { initKeyStore } from "./services/llm/keyStore";
 import "./styles/tokens.css";  // v0.7.0 H18 design tokens (CSS vars)
 import "./index.css";          // Tailwind + 舊 reset
 import "./styles/global.css";  // v0.7.0 H18 base 用 vars 覆寫 body/scrollbar
@@ -12,12 +13,17 @@ import "./styles/global.css";  // v0.7.0 H18 base 用 vars 覆寫 body/scrollbar
 // (avoid leaking API keys in screen recordings / pair programming).
 installConsoleRedaction();
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <BrowserRouter>
-      <AuthProvider>
-        <App />
-      </AuthProvider>
-    </BrowserRouter>
-  </React.StrictMode>,
-);
+// API keys / OAuth tokens live in the OS credential store; components
+// read them synchronously during render, so load them (and migrate legacy
+// plaintext entries) before the first paint. initKeyStore never rejects.
+void initKeyStore().finally(() => {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <BrowserRouter>
+        <AuthProvider>
+          <App />
+        </AuthProvider>
+      </BrowserRouter>
+    </React.StrictMode>,
+  );
+});

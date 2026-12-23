@@ -1,17 +1,19 @@
 /**
- * Quota-failure tests for keyStore — Phase 7 W14.
+ * Storage-failure tests for keyStore — Phase 7 W14, reworked for #167.
  *
- * Saving a provider API key in private-browsing / sandboxed contexts
- * raises SecurityError. Wrap setItem/removeItem so the provider config
- * dialog doesn't blow up; surface a single warning toast.
+ * Keys now go to the OS credential store instead of localStorage. A
+ * failing store (no keyring, access denied) must not blow up the provider
+ * config dialog, must not silently fall back to plaintext, and must tell
+ * the user once.
  *
- * `vi.resetModules` between tests so the per-store 5s toast throttle
- * doesn't bleed across cases.
+ * `vi.resetModules` between tests so the 5s toast throttle doesn't bleed
+ * across cases.
  */
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { setMockInvokeResult } from '../../../test/setup';
 
-describe('keyStore — quota safety (W14)', () => {
+describe('keyStore — storage failure safety (W14)', () => {
     let warnSpy: ReturnType<typeof vi.spyOn>;
 
     beforeEach(() => {
@@ -23,32 +25,37 @@ describe('keyStore — quota safety (W14)', () => {
         warnSpy.mockRestore();
     });
 
-    it('writes a key normally to localStorage', async () => {
+    it('stores and reads a key normally', async () => {
         const { keyStore } = await import('../keyStore');
         keyStore.set('openai', 'apiKey', 'sk-test-123');
         expect(keyStore.get('openai', 'apiKey')).toBe('sk-test-123');
         expect(keyStore.has('openai', 'apiKey')).toBe(true);
     });
 
-    it('does NOT throw when setItem hits QuotaExceededError', async () => {
-        const { keyStore } = await import('../keyStore');
-        const setSpy = vi
-            .spyOn(localStorage, 'setItem')
-            .mockImplementation(() => {
-                throw new DOMException('quota', 'QuotaExceededError');
-            });
+    it('does NOT throw when the credential store rejects the write', async () => {
+        setMockInvokeResult('secure_store_put', new Error('no keyring'));
+        const { keyStore, __flushKeyStoreWrites } = await import('../keyStore');
+        expect(() => keyStore.set('anthropic', 'apiKey', 'sk-ant-foo')).not.toThrow();
+        await expect(__flushKeyStoreWrites()).resolves.toBeUndefined();
+        // Usable for this session…
+        expect(keyStore.get('anthropic', 'apiKey')).toBe('sk-ant-foo');
+    });
+
+    it('never falls back to plaintext localStorage when the store fails', async () => {
+        setMockInvokeResult('secure_store_put', new Error('no keyring'));
+        const setSpy = vi.spyOn(localStorage, 'setItem');
+        const { keyStore, __flushKeyStoreWrites } = await import('../keyStore');
         try {
-            expect(() =>
-                keyStore.set('anthropic', 'apiKey', 'sk-ant-foo'),
-            ).not.toThrow();
+            keyStore.set('anthropic', 'apiKey', 'sk-ant-foo');
+            await __flushKeyStoreWrites();
+            expect(setSpy).not.toHaveBeenCalled();
         } finally {
             setSpy.mockRestore();
         }
     });
 
-    it('does NOT throw when removeItem hits SecurityError', async () => {
+    it('does NOT throw when deleting a legacy plaintext entry hits SecurityError', async () => {
         const { keyStore } = await import('../keyStore');
-        // Pre-populate so we have something to clear.
         keyStore.set('openai', 'apiKey', 'sk-x');
         const rmSpy = vi
             .spyOn(localStorage, 'removeItem')
@@ -57,28 +64,28 @@ describe('keyStore — quota safety (W14)', () => {
             });
         try {
             expect(() => keyStore.clear('openai', 'apiKey')).not.toThrow();
+            expect(keyStore.has('openai', 'apiKey')).toBe(false);
         } finally {
             rmSpy.mockRestore();
         }
     });
 
-    it('fires warning toast when setItem throws', async () => {
-        const { keyStore } = await import('../keyStore');
+    it('tells the user once when a key could not be saved', async () => {
+        setMockInvokeResult('secure_store_put', new Error('no keyring'));
+        const { keyStore, __flushKeyStoreWrites } = await import('../keyStore');
         const { toastService } = await import('../../toastService');
         const toastSpy = vi.spyOn(toastService, 'warning');
-
-        const setSpy = vi
-            .spyOn(localStorage, 'setItem')
-            .mockImplementation(() => {
-                throw new DOMException('quota', 'QuotaExceededError');
-            });
         try {
             keyStore.set('openai', 'apiKey', 'sk-toast');
+            keyStore.set('gemini', 'apiKey', 'sk-toast-2');
+            await __flushKeyStoreWrites();
             await vi.waitFor(() => {
-                expect(toastSpy).toHaveBeenCalled();
+                expect(toastSpy).toHaveBeenCalledTimes(1);
             });
+            const text = toastSpy.mock.calls[0].join(' ');
+            expect(text).toContain('只保留到關閉 App');
+            expect(text).not.toContain('sk-toast');
         } finally {
-            setSpy.mockRestore();
             toastSpy.mockRestore();
         }
     });

@@ -18,7 +18,7 @@ import LoginScreen from '../../components/LoginScreen';
 import { AuthProvider, useAuth } from '../AuthContext';
 import { authService } from '../../services/authService';
 import { recordingSessionService } from '../../services/recordingSessionService';
-import { keyStore } from '../../services/llm/keyStore';
+import { keyStore, secretStore } from '../../services/llm/keyStore';
 
 // Tiny consumer that captures the auth context so the test can call
 // logout() outside the React render cycle.
@@ -82,10 +82,18 @@ describe('AuthContext.logout · Phase 7 R-1', () => {
         await act(async () => { await auth.logout(); });
         expect(authService.getUser()).toBeNull();
         expect(keyStore.get('github-models', 'pat')).toBe('legacy');
-        expect(localStorage.getItem('llm.alex.lee.github-models.pat')).toBe('other');
-        expect(localStorage.getItem('llm.alex.github-models.pat')).toBeNull();
-        expect(localStorage.getItem('llm.alex.chatgpt-oauth.refreshToken')).toBeNull();
-        expect(localStorage.getItem('llm.alex.local-openai.connection')).toBe('my-local-model');
+        expect(secretStore.get('llm.alex.lee.github-models.pat')).toBe('other');
+        expect(secretStore.get('llm.alex.github-models.pat')).toBeNull();
+        expect(secretStore.get('llm.alex.chatgpt-oauth.refreshToken')).toBeNull();
+        expect(secretStore.get('llm.alex.local-openai.connection')).toBe('my-local-model');
+        // #167 — the logout sweep also removes them from the OS credential store.
+        const removed = vi.mocked(invoke).mock.calls
+            .filter(([cmd]) => cmd === 'secure_store_remove')
+            .flatMap(([, args]) => (args as { keys: string[] }).keys);
+        expect(removed.sort()).toEqual([
+            'llm.alex.chatgpt-oauth.refreshToken',
+            'llm.alex.github-models.pat',
+        ]);
     });
 
     it('preserves provider credentials when logging into an existing account', async () => {
