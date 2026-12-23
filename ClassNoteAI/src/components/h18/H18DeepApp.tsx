@@ -20,6 +20,7 @@ import H18TopBar from './H18TopBar';
 import H18Rail from './H18Rail';
 import { keymapService } from '../../services/keymapService';
 import { courseColor, courseShort } from './courseColor';
+import { defaultLectureTitle } from './lectureTitle';
 import { recordingSessionService } from '../../services/recordingSessionService';
 import type { RecordingSessionState } from '../../services/__contracts__/recordingSessionService.contract';
 import { confirmService } from '../../services/confirmService';
@@ -378,7 +379,7 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                 await storageService.saveLecture({
                     id,
                     course_id: courseId,
-                    title: '新課堂',
+                    title: defaultLectureTitle(existingList.length + 1, targetDate),
                     // S1.8 — scheduledDate threads through here. Inbox
                     // 「下一堂課」passes nextClass.date so the lecture is
                     // tagged with the Canvas-derived class meeting time;
@@ -960,3 +961,4 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
         </div>
     );
 }
+
