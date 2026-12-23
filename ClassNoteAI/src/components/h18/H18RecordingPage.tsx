@@ -461,9 +461,9 @@ export default function H18RecordingPage({
                 {isRunning && !!shared.state.audioGapSec && !differentLecture && (
                     <span
                         className={s.transportError}
-                        title="計時照時鐘走，錄音長度照實際收到的聲音算。兩者差太多，代表有一段聲音沒有錄進去，通常是電腦太忙。可以關掉其他吃資源的程式。"
+                        title="計時照時鐘走，錄音長度照實際收到的聲音算。兩者差太多，代表有一段聲音沒有錄進去。請讓這個視窗保持看得到，並關掉其他吃資源的程式。"
                     >
-                        ⚠ 約 {shared.state.audioGapSec} 秒的聲音沒有錄到 · 電腦可能太忙
+                        ⚠ 約 {shared.state.audioGapSec} 秒的聲音沒有錄到
                     </span>
                 )}
                 {session.stopPhase === 'transcribe' && (
