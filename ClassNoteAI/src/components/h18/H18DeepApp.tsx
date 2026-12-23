@@ -435,6 +435,10 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
                     setSelectedCourseId(target.courseId);
                     setActiveNav(`course:${target.courseId}`);
                     break;
+                case 'lecture':
+                    setSelectedCourseId(target.courseId);
+                    setActiveNav(`review:${target.courseId}:${target.lectureId}`);
+                    break;
                 case 'course-edit':
                     setSelectedCourseId(target.courseId);
                     setActiveNav(`course-edit:${target.courseId}`);

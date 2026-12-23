@@ -59,6 +59,8 @@ function defaultActionLabel(action?: ToastAction): string | null {
                 return '前往設定';
             case 'course':
                 return '查看課程';
+            case 'lecture':
+                return '開啟課堂';
             case 'course-edit':
                 return '編輯課程';
         }

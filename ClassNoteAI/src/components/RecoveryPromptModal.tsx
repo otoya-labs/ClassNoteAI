@@ -4,6 +4,7 @@ import {
     recordingRecoveryService,
     type RecoverableSession,
 } from '../services/recordingRecoveryService';
+import { toastService } from '../services/toastService';
 import s from './RecoveryPromptModal.module.css';
 
 /**
@@ -46,6 +47,23 @@ export default function RecoveryPromptModal({
             console.log(`[Recovery] Recovered ${session.lectureId} → ${path}`);
             setActionState(session.lectureId, { inFlight: false, done: true });
             onSessionResolved(session.lectureId);
+            // 還原完對話框就關了，使用者要知道還原到哪一堂、去哪裡聽。
+            window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
+            const seconds = Math.round(session.durationSeconds);
+            toastService.success(
+                '錄音已還原',
+                `「${session.lecture.title || '未命名課堂'}」的 ${
+                    seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+                }錄音可以回放了。`,
+                {
+                    label: '開啟課堂',
+                    navRequest: {
+                        kind: 'lecture',
+                        courseId: session.lecture.courseId,
+                        lectureId: session.lectureId,
+                    },
+                },
+            );
             if (sessions.length === 1) onAllResolved();
         } catch (err) {
             setActionState(session.lectureId, {
