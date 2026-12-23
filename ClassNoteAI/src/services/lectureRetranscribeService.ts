@@ -12,7 +12,15 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { AudioProcessor } from '../utils/audioProcessor';
-import { acquireAsr, asrOwner, asrOwnerDetail, releaseAsr } from './asrExclusive';
+import {
+    ASR_ENGINE_STUCK_MESSAGE,
+    acquireAsr,
+    asrOwner,
+    asrOwnerDetail,
+    isAsrEngineStuck,
+    markAsrEngineStuck,
+    releaseAsr,
+} from './asrExclusive';
 import { authService } from './authService';
 import { clearTranscriptIncomplete, isTranscriptMarkedIncomplete } from './transcriptRepairFlag';
 import { parseWavHeader, pcm16ToMonoFloat } from '../utils/wavFile';
@@ -23,6 +31,32 @@ import { translationPipeline } from './streaming/translationPipeline';
 import type { Subtitle } from '../types';
 
 const CHUNK_SECONDS = 10;
+/**
+ * 每個引擎呼叫的期限。正常情況：開辨識段幾秒內（第一次要載入模型）、10 秒的
+ * 聲音在很忙的電腦上也只要幾秒到十幾秒。超過這些就當引擎卡住，不再等。
+ */
+const ENGINE_START_TIMEOUT_MS = 120_000;
+const ENGINE_PUSH_TIMEOUT_MS = 120_000;
+const ENGINE_STOP_TIMEOUT_MS = 60_000;
+const FILE_CLOSE_TIMEOUT_MS = 5_000;
+
+/** 等一個引擎呼叫，最多等 ms；逾時就登記「引擎卡住」並丟出說明。 */
+async function boundedEngineCall<T>(call: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            call,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    markAsrEngineStuck(call);
+                    reject(new Error(ASR_ENGINE_STUCK_MESSAGE.replace('後再錄音', '後再試')));
+                }, ms);
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
 /** 字幕比錄音短超過這麼多，才提示可以補。句子間本來就有空檔，太小會誤報。 */
 export const TRANSCRIPT_GAP_NOTICE_SEC = 60;
 
@@ -87,6 +121,10 @@ export async function retranscribeLecture(
     lectureId: string,
     onProgress?: (progress: RetranscribeProgress) => void,
 ): Promise<RetranscribeResult> {
+    // 之前有呼叫卡在引擎裡還沒回來：再排一個進去也不會動，直接說明。
+    if (isAsrEngineStuck()) {
+        throw new Error(ASR_ENGINE_STUCK_MESSAGE.replace('後再錄音', '後再試'));
+    }
     // 鎖要在第一個 await 之前拿：連按兩次時第二次在這裡就被擋下。
     if (!acquireAsr('retranscribe', lectureId)) {
         throw new Error(
@@ -154,7 +192,7 @@ export async function retranscribeLecture(
             }
         });
 
-        await asrPipeline.start();
+        await boundedEngineCall(asrPipeline.start(), ENGINE_START_TIMEOUT_MS);
         started = true;
 
         const processor = new AudioProcessor(16000);
@@ -173,14 +211,17 @@ export async function retranscribeLecture(
             if (got < frameBytes) break;
             offset += got;
             const mono = pcm16ToMonoFloat(bytes.subarray(0, got - (got % frameBytes)), format.channels);
-            await asrPipeline.pushAudio(processor.convertToWhisperFormat(mono, format.sampleRate, 1));
+            await boundedEngineCall(
+                asrPipeline.pushAudio(processor.convertToWhisperFormat(mono, format.sampleRate, 1)),
+                ENGINE_PUSH_TIMEOUT_MS,
+            );
             onProgress?.({
                 fraction: Math.min(1, (offset - format.dataOffset) / format.dataBytes),
                 segments: rows.length,
             });
         }
 
-        await asrPipeline.stop();
+        await boundedEngineCall(asrPipeline.stop(), ENGINE_STOP_TIMEOUT_MS);
         started = false;
         // 翻譯是加分項：等一下讓最後幾句的譯文回來，等不到也不擋。
         await Promise.race([
@@ -200,15 +241,23 @@ export async function retranscribeLecture(
         onProgress?.({ fraction: 1, segments: rows.length });
         return { segmentCount: rows.length, durationSec };
     } finally {
-        if (started) {
-            try {
-                await asrPipeline.stop();
-            } catch {
-                /* 已經在收尾 */
+        // 清理的每一步都有期限，而且不管清理成不成功，鎖一定放：清理卡住
+        // 不能變成「之後都不能錄音」。引擎若真的卡住，boundedEngineCall 已經
+        // 登記過，開始錄音時會明講要重開 App，不會和還活著的舊辨識段混在一起。
+        try {
+            unsubscribe?.();
+            // 引擎已經卡住時不再排一個收尾進去（只會排在卡住的那個後面一起等）。
+            if (started && !isAsrEngineStuck()) {
+                await boundedEngineCall(asrPipeline.stop(), ENGINE_STOP_TIMEOUT_MS).catch(() => undefined);
             }
+            if (file) {
+                await Promise.race([
+                    file.close().catch(() => undefined),
+                    new Promise<void>((resolve) => setTimeout(resolve, FILE_CLOSE_TIMEOUT_MS)),
+                ]);
+            }
+        } finally {
+            releaseAsr('retranscribe');
         }
-        unsubscribe?.();
-        await file?.close().catch(() => undefined);
-        releaseAsr('retranscribe');
     }
 }
