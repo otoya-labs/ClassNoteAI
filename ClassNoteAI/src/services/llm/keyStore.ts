@@ -15,7 +15,10 @@
  * The credential store is not contacted at all until there is something
  * in it: a user who never saved a key starts the app with zero keychain
  * calls (so no OS prompt can appear). A non-secret marker in
- * localStorage records that the store is in use.
+ * localStorage records that the store is in use. Launch relies on that
+ * marker to decide whether to read the store, so it is written (and read
+ * back) BEFORE anything goes into the store: if the marker cannot be
+ * persisted, nothing is stored and no plaintext source is deleted.
  *
  * Older builds kept the same entries in localStorage as plain text.
  * `initKeyStore()` moves them over on first launch — see
@@ -66,13 +69,91 @@ function storeInUse(): boolean {
     }
 }
 
-function setStoreInUse(inUse: boolean): void {
+/**
+ * Persist the marker and confirm it stuck. The next launch reads the
+ * credential store only when it finds this marker (or legacy plaintext),
+ * so a secret must never go into the store — and a plaintext source must
+ * never be deleted — unless this returned true.
+ */
+function markStoreInUse(): boolean {
     try {
-        if (inUse) localStorage.setItem(IN_USE_MARKER, '1');
-        else localStorage.removeItem(IN_USE_MARKER);
+        localStorage.setItem(IN_USE_MARKER, '1');
     } catch {
-        /* marker is an optimisation only */
+        return false;
     }
+    return storeInUse();
+}
+
+/**
+ * The store is known to be empty: skip it next launch. Failing to remove
+ * the marker only costs one needless (empty) read.
+ */
+function clearStoreInUse(): void {
+    try {
+        localStorage.removeItem(IN_USE_MARKER);
+    } catch {
+        /* harmless — see above */
+    }
+}
+
+class MarkerNotPersisted extends Error {
+    constructor() {
+        super('could not record that the credential store is in use (localStorage write failed)');
+    }
+}
+
+/* ─── logout sweeps that could not be completed yet ─────────────── */
+
+/**
+ * Users who logged out while we did not know what the credential store
+ * holds for them (background load pending, or store not answering).
+ * Their credentials are removed as soon as the store can be read — this
+ * launch or a later one — and are never put into the cache meanwhile.
+ * Holds user ids only, no secrets.
+ */
+const PENDING_SWEEPS_KEY = 'classnote-credential-store-pending-logout';
+const pendingSweeps = new Set<string>();
+
+function loadPendingSweeps(): void {
+    try {
+        const raw = localStorage.getItem(PENDING_SWEEPS_KEY);
+        const ids: unknown = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(ids)) {
+            for (const id of ids) if (typeof id === 'string') pendingSweeps.add(id);
+        }
+    } catch {
+        /* unreadable → nothing recorded */
+    }
+}
+
+function savePendingSweeps(): void {
+    try {
+        if (pendingSweeps.size === 0) localStorage.removeItem(PENDING_SWEEPS_KEY);
+        else localStorage.setItem(PENDING_SWEEPS_KEY, JSON.stringify([...pendingSweeps]));
+    } catch {
+        /* still honoured for this session from memory */
+    }
+}
+
+/**
+ * Is `key` a credential that a logout of `userId` must remove?
+ * Usernames can contain dots: only `provider.field` may follow the user's
+ * prefix, so signing out "alex" does not touch "alex.lee". The local
+ * connection and Azure endpoint are preferences, not tokens.
+ */
+function isUserCredentialKey(userId: string, key: string): boolean {
+    const userPrefix = `${PREFIX}${userId}.`;
+    if (!key.startsWith(userPrefix)) return false;
+    const suffix = key.slice(userPrefix.length);
+    return suffix !== 'local-openai.connection' && suffix !== 'azure.endpoint'
+        && /^[^.]+\.[^.]+$/.test(suffix);
+}
+
+function isPendingSweepKey(key: string): boolean {
+    for (const userId of pendingSweeps) {
+        if (isUserCredentialKey(userId, key)) return true;
+    }
+    return false;
 }
 
 function announceKeysChanged(): void {
@@ -222,9 +303,11 @@ async function persistPut(k: string, value: string): Promise<boolean> {
     let stored = false;
     await enqueue(
         async () => {
+            // Marker first: without it the next launch would not look in
+            // the store, so the key would be saved yet appear lost.
+            if (!markStoreInUse()) throw new MarkerNotPersisted();
             await invoke('secure_store_put', { entries: { [k]: value } });
             stored = true;
-            setStoreInUse(true);
             if (status === 'idle') status = 'secure';
             if (cache.get(k) === value) unsaved.delete(k);
             // Safely stored — a leftover plaintext copy is now redundant.
@@ -235,9 +318,14 @@ async function persistPut(k: string, value: string): Promise<boolean> {
     return stored;
 }
 
-function persistRemove(keys: string[]): Promise<void> {
-    return enqueue(
-        () => invoke('secure_store_remove', { keys }),
+/** Resolves true once the keys are confirmed gone from the credential store. */
+async function persistRemove(keys: string[]): Promise<boolean> {
+    let removed = false;
+    await enqueue(
+        async () => {
+            await invoke('secure_store_remove', { keys });
+            removed = true;
+        },
         () => {
             toast(
                 'warning',
@@ -246,6 +334,7 @@ function persistRemove(keys: string[]): Promise<void> {
             );
         },
     );
+    return removed;
 }
 
 /* ─── low-level API (full storage key) ──────────────────────────── */
@@ -316,10 +405,12 @@ export interface KeyStoreInitResult {
  *
  * Ordering is what makes this loss-free:
  *   1. read every legacy value (localStorage untouched);
- *   2. one `secure_store_put` — the Rust side writes, reads back and
+ *   2. persist the in-use marker (the next launch needs it to find the
+ *      keys once the plaintext is gone) — abort if that fails;
+ *   3. one `secure_store_put` — the Rust side writes, reads back and
  *      compares before returning Ok;
- *   3. only then delete the plaintext copies.
- * A failure or crash before step 3 leaves localStorage intact and the
+ *   4. only then delete the plaintext copies.
+ * A failure or crash before step 4 leaves localStorage intact and the
  * next launch simply runs the migration again (re-putting identical
  * values is a no-op).
  */
@@ -335,8 +426,8 @@ async function migrateLegacy(): Promise<number> {
 
     // A legacy value is the most recent thing an old build wrote (this
     // build never leaves one behind), so it wins over the vault copy.
+    if (!markStoreInUse()) throw new MarkerNotPersisted();
     await invoke('secure_store_put', { entries });
-    setStoreInUse(true);
     for (const k of keys) {
         if (!cache.has(k)) cache.set(k, entries[k]);
         legacyRemove(k);
@@ -344,21 +435,45 @@ async function migrateLegacy(): Promise<number> {
     return keys.length;
 }
 
-function adoptVault(vault: Record<string, string> | null | undefined): void {
+/**
+ * Put what the store holds into the cache. Returns the keys that must be
+ * deleted from the store instead: credentials of users who logged out
+ * before we could see them.
+ */
+function adoptVault(vault: Record<string, string> | null | undefined): string[] {
+    const swept: string[] = [];
     for (const [k, v] of Object.entries(vault ?? {})) {
+        if (typeof v !== 'string') continue;
         // Keys set or cleared while the load was in flight win.
-        if (typeof v === 'string' && !cache.has(k) && !cleared.has(k)) cache.set(k, v);
+        if (cache.has(k)) continue;
+        if (isPendingSweepKey(k)) {
+            swept.push(k);
+            continue;
+        }
+        if (!cleared.has(k)) cache.set(k, v);
     }
+    return swept;
+}
+
+/** Finish logouts recorded while the store's content was unknown. */
+async function completePendingSweeps(swept: string[]): Promise<void> {
+    if (pendingSweeps.size === 0) return;
+    // Keep the record if the delete failed — the next launch retries.
+    if (swept.length > 0 && !(await persistRemove(swept))) return;
+    pendingSweeps.clear();
+    savePendingSweeps();
 }
 
 async function loadAndMigrate(load: Promise<Record<string, string> | null>): Promise<number> {
     const vault = await load;
-    adoptVault(vault);
+    const swept = adoptVault(vault);
+    await completePendingSweeps(swept);
     const migrated = await migrateLegacy();
     status = 'secure';
     // An empty vault needs no visit next launch.
-    if (migrated === 0 && Object.keys(vault ?? {}).length === 0 && unsaved.size === 0) {
-        setStoreInUse(false);
+    const remaining = Object.keys(vault ?? {}).length - swept.length;
+    if (migrated === 0 && remaining === 0 && unsaved.size === 0 && pendingSweeps.size === 0) {
+        clearStoreInUse();
     }
     announceKeysChanged();
     return migrated;
@@ -392,6 +507,10 @@ async function refreshFromVault(): Promise<void> {
         }
         for (const [k, v] of Object.entries(vault)) {
             if (typeof v !== 'string' || unsaved.has(k)) continue;
+            if (isPendingSweepKey(k)) {
+                cache.delete(k);
+                continue;
+            }
             cleared.delete(k);
             cache.set(k, v);
         }
@@ -438,9 +557,17 @@ async function runInit(): Promise<KeyStoreInitResult> {
     // Listening for other windows' changes does not touch the store.
     void watchOtherWindows();
 
+    loadPendingSweeps();
     const hadLegacy = listLegacyKeys().length > 0;
     if (!hadLegacy && !storeInUse()) {
+        // No marker ⇒ nothing was ever put in the store (the marker is
+        // written and verified before every write), so there is nothing
+        // to read and nothing left for a recorded logout to remove.
         status = 'idle';
+        if (pendingSweeps.size > 0) {
+            pendingSweeps.clear();
+            savePendingSweeps();
+        }
         return { status, migrated: 0 };
     }
 
@@ -497,29 +624,29 @@ function announceMigrated(): void {
  */
 export async function clearAll(): Promise<void> {
     const userId = authService.getUserIdSegment();
-    const userPrefix = `${PREFIX}${userId}.`;
-    // Usernames can contain dots. Only provider.field follows this user's
-    // prefix, so signing out "alex" must not wipe "alex.lee" as well.
-    const belongsToUser = (key: string) => {
-        if (!key.startsWith(userPrefix)) return false;
-        const suffix = key.slice(userPrefix.length);
-        // The local connection and Azure endpoint are preferences, not tokens.
-        return suffix !== 'local-openai.connection' && suffix !== 'azure.endpoint'
-            && /^[^.]+\.[^.]+$/.test(suffix);
-    };
+
+    // We may not know yet what the store holds for this user (background
+    // load still running, or the store is not answering). Record the
+    // logout so those keys are deleted — not handed back to the cache —
+    // the moment the store can be read, even if that is a later launch.
+    if (status === 'pending' || status === 'unavailable') {
+        pendingSweeps.add(userId);
+        savePendingSweeps();
+    }
 
     const targets = new Set<string>();
     for (const k of cache.keys()) {
-        if (belongsToUser(k)) targets.add(k);
+        if (isUserCredentialKey(userId, k)) targets.add(k);
     }
     // Plaintext copies that were never migrated (credential store unavailable).
     for (const k of listLegacyKeys()) {
-        if (belongsToUser(k)) targets.add(k);
+        if (isUserCredentialKey(userId, k)) targets.add(k);
     }
     if (targets.size === 0) return;
 
     for (const k of targets) {
         cache.delete(k);
+        unsaved.delete(k);
         legacyRemove(k);
         cleared.add(k);
     }
@@ -532,6 +659,7 @@ function resetForTests(): void {
     cache.clear();
     cleared.clear();
     unsaved.clear();
+    pendingSweeps.clear();
     status = 'pending';
     initPromise = null;
     writeChain = Promise.resolve();
