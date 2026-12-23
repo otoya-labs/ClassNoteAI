@@ -13,8 +13,9 @@
  * onSubmit signature 跟 legacy 完全一樣，方便 H18DeepApp 直接接。
  */
 
-import { useEffect, useState } from 'react';
-import { selectPDFFile } from '../../services/fileService';
+import { useEffect, useState, useRef } from 'react';
+import { selectPDFFile, readDroppedPDF } from '../../services/fileService';
+import { useTauriFileDrop } from '../../hooks/useTauriFileDrop';
 import { toastService } from '../../services/toastService';
 import type { AgentResult } from '../../services/courseUrlAgent';
 import CourseUrlAgentPanel from './CourseUrlAgentPanel';
@@ -89,6 +90,17 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
         setBusy(false);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isOpen]);
+
+    const dropRef = useRef<HTMLButtonElement>(null);
+    const { isDragging } = useTauriFileDrop({
+        zoneRef: dropRef,
+        enabled: isOpen && src === 'file' && !busy,
+        onDrop: (paths) => {
+            void readDroppedPDF(paths)
+                .then(setPdfFile)
+                .catch((err: Error) => toastService.error('無法讀取課綱', err.message));
+        },
+    });
 
     if (!isOpen) return null;
 
@@ -201,15 +213,16 @@ export default function AddCourseDialog({ isOpen, onClose, onSubmit, prefill }: 
                         {src === 'file' && (
                             <>
                                 <button
+                                    ref={dropRef}
                                     type="button"
-                                    className={s.fileDrop}
+                                    className={`${s.fileDrop} ${isDragging ? s.fileDropActive : ''}`}
                                     onClick={handlePickFile}
                                 >
                                     <div className={s.fileDropIcon}>⎘</div>
                                     <div className={s.fileDropTitle}>
-                                        {pdfFile ? '已選檔案 — 點擊更換' : '點擊選擇檔案'}
+                                        {isDragging ? '放開以匯入 PDF' : pdfFile ? '已選檔案 — 點擊更換' : '點擊選擇檔案'}
                                     </div>
-                                    <div className={s.fileDropHint}>PDF · 最多 50 MB</div>
+                                    <div className={s.fileDropHint}>或拖放 PDF 到這裡 · 最多 50 MB</div>
                                 </button>
                                 {pdfFile && (
                                     <div className={s.fileSelectedRow}>

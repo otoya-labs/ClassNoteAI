@@ -35,6 +35,23 @@ export async function selectPDFFile(): Promise<{ path: string; data: ArrayBuffer
 }
 
 /**
+ * Read the first PDF among natively dropped paths. Tauri adds dropped files to
+ * the plugin-fs scope, the same way the native picker does (read_binary_file
+ * is restricted to app data, so it cannot be used here).
+ */
+export async function readDroppedPDF(paths: string[]): Promise<{ path: string; data: ArrayBuffer }> {
+  const path = paths.find((p) => p.toLowerCase().endsWith(".pdf"));
+  if (!path) throw new Error("只支援 PDF 檔案。");
+  try {
+    const bytes = await readFile(path);
+    return { path, data: bytes.buffer };
+  } catch (error) {
+    console.error("拖放的檔案讀取失敗:", error);
+    throw new Error("無法讀取 PDF，請重新選擇檔案。");
+  }
+}
+
+/**
  * Pick a media file to import into the current lecture. We only need
  * the path -- import_video_for_lecture on the Rust side copies the
  * bytes itself. Keeping the large file off the JS heap matters for

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type { UnlistenFn } from '@tauri-apps/api/event';
+import { getPlatform } from '../utils/platform';
 
 /**
  * v0.6.0 — Tauri-native drag-drop hook.
@@ -55,15 +56,17 @@ export function useTauriFileDrop({ zoneRef, onDrop, enabled = true }: Options) {
         let unlisten: UnlistenFn | undefined;
         let cancelled = false;
 
-        const isPointInsideZone = (physicalX: number, physicalY: number): boolean => {
+        const isPointInsideZone = (x: number, y: number): boolean => {
             const el = zoneRefRef.current.current;
             if (!el) return false;
-            // Convert Tauri's physical position → CSS pixels. devicePixelRatio
-            // can change at runtime (user moves window between monitors), so
-            // read it fresh each event.
-            const dpr = window.devicePixelRatio || 1;
-            const cssX = physicalX / dpr;
-            const cssY = physicalY / dpr;
+            // Convert the reported position → CSS pixels. Windows reports
+            // physical pixels; macOS (wry `draggingLocation`) already reports
+            // points despite the `PhysicalPosition` type, so dividing there
+            // misses every zone on a Retina display. devicePixelRatio can
+            // change at runtime, so read it fresh each event.
+            const dpr = getPlatform() === 'macos' ? 1 : window.devicePixelRatio || 1;
+            const cssX = x / dpr;
+            const cssY = y / dpr;
             const rect = el.getBoundingClientRect();
             if (cssX < rect.left || cssX > rect.right) return false;
             if (cssY < rect.top || cssY > rect.bottom) return false;
