@@ -935,7 +935,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
         this.setState({ status: 'stopped', stopPhase: 'done' });
         this.dispatch('stop');
-        if (!exiting) await this.emitFinalStopToast(segmentSaved);
+        // 關閉 App 時平常不跳通知；但字幕沒轉完一定要講，不然視窗一關就沒人知道。
+        if (!exiting || this.untranscribedSec > 0) await this.emitFinalStopToast(segmentSaved);
     }
 
     /**
@@ -1635,8 +1636,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (status === 'stopped') return stopPhase !== 'failed';
         if (status === 'stopping') return false;
         await this.finishRecording(true);
+        // 錄音存好但最後一段沒有字幕：不算「完整存好」，讓視窗留著給使用者看通知。
+        // 再按一次關閉時狀態已是 stopped，會直接關。
         return this.state.lectureId === lectureId &&
-            this.state.status === 'stopped' && this.state.stopPhase === 'done';
+            this.state.status === 'stopped' && this.state.stopPhase === 'done' &&
+            this.untranscribedSec === 0;
     }
 
     // ─── Internals ──────────────────────────────────────────────────────

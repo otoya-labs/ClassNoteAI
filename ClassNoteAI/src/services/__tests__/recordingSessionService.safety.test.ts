@@ -345,6 +345,35 @@ describe('結束時字幕還有積壓', () => {
     });
 });
 
+describe('關閉 App 時字幕還沒轉完', () => {
+    it('引擎卡死放棄等待：不回報「完整存好」，並留下說明（視窗不會悄悄關掉）', async () => {
+        await recordingSessionService.start('c', 'l');
+        backlog.sec = 120;
+        const { transcriptionService } = await import('../transcriptionService');
+        vi.mocked(transcriptionService.stop).mockImplementationOnce(
+            () => new Promise<void>(() => undefined),
+        );
+
+        const closing = recordingSessionService.mustFinalizeSync();
+        await vi.advanceTimersByTimeAsync(31_000);
+        await untilStopped();
+
+        expect(await closing).toBe(false);
+        // 錄音本身有存好。
+        expect(storageState.savedLectures[0]?.status).toBe('completed');
+        const notice = toastShown.find((t) => t.message === '錄音已完整儲存，最後一段還沒有字幕');
+        expect(notice?.detail).toContain('2 分 0 秒');
+    });
+
+    it('字幕都轉完：照常回報存好，可以關', async () => {
+        await recordingSessionService.start('c', 'l');
+        const closing = recordingSessionService.mustFinalizeSync();
+        await untilStopped();
+        expect(await closing).toBe(true);
+        expect(toastShown).toHaveLength(0);
+    });
+});
+
 describe('聲音沒錄到的提示', () => {
     it('錄到的聲音跟得上計時就不提示；少了 15 秒以上才提示', async () => {
         await recordingSessionService.start('c', 'l');
