@@ -16,6 +16,7 @@
 
 import { fetch } from '@tauri-apps/plugin-http';
 import { extractSyllabus, type SyllabusInfo } from './llm';
+import { htmlHasPasswordInput, htmlLinks, htmlTitle, htmlToText, resolveHttpUrl } from '../utils/safeHtml';
 
 /* ════════════════════ types ════════════════════ */
 
@@ -338,8 +339,7 @@ function detectLoginWall(page: FetchedPage): { blocked: boolean; reason: string 
         return { blocked: true, reason: '網址被導向登入頁。' };
     }
 
-    const titleMatch = page.html.match(/<title>([\s\S]*?)<\/title>/i);
-    const title = (titleMatch?.[1] || '').trim();
+    const title = htmlTitle(page.html);
     if (/login|sign\s?in|登入|登錄|登录|authentication/i.test(title)) {
         return {
             blocked: true,
@@ -348,8 +348,7 @@ function detectLoginWall(page: FetchedPage): { blocked: boolean; reason: string 
     }
 
     const stripped = stripToText(page.html);
-    const hasPasswordInput =
-        /<input[^>]*type\s*=\s*["']?password/i.test(page.html);
+    const hasPasswordInput = htmlHasPasswordInput(page.html);
     if (hasPasswordInput && stripped.length < 5000) {
         return { blocked: true, reason: '頁面包含密碼輸入框，疑為登入牆。' };
     }
@@ -392,54 +391,45 @@ function decodeEntities(s: string): string {
 
 /**
  * Strip aggressively for login-wall detection: full text, no structure.
+ *
+ * Text comes out of a real HTML parser (utils/safeHtml `htmlToText`),
+ * not tag-stripping regexes — those let `</script >`, spliced
+ * `<scr<script>ipt` and unterminated tags through (issue #167).
  */
 function stripToText(html: string): string {
-    return html
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
-        .replace(/<[^>]+>/g, ' ')
+    return htmlToText(html, { tagSeparator: ' ' })
         .replace(/\s+/g, ' ')
         .trim();
 }
+
+/** Page chrome that is never syllabus content. */
+const CHROME_TAGS = ['nav', 'footer', 'header', 'aside'];
+
+/** Block elements whose end is a line break in the extracted text. */
+const BLOCK_BREAKS: Record<string, string> = Object.fromEntries(
+    ['br', 'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'div', 'section', 'article', 'ul', 'ol']
+        .map((tag) => [tag, '\n']),
+);
 
 /**
  * Structured strip for AI input: preserves paragraph / line breaks for
  * readability, drops chrome (nav/footer/etc.).
  */
 function extractText(html: string): { title: string; text: string } {
-    let s = html;
-    // 1. Strip HTML comments first (otherwise `-->` leaks into text)
-    s = s.replace(/<!--[\s\S]*?-->/g, '');
-    // 2. Pull title before stripping head
-    const titleMatch = s.match(/<title>([\s\S]*?)<\/title>/i);
-    const title = decodeEntities((titleMatch?.[1] || '').replace(/\s+/g, ' ').trim());
-    // 3. Drop chrome
+    const title = htmlTitle(html);
+    // Parser-based: comments, script/style/noscript/head and their content
+    // are dropped; entities are decoded by the parser itself.
+    let s = htmlToText(html, {
+        dropTags: CHROME_TAGS,
+        breakAfter: BLOCK_BREAKS,
+        tagSeparator: ' ',
+    });
+    // Collapse whitespace (tabs/spaces only; newlines preserved for blocks)
     s = s
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
-        .replace(/<head[\s\S]*?<\/head>/gi, '')
-        .replace(/<nav[\s\S]*?<\/nav>/gi, '')
-        .replace(/<footer[\s\S]*?<\/footer>/gi, '')
-        .replace(/<header[\s\S]*?<\/header>/gi, '')
-        .replace(/<aside[\s\S]*?<\/aside>/gi, '');
-    // 4. Preserve structure: replace block-end tags with newline before stripping all tags
-    s = s
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/(p|li|h[1-6]|tr|div|section|article|ul|ol)>/gi, '\n');
-    // 5. Drop all remaining tags
-    s = s.replace(/<[^>]+>/g, ' ');
-    // 6. Decode entities
-    s = decodeEntities(s);
-    // 7. Collapse whitespace (tabs/spaces only; newlines preserved for blocks)
-    s = s
-        .replace(/[ \t]+/g, ' ')
+        .replace(/[ \t\u00a0]+/g, ' ')
         .replace(/[ \t]*\n[ \t]*/g, '\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
-    // 8. Cap
     if (s.length > PER_PAGE_TEXT_CAP) {
         s = s.slice(0, PER_PAGE_TEXT_CAP) + '\n\n…[truncated]';
     }
@@ -466,25 +456,14 @@ function discoverCandidates(rootHtml: string, rootUrl: string): Candidate[] {
         return [];
     }
 
-    const re = /<a\s+[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     const seen = new Map<string, Candidate>();
-    let m;
-    while ((m = re.exec(rootHtml))) {
-        const rawHref = m[1];
-        if (
-            rawHref.startsWith('#') ||
-            rawHref.startsWith('mailto:') ||
-            rawHref.startsWith('tel:') ||
-            rawHref.startsWith('javascript:')
-        ) {
-            continue;
-        }
-        let abs: URL;
-        try {
-            abs = new URL(rawHref, rootUrl);
-        } catch {
-            continue;
-        }
+    for (const link of htmlLinks(rootHtml)) {
+        const rawHref = link.href.trim();
+        if (!rawHref || rawHref.startsWith('#')) continue;
+        // http(s) allowlist — rejects javascript: / data: / vbscript: /
+        // mailto: / tel: … in any casing or whitespace disguise.
+        const abs = resolveHttpUrl(rawHref, rootUrl);
+        if (!abs) continue;
         if (abs.origin !== baseOrigin) continue;
         // Only same-or-deeper path (don't crawl up to other parts of site)
         const absPathLower = abs.pathname.toLowerCase();
@@ -492,12 +471,7 @@ function discoverCandidates(rootHtml: string, rootUrl: string): Candidate[] {
         const finalHref = abs.href.replace(/#.*$/, '');
         if (finalHref === rootUrl || finalHref === rootUrl + '/') continue;
 
-        const text = decodeEntities(
-            m[2]
-                .replace(/<[^>]+>/g, '')
-                .replace(/\s+/g, ' ')
-                .trim(),
-        );
+        const text = link.text;
         if (!text) continue;
 
         const lower = (text + ' ' + finalHref).toLowerCase();
