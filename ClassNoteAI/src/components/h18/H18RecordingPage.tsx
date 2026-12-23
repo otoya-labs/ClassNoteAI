@@ -380,6 +380,7 @@ export default function H18RecordingPage({
 
                 {/* idle 狀態 = 明確紅色 ● 開始錄音；其他狀態走 pause/resume/finished */}
                 <button
+                    data-agent-id={session.status === 'idle' ? 'recording.start' : undefined}
                     type="button"
                     onClick={isRunning ? handlePauseResume : handleStart}
                     disabled={otherBusy || starting || (session.status === 'idle' && (importing || lecture?.id !== lectureId))

@@ -8,6 +8,7 @@
  * Replaces the pre-v0.5.0 taskService + ClassNoteServer round-trip.
  */
 
+import { HttpError } from '../httpClient';
 import { resolveActiveProvider } from './registry';
 import { readPreferredProviderId } from './providerState';
 import type { LLMMessage } from './types';
@@ -203,6 +204,8 @@ export function classifyMapSectionError(err: unknown): 'abort' | 'transient' | '
   if (err instanceof Error && err.name === 'AbortError') return 'abort';
 
   const msg = err instanceof Error ? err.message : String(err ?? '');
+
+  if (err instanceof HttpError) return 'transient';
 
   // Per-section timeout we raise ourselves wears the 'TimeoutError'
   // hat. Treat it as transient.

@@ -153,7 +153,8 @@
     font-family: inherit;
 }
 
-.fileDrop:hover {
+.fileDrop:hover,
+.fileDropActive {
     border-color: var(--h18-accent);
 }
 

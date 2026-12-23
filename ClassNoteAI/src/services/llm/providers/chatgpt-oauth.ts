@@ -14,7 +14,7 @@
  *   - https://github.com/numman-ali/opencode-openai-codex-auth (reverse-engineered plugin)
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from '../../httpClient';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { keyStore } from '../keyStore';
@@ -224,7 +224,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
     if (!token) return CURATED_MODELS;
     try {
       const url = `${MODELS_ENDPOINT}?client_version=${encodeURIComponent(CLIENT_VERSION)}`;
-      const res = await fetch(url, {
+      const res = await httpFetch(url, {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
@@ -272,7 +272,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
     const token = await this.freshAccessToken();
     const body = this.buildResponsesBody(request, true);
 
-    const res = await fetch(RESPONSES_ENDPOINT, {
+    const res = await httpFetch(RESPONSES_ENDPOINT, {
       method: 'POST',
       headers: {
         ...this.authHeaders(token),
@@ -387,7 +387,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
       client_id: OAUTH_CLIENT_ID,
       code_verifier: verifier,
     });
-    const res = await fetch(OAUTH_TOKEN, {
+    const res = await httpFetch(OAUTH_TOKEN, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -417,7 +417,7 @@ export class ChatGPTOAuthProvider implements LLMProvider {
       refresh_token: refreshToken,
       client_id: OAUTH_CLIENT_ID,
     });
-    const res = await fetch(OAUTH_TOKEN, {
+    const res = await httpFetch(OAUTH_TOKEN, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

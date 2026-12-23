@@ -14,7 +14,7 @@
  * 進度透過 async generator yield 出去；UI 即時 render 每一步。
  */
 
-import { fetch } from '@tauri-apps/plugin-http';
+import { httpFetch } from './httpClient';
 import { extractSyllabus, type SyllabusInfo } from './llm';
 
 /* ════════════════════ types ════════════════════ */
@@ -263,7 +263,7 @@ async function fetchPage(url: string, signal?: AbortSignal): Promise<FetchedPage
         signal.addEventListener('abort', () => controller.abort(), { once: true });
     }
     try {
-        res = await fetch(url, {
+        res = await httpFetch(url, {
             method: 'GET',
             headers: {
                 'User-Agent': 'Mozilla/5.0 ClassNote-Agent/0.7',
