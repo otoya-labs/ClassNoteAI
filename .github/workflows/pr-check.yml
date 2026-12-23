@@ -108,8 +108,9 @@ jobs:
           restore-keys: |
             pr-check-vite-macos-
 
+      # --coverage enforces the floor in vitest.config.ts.
       - name: Frontend tests
-        run: npx vitest run
+        run: npx vitest run --coverage
 
       # Build smoke: catches PostCSS / Tailwind / vite-plugin
       # regressions that tsc + vitest can't see (e.g. the alpha.10
@@ -239,8 +240,9 @@ jobs:
           restore-keys: |
             pr-check-vite-windows-
 
+      # --coverage enforces the floor in vitest.config.ts.
       - name: Frontend tests
-        run: npx vitest run
+        run: npx vitest run --coverage
 
       # `build` is `tsc && vite build`, so this also covers type-check
       # (separate `tsc --noEmit` would just duplicate the compile).
