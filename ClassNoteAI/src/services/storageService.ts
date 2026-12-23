@@ -776,10 +776,20 @@ class StorageService {
    * 保存應用設置（將整個設置對象序列化保存）
    */
   async saveAppSettings(settings: AppSettings): Promise<void> {
+    await this.writeAppSettings(settings);
+  }
+
+  /**
+   * `saveAppSettings`, plus whether the Google API key in `settings` is
+   * persisted (credential store, or the plaintext copy an older build
+   * left in the row). `false` = it only lasts until the app closes.
+   */
+  private async writeAppSettings(settings: AppSettings): Promise<{ keyPersisted: boolean }> {
     const normalized = normalizeAppSettings(settings);
     const { stripped, secret } = splitSettingsSecrets(normalized);
     const secretKey = googleApiKeyStorageKey();
     let keepPlaintext = false;
+    let keyPersisted = true;
     if (secret) {
       const stored = await secretStore.setDurably(secretKey, secret);
       if (!stored) {
@@ -795,11 +805,13 @@ class StorageService {
           throw new Error('無法儲存設定：憑證庫與設定資料暫時都無法存取，請稍後再試。');
         }
         keepPlaintext = existing.key === secret;
+        keyPersisted = keepPlaintext;
       }
     } else {
       secretStore.clear(secretKey);
     }
     await this.saveSetting('app_settings', JSON.stringify(keepPlaintext ? normalized : stripped));
+    return { keyPersisted };
   }
 
   /**
@@ -809,9 +821,15 @@ class StorageService {
    *
    * A backup WITHOUT a key must not delete the one this install already
    * has (`saveAppSettings` treats an empty field as "the user cleared
-   * it"), so that case only writes the row.
+   * it"): the credential-store copy is left alone, and a plaintext key an
+   * older build left in the current row is moved to the credential store
+   * first — or, when that is not possible, carried over into the new row,
+   * because it may be the only copy.
+   *
+   * Returns a message for the user when the import went through but the
+   * key from the file was not persisted; null when all is well.
    */
-  private async importAppSettings(raw: string): Promise<void> {
+  private async importAppSettings(raw: string): Promise<string | null> {
     let parsed: unknown = null;
     try {
       parsed = JSON.parse(raw);
@@ -821,15 +839,31 @@ class StorageService {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       // Not a settings object, so there is no key to split out.
       await this.saveSetting('app_settings', raw);
-      return;
+      return null;
     }
     const settings = normalizeAppSettings(parsed as AppSettings & Record<string, unknown>);
     const { stripped, secret } = splitSettingsSecrets(settings);
     if (secret) {
-      await this.saveAppSettings(settings);
-    } else {
-      await this.saveSetting('app_settings', JSON.stringify(stripped));
+      const { keyPersisted } = await this.writeAppSettings(settings);
+      return keyPersisted
+        ? null
+        : '備份裡的 Google 翻譯 API 金鑰無法存入系統憑證庫，只會保留到關閉 App；請之後到設定頁重新輸入。其餘設定已匯入。';
     }
+
+    const existing = await this.readPlaintextGoogleApiKey();
+    if (!existing.ok) {
+      // The row may hold the only copy of a key: do not overwrite it blind.
+      throw new Error('目前的設定暫時讀不到，為了不蓋掉已存的金鑰，這次沒有匯入設定；請稍後再試。');
+    }
+    let row = stripped;
+    if (existing.key && !(await secretStore.setDurably(googleApiKeyStorageKey(), existing.key))) {
+      row = {
+        ...stripped,
+        translation: { ...stripped.translation, google_api_key: existing.key },
+      } as AppSettings;
+    }
+    await this.saveSetting('app_settings', JSON.stringify(row));
+    return null;
   }
 
   /**
@@ -1060,7 +1094,8 @@ class StorageService {
             if (key === 'app_settings') {
               // Never straight to the row: a backup from an older build
               // carries the Google API key inside this value (#167).
-              await this.importAppSettings(String(value));
+              const warning = await this.importAppSettings(String(value));
+              if (warning) errors.push(warning);
             } else {
               await this.saveSetting(key, String(value));
             }

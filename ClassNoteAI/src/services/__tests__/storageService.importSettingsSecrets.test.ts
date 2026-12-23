@@ -17,6 +17,8 @@ const SECRET_KEY = 'settings.default_user.translation.google_api_key';
 
 function installBackend(opts: { row?: string | null; vault?: Record<string, string>; failPut?: boolean } = {}) {
     const state = {
+        /** Make every `get_setting` from now on fail (database busy / locked). */
+        failGet: false,
         row: opts.row ?? null as string | null,
         other: new Map<string, string>(),
         vault: new Map(Object.entries(opts.vault ?? {})),
@@ -26,7 +28,10 @@ function installBackend(opts: { row?: string | null; vault?: Record<string, stri
     if (state.vault.size > 0) localStorage.setItem('classnote-credential-store-in-use', '1');
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
         const a = (args ?? {}) as Record<string, unknown>;
-        if (cmd === 'get_setting') return a.key === 'app_settings' ? state.row : state.other.get(a.key as string) ?? null;
+        if (cmd === 'get_setting') {
+            if (state.failGet) throw new Error('database is locked');
+            return a.key === 'app_settings' ? state.row : state.other.get(a.key as string) ?? null;
+        }
         if (cmd === 'save_setting') {
             if (a.key === 'app_settings') state.row = a.value as string;
             else state.other.set(a.key as string, a.value as string);
@@ -81,6 +86,67 @@ describe('importData · Google API key in an imported app_settings', () => {
 
         expect(state.row).not.toBeNull();
         expect(state.row).not.toContain(FAKE);
+    });
+
+    // Review round 8: the key only lives until the app closes, yet the
+    // import reported no problem at all.
+    it('reports it when the imported key could not be stored durably', async () => {
+        installBackend({ failPut: true });
+
+        const result = await storageService.importData(backup({ app_settings: settingsRow(FAKE) }));
+
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors[0]).toContain('Google 翻譯 API 金鑰');
+        expect(result.errors[0]).toContain('重新輸入');
+        expect(result.errors[0]).not.toContain(FAKE);
+    });
+
+    it('reports nothing when the imported key was stored', async () => {
+        installBackend();
+        const result = await storageService.importData(backup({ app_settings: settingsRow(FAKE) }));
+        expect(result.errors).toEqual([]);
+    });
+
+    // Review round 8: a backup without a key overwrote the row — and with
+    // it a not-yet-migrated plaintext key that existed nowhere else.
+    describe('a backup without a key, while the settings row still holds an old plaintext key', () => {
+        const keylessBackup = () => backup({ app_settings: settingsRow(undefined, { theme: 'dark' }) });
+
+        it('keeps the key in the row when the credential store cannot take it (the only copy)', async () => {
+            const state = installBackend({ row: settingsRow(FAKE, { theme: 'light' }), failPut: true });
+
+            const result = await storageService.importData(keylessBackup());
+
+            expect(result.errors).toEqual([]);
+            const row = JSON.parse(state.row!);
+            expect(row.translation.google_api_key).toBe(FAKE); // survived
+            expect(row.theme).toBe('dark'); // and the backup was applied
+            expect((await storageService.getAppSettings())?.translation?.google_api_key).toBe(FAKE);
+        });
+
+        it('moves the key to the credential store when that works, then writes the row without it', async () => {
+            const state = installBackend({ row: settingsRow(FAKE, { theme: 'light' }) });
+
+            const result = await storageService.importData(keylessBackup());
+
+            expect(result.errors).toEqual([]);
+            expect(state.vault.get(SECRET_KEY)).toBe(FAKE);
+            expect(state.row).not.toContain(FAKE);
+            expect(JSON.parse(state.row!).theme).toBe('dark');
+            expect((await storageService.getAppSettings())?.translation?.google_api_key).toBe(FAKE);
+        });
+
+        it('does not rewrite the row when it cannot be read, and says so', async () => {
+            const original = settingsRow(FAKE, { theme: 'light' });
+            const state = installBackend({ row: original });
+            state.failGet = true;
+
+            const result = await storageService.importData(keylessBackup());
+
+            expect(state.row).toBe(original);
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]).toContain('app_settings');
+        });
     });
 
     it('a backup without a key leaves the key already in the credential store alone', async () => {
