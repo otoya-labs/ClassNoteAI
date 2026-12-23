@@ -190,6 +190,10 @@ tempfile = "3.8"
 candle-core = { version = "0.9", optional = true, features = ["metal"] }
 candle-nn = { version = "0.9", optional = true, features = ["metal"] }
 candle-transformers = { version = "0.9", optional = true, features = ["metal"] }
+# Agent bridge webview pixel capture (WKWebView takeSnapshot). Both crates
+# are already in the tree through wry/tao, so this adds no new downloads.
+objc2 = "0.6"
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # Win32 LibraryLoader APIs (`AddDllDirectory`, `SetDefaultDllDirectories`).

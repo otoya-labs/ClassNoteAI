@@ -785,6 +785,7 @@ version = "0.7.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "block2 0.6.2",
  "candle-core",
  "candle-nn",
  "candle-transformers",
@@ -798,6 +799,7 @@ dependencies = [
  "log",
  "ndarray 0.15.6",
  "num_cpus",
+ "objc2 0.6.4",
  "ort",
  "parakeet-rs",
  "rand 0.8.5",

@@ -70,7 +70,7 @@ export type AgentUiState = {
 
 type AgentUiAction = {
   actionId: string;
-  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for';
+  kind: 'click' | 'type' | 'key' | 'navigate' | 'wait-for' | 'query';
   target?: string;
   selector?: string;
   text?: string;
@@ -80,10 +80,21 @@ type AgentUiAction = {
   timeoutMs?: number;
 };
 
+type AgentUiQueryMatch = {
+  tag: string;
+  className: string;
+  text: string;
+  html: string;
+  visible: boolean;
+  bounds: { x: number; y: number; width: number; height: number };
+};
+
 type AgentActionResult = {
   status: 'ok' | 'failed' | 'timeout';
   message?: string;
   state?: AgentUiState;
+  matches?: AgentUiQueryMatch[];
+  matchCount?: number;
 };
 
 const autoIds = new WeakMap<Element, string>();
@@ -139,6 +150,10 @@ export async function performAgentUiAction(action: AgentUiAction, doc: Document 
 
     if (action.kind === 'wait-for') {
       return waitForAction(action, doc);
+    }
+
+    if (action.kind === 'query') {
+      return queryAction(action, doc);
     }
 
     if (action.kind === 'key') {
@@ -391,4 +406,42 @@ function cssEscape(value: string): string {
     return CSS.escape(value);
   }
   return value.replace(/["\\]/gu, '\\$&');
+}
+
+const QUERY_MATCH_LIMIT = 40;
+const QUERY_TEXT_LIMIT = 4000;
+const QUERY_HTML_LIMIT = 1500;
+
+/**
+ * Read-only DOM query for agents: returns text / markup of every element
+ * matching a CSS selector, so non-interactive content (subtitles, notes,
+ * status text, CSS classes) can be asserted without a screenshot.
+ */
+function queryAction(action: AgentUiAction, doc: Document): AgentActionResult {
+  if (!action.selector) {
+    return failed('query requires --selector');
+  }
+  let nodes: Element[];
+  try {
+    nodes = Array.from(doc.querySelectorAll(action.selector));
+  } catch {
+    return failed(`invalid selector: ${action.selector}`);
+  }
+  const matches = nodes.slice(0, QUERY_MATCH_LIMIT).map((node) => {
+    const rect = node.getBoundingClientRect();
+    return {
+      tag: node.tagName.toLowerCase(),
+      className: typeof node.className === 'string' ? node.className : '',
+      text: normalizeText((node as HTMLElement).innerText || node.textContent || '').slice(0, QUERY_TEXT_LIMIT),
+      html: node.outerHTML.slice(0, QUERY_HTML_LIMIT),
+      visible: node instanceof HTMLElement ? isVisible(node) : rect.width > 0 && rect.height > 0,
+      bounds: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  });
+  return { status: 'ok', matches, matchCount: nodes.length };
 }
