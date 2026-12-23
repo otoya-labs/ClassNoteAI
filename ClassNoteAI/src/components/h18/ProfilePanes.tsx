@@ -42,7 +42,7 @@ import { usageTracker } from '../../services/llm/usageTracker';
 import LocalOpenAIForm from '../LocalOpenAIForm';
 import { getDefaultProvider, setDefaultProvider } from '../../services/llm/defaultProvider';
 import { LOCAL_PROVIDER_ID, readLocalConnection } from '../../services/llm/providers/local-openai';
-import { keyStore } from '../../services/llm/keyStore';
+import { credentialStoreName, keyStore } from '../../services/llm/keyStore';
 import { ChatGPTOAuthProvider } from '../../services/llm/providers/chatgpt-oauth';
 import { fetchCalendarFeed } from '../../services/canvasFeedService';
 import { saveCanvasCache } from '../../services/canvasCacheService';
@@ -1555,7 +1555,7 @@ function ProviderSetupModal({
                             />
                         </label>
                         <p className={s.modalHelp}>
-                            金鑰儲存在本機，連線時會傳給 GitHub 驗證身分。
+                            金鑰存放在{credentialStoreName()}，連線時會傳給 GitHub 驗證身分。
                             設為預設後，自動摘要與問答會將相關課堂文字傳給 GitHub Models。
                         </p>
                         {saveError && (
@@ -1605,7 +1605,7 @@ function ProviderSetupModal({
                                     </>
                                 ) : (
                                     <>
-                                        此功能使用非官方的 Codex 登入流程。授權後，憑證會儲存在本機，
+                                        此功能使用非官方的 Codex 登入流程。授權後，憑證會存放在{credentialStoreName()}，
                                         自動摘要與問答會將相關課堂文字傳給 OpenAI。
                                     </>
                                 )}
