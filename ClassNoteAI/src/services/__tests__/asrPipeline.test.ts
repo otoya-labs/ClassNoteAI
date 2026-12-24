@@ -390,6 +390,80 @@ describe('字幕落後偵測（getBacklogSec）', () => {
   });
 });
 
+describe('一趟來回很慢時，字幕不會越積越多', () => {
+  const PIECE = 1365; // 錄音機每約 85 ms 交一塊
+  const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+  it('送一趟的期間又進來很多小塊：併成一趟送完，樣本一個不少、順序不變', async () => {
+    const sent: number[][] = [];
+    let release!: () => void;
+    const firstTrip = new Promise<void>(resolve => { release = resolve; });
+    invoke.mockImplementation(async (cmd: string, args?: { pcm: number[] }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') {
+        sent.push(args!.pcm);
+        if (sent.length === 1) await firstTrip;
+      }
+      return null;
+    });
+    await asrPipeline.start();
+    const pieces = Array.from({ length: 21 }, (_, i) => new Int16Array(PIECE).fill(i + 1));
+    const first = asrPipeline.pushAudio(pieces[0]);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    const rest = pieces.slice(1).map(piece => asrPipeline.pushAudio(piece));
+    release();
+    await Promise.all([first, ...rest]);
+
+    expect(sent).toHaveLength(2);
+    expect(sent.flat()).toEqual(pieces.flatMap(piece => Array.from(piece)));
+    expect(asrPipeline.getBacklogSec()).toBe(0);
+  });
+
+  it('一趟最多 2 秒的聲音，積壓很多時畫面仍會持續更新', async () => {
+    const sizes: number[] = [];
+    invoke.mockImplementation(async (cmd: string, args?: { pcm: number[] }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') sizes.push(args!.pcm.length);
+      return null;
+    });
+    await asrPipeline.start();
+    await Promise.all(Array.from({ length: 120 }, () => asrPipeline.pushAudio(new Int16Array(PIECE))));
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(32000);
+    expect(sizes.reduce((sum, n) => sum + n, 0)).toBe(120 * PIECE);
+  });
+
+  it('來回比收音間隔慢好幾倍時，落後維持在一趟左右，不會一直長', async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') await wait(20);
+      return null;
+    });
+    await asrPipeline.start();
+    // 每 2 ms 來一塊、每趟 20 ms。一塊一趟的話，100 塊會剩下約 90 塊沒送。
+    for (let i = 0; i < 100; i += 1) {
+      void asrPipeline.pushAudio(new Int16Array(PIECE));
+      await wait(2);
+    }
+    expect(asrPipeline.getBacklogSec()).toBeLessThan((PIECE * 50) / 16000);
+  });
+
+  it('暫停前後的聲音不會併進同一趟', async () => {
+    const log: string[] = [];
+    invoke.mockImplementation(async (cmd: string, args?: { pcm: number[] }) => {
+      if (cmd === 'get_parakeet_status') return { model_present: true };
+      if (cmd === 'asr_push_audio') log.push(`push ${args!.pcm.length}`);
+      if (cmd === 'asr_end_session') { log.push('end'); return ''; }
+      return null;
+    });
+    await asrPipeline.start();
+    void asrPipeline.pushAudio(new Int16Array(100));
+    void asrPipeline.pushAudio(new Int16Array(100));
+    void asrPipeline.pause();
+    await asrPipeline.pushAudio(new Int16Array(300));
+    expect(log).toEqual(['push 200', 'end', 'push 300']);
+  });
+});
+
 describe('長時間錄音：定期換解碼器，累積全文不會無限變長', () => {
   const sentence = (i: number) =>
     `Sentence number ${i} explains one more idea about operating systems in plain words.`;
