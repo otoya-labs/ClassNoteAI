@@ -13,15 +13,19 @@ on:
         type: string
         required: false
         default: both
+      channel:
+        type: string
+        required: false
+        default: stable
   workflow_dispatch:
     inputs:
       baseline:
-        description: Original stable version to install
+        description: Version to start from
         type: string
         required: true
         default: '0.7.2'
       target:
-        description: Expected version from the public stable feed
+        description: Expected version from the channel's public feed
         type: string
         required: true
         default: '0.7.3'
@@ -35,6 +39,11 @@ on:
         type: choice
         options: [both, upgrade, fresh]
         default: both
+      channel:
+        description: stable updates by itself; alpha and beta first sign in, add a course and choose that channel, then check that the data survived
+        type: choice
+        options: [stable, alpha, beta]
+        default: stable
 
 permissions:
   contents: read
@@ -53,6 +62,7 @@ jobs:
       SMOKE_TARGET: ${{ inputs.target }}
       SMOKE_VARIANT: ${{ matrix.variant }}
       SMOKE_MODE: ${{ matrix.mode }}
+      SMOKE_CHANNEL: ${{ inputs.channel }}
     steps:
       - uses: actions/checkout@v4
         with:
