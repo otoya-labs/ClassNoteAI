@@ -700,7 +700,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // Freeze the audio before draining ASR or wrapping PCM. Otherwise
         // the microphone can still enqueue audio while the final write runs.
         try {
-            await this.recorder?.stop();
+            if (this.recorder) {
+                await withStopTimeout(this.recorder.stop(), 'recorder.stop', SAVE_TIMEOUT_MS);
+            }
         } catch (err) {
             console.warn('[recordingSession.stop] recorder.stop failed:', err);
         }

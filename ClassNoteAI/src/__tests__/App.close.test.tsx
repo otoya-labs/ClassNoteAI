@@ -21,6 +21,8 @@ function fixture(status: RecordingSessionState['status']) {
     const ask = vi.fn(async () => true);
     const warning = vi.fn();
     const destroy = vi.fn(async () => undefined);
+    const quit = vi.fn(async () => undefined);
+    const canAsk = vi.fn(() => true);
     const mustFinalizeSync = vi.fn(async () => {
         state.status = 'stopped';
         state.stopPhase = 'done';
@@ -30,10 +32,10 @@ function fixture(status: RecordingSessionState['status']) {
     const request = createCloseRequestHandler({
         installingUpdate,
         recordingSession: { getState: () => ({ ...state }), mustFinalizeSync },
-        confirm: { ask }, toast: { warning }, win: { destroy },
+        confirm: { ask, canAsk }, toast: { warning }, win: { destroy }, quit,
     });
     const event = { preventDefault: vi.fn() };
-    return { installingUpdate, state, ask, warning, destroy, mustFinalizeSync, request, event };
+    return { installingUpdate, state, ask, warning, destroy, quit, canAsk, mustFinalizeSync, request, event };
 }
 
 describe('close requests', () => {
@@ -133,6 +135,66 @@ describe('close requests', () => {
         await pending;
         expect(f.mustFinalizeSync).not.toHaveBeenCalled();
         expect(f.destroy).not.toHaveBeenCalled();
+    });
+});
+
+describe('app-level quit', () => {
+    it.each(['recording', 'paused'] as const)('saves before quitting the whole app while %s', async status => {
+        const f = fixture(status);
+        f.quit.mockImplementationOnce(async () => { expect(f.state.status).toBe('stopped'); });
+        await f.request(undefined, 'app');
+        expect(f.ask).toHaveBeenCalledWith(expect.objectContaining({ title: '正在錄音', confirmLabel: '儲存並關閉' }));
+        expect(f.mustFinalizeSync).toHaveBeenCalledOnce();
+        expect(f.quit).toHaveBeenCalledOnce();
+        expect(f.destroy).not.toHaveBeenCalled();
+    });
+
+    it('keeps recording when cancelled, and a later window close stays a window close', async () => {
+        const f = fixture('recording');
+        f.ask.mockResolvedValueOnce(false);
+        await f.request(undefined, 'app');
+        expect(f.mustFinalizeSync).not.toHaveBeenCalled();
+        expect(f.quit).not.toHaveBeenCalled();
+        await f.request();
+        expect(f.quit).not.toHaveBeenCalled();
+        expect(f.destroy).toHaveBeenCalledOnce();
+    });
+
+    it('joins a close that is already saving instead of saving or exiting twice', async () => {
+        const f = fixture('recording');
+        let saved!: () => void;
+        f.mustFinalizeSync.mockImplementationOnce(() => new Promise(resolve => {
+            saved = () => { f.state.status = 'stopped'; f.state.stopPhase = 'done'; resolve(true); };
+        }));
+        const closing = f.request();
+        await f.request(undefined, 'app');
+        await f.request(undefined, 'app');
+        await vi.waitFor(() => expect(f.mustFinalizeSync).toHaveBeenCalled());
+        saved();
+        await closing;
+        expect(f.ask).toHaveBeenCalledOnce();
+        expect(f.mustFinalizeSync).toHaveBeenCalledOnce();
+        expect(f.quit).toHaveBeenCalledOnce();
+        expect(f.destroy).not.toHaveBeenCalled();
+    });
+
+    it('waits for an ordinary save, then quits on the next request', async () => {
+        const f = fixture('stopping');
+        await f.request(undefined, 'app');
+        expect(f.warning).toHaveBeenCalled();
+        expect(f.quit).not.toHaveBeenCalled();
+        f.state.status = 'stopped';
+        await f.request(undefined, 'app');
+        expect(f.quit).toHaveBeenCalledOnce();
+    });
+
+    it('saves and quits without a dialog when none is mounted to answer', async () => {
+        const f = fixture('recording');
+        f.canAsk.mockReturnValue(false);
+        await f.request(undefined, 'app');
+        expect(f.ask).not.toHaveBeenCalled();
+        expect(f.mustFinalizeSync).toHaveBeenCalledOnce();
+        expect(f.quit).toHaveBeenCalledOnce();
     });
 });
 

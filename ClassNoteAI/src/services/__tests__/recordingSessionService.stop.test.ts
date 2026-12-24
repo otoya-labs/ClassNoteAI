@@ -536,6 +536,16 @@ describe('stop() · 6-step pipeline', () => {
         expect(storageMockState.saveLectureCalls).toHaveLength(0);
     });
 
+    it('a recorder that never stops cannot leave the app unable to close', async () => {
+        await recordingSessionService.start('c', 'lecture-1');
+        vi.useFakeTimers();
+        mockRecorderInstance.stop.mockImplementationOnce(() => new Promise(() => undefined));
+        const saving = recordingSessionService.mustFinalizeSync();
+        await vi.advanceTimersByTimeAsync(120_000);
+        await vi.waitFor(() => expect(recordingSessionService.getState().stopPhase).toBe('done'));
+        expect(await saving).toBe(true);
+    });
+
     it('Step 2: calls recorder.finalizeToDisk with a lecture-scoped path', async () => {
         await recordingSessionService.start('c', 'lecture-77');
         await recordingSessionService.stop();
