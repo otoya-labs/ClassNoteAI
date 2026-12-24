@@ -451,6 +451,31 @@ function SignedInApp({ user, onRequestClose }: { user: User; onRequestClose: () 
     return () => { cancelled = true; };
   }, [appState, user]);
 
+  // Without ONNX Runtime the app opens but cannot make subtitles. Say so
+  // before the user finds out in class or downloads the model during setup;
+  // the message says how to fix it.
+  const started = appState !== 'loading';
+  useEffect(() => {
+    if (!started) return;
+    let shown: number | undefined;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const problem = await invoke<string | null>('get_onnx_problem');
+        if (!problem) return;
+        const { toastService } = await import('./services/toastService');
+        if (cancelled) return;
+        shown = toastService.show({ message: '現在不能產生字幕', detail: problem, type: 'error', durationMs: 0 });
+      } catch (err) {
+        console.warn('[App] get_onnx_problem failed (non-fatal):', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (shown !== undefined) void import('./services/toastService').then(({ toastService }) => toastService.dismiss(shown!));
+    };
+  }, [started]);
+
   // v0.5.2 audit follow-up: surface migration notices to the user.
   // The DB init runs migrations eagerly (e.g. dropping stale embedding
   // vectors on model swaps). Previously those only hit stdout, so users

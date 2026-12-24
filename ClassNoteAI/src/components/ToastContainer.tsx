@@ -30,6 +30,10 @@ import s from './ToastContainer.module.css';
  * navRequest; navRequest dispatches a custom event that H18DeepApp
  * subscribes to (services don't need a React/nav reference).
  */
+/** A toast that stays until dismissed is there to be read in full. */
+const detailClass = (toast: Toast, base: string) =>
+    toast.durationMs === 0 ? `${base} ${s.fullDetail}` : base;
+
 function runToastAction(action: ToastAction) {
     if (action.onClick) {
         try {
@@ -217,7 +221,7 @@ function ToastItemCard({ toast, hovered }: ItemProps) {
         <span className={s.iconCard}>{ICONS[toast.type]}</span>
         <div className={s.text}>
           <div className={s.message}>{toast.message}</div>
-          {toast.detail && <div className={s.detail}>{toast.detail}</div>}
+          {toast.detail && <div className={detailClass(toast, s.detail)}>{toast.detail}</div>}
           {isActionable && actionLabel && (
             <div className={s.actionLine}>
               <span className={s.actionLabel}>{actionLabel}</span>
@@ -285,7 +289,7 @@ function ToastItemTypewriter({ toast, hovered }: ItemProps) {
           <span className={s.messageTypewriter}>{toast.message}</span>
         </div>
         {toast.detail && (
-          <div className={s.detailTypewriter}>
+          <div className={detailClass(toast, s.detailTypewriter)}>
             <span className={s.detailArrow}>↳</span>
             {toast.detail}
           </div>

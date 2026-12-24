@@ -41,7 +41,8 @@ cd ClassNoteAI/ClassNoteAI
 # Frontend deps
 npm ci
 
-# Required: ONNX Runtime. Without it the app hangs during startup.
+# ONNX Runtime, for speech recognition. Without it the app opens, says what
+# is missing and cannot make subtitles.
 bash src-tauri/scripts/fetch-onnxruntime.sh
 
 # Dev run
@@ -65,11 +66,11 @@ The wrapper auto-detects VS 2026 / VS 2022 / VS Build Tools. Override via env va
 # Frontend (from ClassNoteAI/)
 npx vitest run
 
-# Rust, macOS (from ClassNoteAI/src-tauri/, after fetch-onnxruntime.sh)
-ORT_DYLIB_PATH="$PWD/resources/ort/libonnxruntime.1.23.0.dylib" cargo test
+# Rust (from ClassNoteAI/src-tauri/)
+cargo test
 ```
 
-Set `ORT_DYLIB_PATH` as shown. Without it, the ONNX Runtime test never finishes. On Windows the file is `resources/ort/onnxruntime.dll`.
+Run `fetch-onnxruntime.sh` first: without ONNX Runtime the test that needs it is skipped. To test with another copy, set `ORT_DYLIB_PATH` to the library file.
 
 CI does not run the Rust tests, so run them yourself when you change Rust code.
 

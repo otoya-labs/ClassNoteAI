@@ -36,6 +36,16 @@ describe('ToastContainer · empty state', () => {
 });
 
 describe('ToastContainer · card style (default)', () => {
+  it('shows the whole detail of a toast that stays, and shortens the others', () => {
+    render(<ToastContainer />);
+    act(() => {
+      toastService.show({ message: 'Stays', detail: 'how to fix it', durationMs: 0 });
+      toastService.show({ message: 'Leaves', detail: 'just so you know' });
+    });
+    expect(screen.getByText('how to fix it').className).toMatch(/fullDetail/);
+    expect(screen.getByText('just so you know').className).not.toMatch(/fullDetail/);
+  });
+
   it('renders message and detail', () => {
     render(<ToastContainer />);
     act(() => { toastService.success('儲存成功', 'ML · L13'); });

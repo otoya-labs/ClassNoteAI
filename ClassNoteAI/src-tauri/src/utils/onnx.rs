@@ -1,9 +1,33 @@
-use std::sync::Once;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-static INIT: Once = Once::new();
+/// File name of the pinned runtime, as `scripts/fetch-onnxruntime.sh`
+/// installs it into `resources/ort/`.
+pub const DYLIB_NAME: &str = if cfg!(target_os = "windows") {
+    "onnxruntime.dll"
+} else if cfg!(target_os = "macos") {
+    "libonnxruntime.1.23.0.dylib"
+} else {
+    "libonnxruntime.so.1.23.0"
+};
 
-/// Initialize the ONNX Runtime environment using `ORT_DYLIB_PATH`.
-/// Idempotent — call early at app startup; later calls no-op.
+static STATE: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// `ORT_DYLIB_PATH` if set. Development builds and tests also find the copy
+/// the fetch script put in the source tree.
+fn locate() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ORT_DYLIB_PATH") {
+        return Some(path.into());
+    }
+    let fetched = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/ort")
+        .join(DYLIB_NAME);
+    (cfg!(debug_assertions) && fetched.exists()).then_some(fetched)
+}
+
+/// Initialize the ONNX Runtime environment. Idempotent — call early at app
+/// startup; later calls no-op. A failure is remembered and reported by
+/// [`ready`]; it never stops the app from starting.
 ///
 /// **All platforms now use the manual `dlopen` + `set_api` workaround**
 /// (previously Windows-only, see `windows_load_and_set_api`). Reason:
@@ -20,34 +44,42 @@ static INIT: Once = Once::new();
 /// `ort::api()` returns our pointer and `ort::init_from` is never
 /// invoked.
 pub fn init_onnx() {
-    INIT.call_once(|| {
-        let dylib = std::env::var_os("ORT_DYLIB_PATH").map(std::path::PathBuf::from);
-        match dylib {
-            Some(path) => match init_onnx_from(&path) {
+    let _ = ready();
+}
+
+/// Whether ONNX Runtime can be used; `Err` is a message for the user.
+///
+/// Check this before ANY call into `ort` (or `parakeet_rs`, which uses it).
+/// Without a loaded runtime the first such call never returns: `ort` tries to
+/// load the library, fails, and needs the same library to build its error.
+pub fn ready() -> Result<(), String> {
+    STATE
+        .get_or_init(|| {
+            let Some(path) = locate() else {
+                eprintln!("[ORT] {DYLIB_NAME} not found");
+                return Err(problem("找不到"));
+            };
+            match init_onnx_from(&path) {
                 Ok(()) => {
                     println!("[ORT] initialised via init_onnx_from({})", path.display());
+                    Ok(())
                 }
                 Err(e) => {
                     eprintln!("[ORT] init_onnx_from({}) failed: {e}", path.display());
-                    // Do NOT fall through to ort::init() on any platform.
-                    // That path hits the same rc.12 deadlock — better to
-                    // surface a clear panic on first Session::builder()
-                    // call than to leave the setup hook spinning.
+                    Err(problem(if path.exists() { "無法載入" } else { "找不到" }))
                 }
-            },
-            None => {
-                eprintln!(
-                    "[ORT] FATAL: ORT_DYLIB_PATH is not set. The Tauri \
-                     setup hook in lib.rs is supposed to point it at the \
-                     bundled onnxruntime binary *before* calling init_onnx(). \
-                     Falling back to ort::init() is unsafe (hangs forever \
-                     on the rc.12 + bundled v1.23 combo). Skipping init; \
-                     every Session::builder() call will panic until the env \
-                     is set and the process restarts."
-                );
             }
-        }
-    });
+        })
+        .clone()
+}
+
+fn problem(what: &str) -> String {
+    let fix = if cfg!(debug_assertions) {
+        "請在 ClassNoteAI 資料夾執行 bash src-tauri/scripts/fetch-onnxruntime.sh，再重新啟動 App"
+    } else {
+        "請重新下載並安裝 ClassNote AI，你的課程和錄音不會受影響"
+    };
+    format!("{what}語音辨識元件 ONNX Runtime（{DYLIB_NAME}），現在不能產生字幕。{fix}。")
 }
 
 /// Manually load the onnxruntime dylib from `dylib` and seed ort's
@@ -273,7 +305,14 @@ mod tests {
     /// hang again.
     #[test]
     fn test_session_builder_does_not_hang() {
+        // A fresh checkout has no runtime until the fetch script has run. The
+        // missing case has its own test in `vad::silero`.
+        if locate().is_none() {
+            eprintln!("SKIPPED: run src-tauri/scripts/fetch-onnxruntime.sh to test ONNX Runtime");
+            return;
+        }
         init_onnx();
+        ready().expect("ONNX Runtime is present but does not load");
         let t = std::time::Instant::now();
         let builder = ort::session::Session::builder();
         eprintln!(

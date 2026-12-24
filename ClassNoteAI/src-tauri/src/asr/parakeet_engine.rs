@@ -110,6 +110,7 @@ impl EngineState {
         if self.model.is_some() && self.loaded_variant == Some(variant) {
             return Ok(());
         }
+        crate::utils::onnx::ready()?;
         // Different variant requested or first load — drop any
         // existing model + session before allocating the new one.
         self.active = None;
