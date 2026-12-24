@@ -133,7 +133,13 @@ if (mode === 'seed') {
     await waitFor(`button[aria-label="${COURSE}"]`);
     await click('button[aria-label="個人頁"]');
     await clickText('關於與更新');
-    await type('select', channel);
+    // The page ignores a choice made before the settings have loaded.
+    for (let i = 0; withDatabase(readSettings).updates?.channel !== channel; i++) {
+      assert(i < 10, 'The app did not store the update channel');
+      await type('select', 'stable');
+      await type('select', channel);
+      await sleep(2_000);
+    }
   }
   await close(app);
   if (!throughTheApp) writeDirectly();
