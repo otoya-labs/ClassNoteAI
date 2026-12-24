@@ -65,8 +65,18 @@ fn main() {
         assert_eq!(press("\u{3}", 76), (1, 0), "Enter on the keypad must answer no");
         assert_eq!(press("\u{1b}", 53), (1, 0), "Esc must answer no");
         assert_eq!(press("a", 0), (0, 0), "other keys must not answer");
+
+        // Space presses the focused button when keyboard navigation is on.
+        let question = site_prompt_macos::Question::new("title", "message");
+        let window: Retained<AnyObject> = msg_send![&question.alert, window];
+        for _ in 0..2 {
+            let focused: *const AnyObject = msg_send![&window, initialFirstResponder];
+            assert_eq!(focused, Retained::as_ptr(&question.deny), "focus must start on no");
+            // AppKit may lay the alert out again when it is shown.
+            let _: () = msg_send![&question.alert, layout];
+        }
     }
-    println!("site prompt: Return, Enter and Esc answer no");
+    println!("site prompt: Return, Enter and Esc answer no, and focus starts there");
 }
 
 #[cfg(not(target_os = "macos"))]

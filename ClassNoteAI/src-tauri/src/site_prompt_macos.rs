@@ -57,6 +57,13 @@ impl Question {
         let _: () = msg_send![&holder, addSubview: &*escape];
         let _: () = msg_send![&alert, setAccessoryView: &*holder];
 
+        // With keyboard navigation turned on, Space presses the focused
+        // button, and AppKit would start on 允許. The focus can only be set
+        // once the alert has been laid out.
+        let _: () = msg_send![&alert, layout];
+        let window: Retained<AnyObject> = msg_send![&alert, window];
+        let _: () = msg_send![&window, setInitialFirstResponder: &*deny];
+
         Self { alert, deny, allow }
     }
 
