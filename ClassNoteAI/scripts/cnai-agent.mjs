@@ -1155,10 +1155,10 @@ function isolatedProfileEnv(home) {
 
 function launchAppForSmoke(options) {
   // dev-ephemeral picks free ports and tears down the whole process tree.
-  const command = options.isolatedHome ? process.execPath : npmExec();
-  const args = options.isolatedHome
-    ? [join(PROJECT_ROOT, 'scripts', 'dev-ephemeral.mjs')]
-    : ['run', 'tauri', '--', 'dev'];
+  // It is run by node directly: its path must never go through a shell.
+  const spec = options.isolatedHome
+    ? { command: process.execPath, args: [join(PROJECT_ROOT, 'scripts', 'dev-ephemeral.mjs')] }
+    : spawnSpec({ command: npmExec(), args: ['run', 'tauri', '--', 'dev'] });
   const env = {
     ...process.env,
     ...(options.isolatedHome ? isolatedProfileEnv(options.isolatedHome) : {}),
@@ -1171,7 +1171,6 @@ function launchAppForSmoke(options) {
     env.CNAI_AGENT_BRIDGE_PORT = '0';
   }
 
-  const spec = spawnSpec({ command, args });
   // The throwaway profile keeps the build / app output, so a failed launch can be read.
   const log = options.isolatedHome
     ? openSync(join(resolve(options.isolatedHome), 'app-launch.log'), 'a')

@@ -79,7 +79,7 @@ it('imports public syllabus HTML, then requires a new result after switching sou
     const submit = vi.fn();
     render(<AddCourseDialog isOpen onSubmit={submit} onClose={vi.fn()} />);
     fireEvent.click(screen.getByText('從網址'));
-    fireEvent.change(screen.getByPlaceholderText(/prof.example.edu/), { target: { value: 'https://example.test/net' } });
+    fireEvent.change(screen.getByPlaceholderText(/prof\.example\.edu/), { target: { value: 'https://example.test/net' } });
     fireEvent.click(screen.getByText('✦ 解析'));
     await screen.findByDisplayValue('網路概論');
     expect(extractSyllabus).toHaveBeenCalledWith('Networks', expect.stringContaining('routing and transport'));
@@ -98,7 +98,7 @@ it('ignores AI output after cancelling a URL import', async () => {
     vi.mocked(extractSyllabus).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     const result = vi.fn();
     render(<CourseUrlAgentPanel onClear={vi.fn()} onResult={result} />);
-    fireEvent.change(screen.getByPlaceholderText(/prof.example.edu/), { target: { value: 'https://example.test/net' } });
+    fireEvent.change(screen.getByPlaceholderText(/prof\.example\.edu/), { target: { value: 'https://example.test/net' } });
     fireEvent.click(screen.getByText('✦ 解析'));
     await waitFor(() => expect(extractSyllabus).toHaveBeenCalled());
     fireEvent.click(screen.getByText('取消'));
@@ -120,7 +120,7 @@ it('edits the course, validates dates and saves both boundary meetings in the lo
     expect(back).not.toHaveBeenCalled();
     fireEvent.change(end, { target: { value: '2026-12-16' } });
     fireEvent.click(screen.getByRole('button', { name: /依日期自動產生/ }));
-    fireEvent.change(screen.getByPlaceholderText(/canvas.example.edu/), { target: { value: 'https://example.test/course.atom' } });
+    fireEvent.change(screen.getByPlaceholderText(/canvas\.example\.edu/), { target: { value: 'https://example.test/course.atom' } });
     fireEvent.click(save);
     await waitFor(() => expect(back).toHaveBeenCalledOnce());
     expect(invoke).toHaveBeenCalledWith('save_course', {
