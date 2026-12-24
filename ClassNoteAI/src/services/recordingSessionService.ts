@@ -220,6 +220,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private visibilityAttached = false;
 
     private recorder: AudioRecorder | null = null;
+    /** Bumped by reset(), so a start() still preparing knows it was overtaken. */
+    private resetCount = 0;
 
     // cp75.22 — pause-aware elapsed accounting. The previous build
     // computed `elapsed = (Date.now() - sessionStartMs) / 1000` with no
@@ -333,11 +335,34 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         }
     }
 
+    /** Undo a start() that reset() overtook: close what it opened, touch no state. */
+    private async discardAbandonedStart(recorder: AudioRecorder | null): Promise<void> {
+        try {
+            recorder?.disablePersistence?.();
+            await recorder?.stop();
+        } catch (err) {
+            console.warn('[recordingSession] abandoned start: recorder cleanup failed', err);
+        }
+        // A newer session owns the engine by now if it holds the lock.
+        if (asrOwner() === 'recording') return;
+        try {
+            await withStopTimeout(transcriptionService.stop(), 'transcription stop after abandoned start', 3_000);
+        } catch (err) {
+            console.warn('[recordingSession] abandoned start: engine stop failed', err);
+        }
+    }
+
     private async _doStart(
         courseId: string,
         lectureId: string,
         _opts?: StartRecordingOptions,
     ): Promise<void> {
+        // Signing out while this is still preparing calls reset(), which
+        // forgets the recorder. Keep our own handle so the microphone we
+        // opened is still closed.
+        const resetCount = this.resetCount;
+        const abandoned = (): boolean => resetCount !== this.resetCount;
+        let recorder: AudioRecorder | null = null;
         try {
             // cp75.22 — wipe the subtitleService singleton's segment
             // buffer BEFORE attaching the subscriber. The subscriber's
@@ -428,14 +453,18 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // Open the microphone now, while the window is still in front:
             // WebKit holds getUserMedia for a covered window, and loading the
             // engine below can take long enough for the user to switch away.
-            await this.recorder.openStream();
+            recorder = this.recorder;
+            await recorder.openStream();
+            if (abandoned()) return await this.discardAbandonedStart(recorder);
 
             // The transcription engine is native; if it never answers (model
             // failed to load, runtime missing) the page used to sit on
             // 「準備錄音中…」 forever. Give up with an explanation instead.
             await withStartTimeout(transcriptionService.start());
+            if (abandoned()) return await this.discardAbandonedStart(recorder);
 
-            await this.recorder.start();
+            await recorder.start();
+            if (abandoned()) return await this.discardAbandonedStart(recorder);
 
             // Track the mic snapshot for device-change detection.
             const info = this.recorder.getInputDeviceInfo();
@@ -481,10 +510,14 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             await this.startSafetyValve();
             this.dispatch('start');
         } catch (err) {
+            // A reset already tore the session down; don't write this error
+            // into whatever came after it.
+            if (abandoned()) return await this.discardAbandonedStart(recorder);
             // Best-effort cleanup so callers can retry.
             this.cleanupListeners();
             try {
-                await this.recorder?.stop();
+                recorder?.disablePersistence?.();
+                await recorder?.stop();
             } catch {
                 /* swallow */
             }
@@ -1728,6 +1761,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         this.stopElapsedTimer();
         recordingSessionSafetyService.stop();
         this.startInProgress = null;
+        this.resetCount++;
         this.recorder = null;
         this.micTrack = null;
         this.lastInputSnapshot = null;

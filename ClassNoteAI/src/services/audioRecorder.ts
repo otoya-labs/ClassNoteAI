@@ -484,6 +484,8 @@ export class AudioRecorder {
    */
   async openStream(): Promise<void> {
     if (this.status === 'recording' || this.mediaStream) return;
+    // 音檔來源一打開就開始播，提早開會漏掉開頭；它也沒有「被扣住」的問題。
+    if (typeof __CNAI_DEV_AUDIO__ !== 'undefined' && __CNAI_DEV_AUDIO__) return;
     this.mediaStream = await this.getMediaStream();
   }
 
@@ -520,6 +522,12 @@ export class AudioRecorder {
       if (audioContext.state === 'suspended') {
         await audioContext.resume();
         console.log('[AudioRecorder] AudioContext 已恢復');
+      }
+
+      // 先開好的麥克風在等辨識引擎時可能已經斷線；用下去只會錄到靜音。
+      // 不在這裡重開：視窗要是已經被蓋住，重開會一直等不到回應。
+      if (this.mediaStream?.getAudioTracks().some(track => track.readyState === 'ended')) {
+        throw new Error('麥克風在準備錄音時中斷了，請確認麥克風後再按一次開始錄音。');
       }
 
       // 獲取音頻流（openStream() 開好的就直接用）
