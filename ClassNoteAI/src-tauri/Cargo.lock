@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "classnoteai"
-version = "0.7.4-alpha.1"
+version = "0.7.4-alpha.2"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
