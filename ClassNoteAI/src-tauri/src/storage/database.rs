@@ -207,6 +207,11 @@ impl Database {
         // 開啟外鍵約束（SQLite 默認關閉）
         self.conn.execute("PRAGMA foreign_keys = ON", [])?;
 
+        // Zero deleted and overwritten content. Moving a key out of the
+        // settings row must not leave the old value readable in the file.
+        self.conn
+            .query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+
         // 檢查並修復 subtitles 表的 FK 約束（遷移：lectures_old -> lectures）
         if let Ok(sql) = self.conn.query_row::<String, _, _>(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='subtitles'",
@@ -3055,5 +3060,27 @@ mod tests {
 
         let orphans = db.list_orphaned_recording_lectures("u").unwrap();
         assert!(orphans.is_empty());
+    }
+
+    #[test]
+    fn overwritten_setting_leaves_no_trace_in_the_database_file() {
+        // A key moved out of the settings row must not stay readable in
+        // the pages SQLite freed. Big enough to spill onto its own pages.
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("secure-delete.db");
+        let db = Database::new(&path).unwrap();
+        let marker = "test-key-not-real-789";
+        db.save_setting("app_settings", &marker.repeat(1000), "u")
+            .unwrap();
+        let contains_marker = || {
+            std::fs::read(&path)
+                .unwrap()
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        };
+        assert!(contains_marker(), "the check itself must be able to see the value");
+
+        db.save_setting("app_settings", "{}", "u").unwrap();
+        assert!(!contains_marker());
     }
 }
