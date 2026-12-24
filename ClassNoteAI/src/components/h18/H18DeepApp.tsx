@@ -57,6 +57,10 @@ export interface H18DeepAppProps {
     onRequestClose?: () => void;
 }
 
+/** How often a failed first load of the courses is tried again, and when. */
+const COURSES_RETRIES = 10;
+const COURSES_RETRY_MS = 1_000;
+
 export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
     const [activeNav, setActiveNav] = useState<H18ActiveNav>('home');
     const [overlayNav, setOverlayNav] = useState<H18OverlayNav>(null);
@@ -109,19 +113,34 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
             setCourses(list);
             // first-time: pick the first course as preview default
             setSelectedCourseId((cur) => list.some(course => course.id === cur) ? cur : list[0]?.id ?? null);
+            return true;
         } catch (err) {
             console.warn('[H18DeepApp] listCourses failed:', err);
             setCourses([]);
+            return false;
         }
     }, []);
 
     useEffect(() => {
-        reloadCourses();
+        // An empty home page looks like lost courses, so a failed first load
+        // (database busy or still opening) is tried again by itself.
+        let retry: ReturnType<typeof setTimeout> | undefined;
+        let closed = false;
+        const load = async (retriesLeft: number) => {
+            const loaded = await reloadCourses();
+            if (loaded || closed || retriesLeft === 0) return;
+            retry = setTimeout(() => void load(retriesLeft - 1), COURSES_RETRY_MS);
+        };
+        void load(COURSES_RETRIES);
         const onChange = () => {
             reloadCourses();
         };
         window.addEventListener('classnote-courses-changed', onChange);
-        return () => window.removeEventListener('classnote-courses-changed', onChange);
+        return () => {
+            closed = true;
+            clearTimeout(retry);
+            window.removeEventListener('classnote-courses-changed', onChange);
+        };
     }, [reloadCourses]);
 
     // ─── virtual (unpaired Canvas) courses for the rail ─────────────
