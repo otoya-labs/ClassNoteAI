@@ -55,6 +55,23 @@ const DECODER_ROLLOVER_CHARS = 6000; // 約 6–7 分鐘的講話
 /** 一直等不到句子間的空檔時，超過這個長度就在下一次句子定稿時直接換。 */
 const DECODER_ROLLOVER_HARD_CHARS = DECODER_ROLLOVER_CHARS * 2;
 
+/**
+ * 等著送進引擎的聲音，一趟最多併幾個樣本（2 秒）。
+ *
+ * 錄音機每 85 ms 交一小塊，引擎一次只收一趟、要等回覆才送下一趟。電腦忙或視窗
+ * 在背景時，一趟來回只要超過 85 ms，引擎閒著字幕也會越積越多，而且追不回來。
+ * 併起來送，一趟就能消化一整段積壓；沒有積壓時照樣一塊一塊送，不會變慢。
+ * 上限讓字幕與「還有約 N 秒」在消化積壓時仍持續更新，不會被當成引擎卡死。
+ */
+const MAX_PUSH_SAMPLES = SAMPLE_RATE * 2;
+
+/** 排在佇列尾端、還沒送出、可以再併進聲音的那一趟。 */
+interface PendingPush {
+  chunks: Int16Array[];
+  samples: number;
+  sent: Promise<void>;
+}
+
 function hasUsableParakeetModel(status: ParakeetStatus): boolean {
   if (status.model_loaded || status.model_present) return true;
   return status.variants?.some((variant) => variant.present) ?? false;
@@ -72,6 +89,7 @@ export class AsrPipeline {
   // 解完這一塊才回來，所以兩者的差就是「字幕落後幾秒」。
   private enqueuedSamples = 0;
   private processedSamples = 0;
+  private openPush: PendingPush | null = null;
   private fallbackAccumulator = new SentenceAccumulator();
   private startedAt = 0;
   private lastAudioEndSec = 0;
@@ -149,6 +167,8 @@ export class AsrPipeline {
   // Recorder callbacks are fire-and-forget. Queue native calls in capture
   // order so neither pause nor stop can overtake an in-flight audio push.
   private enqueue(operation: () => Promise<void>): Promise<void> {
+    // Audio that arrives after this operation must not join a push queued before it.
+    this.openPush = null;
     const task = this.pending.then(operation);
     this.pending = task.catch(error => console.warn('[asrPipeline] operation failed:', error));
     return task;
@@ -161,30 +181,44 @@ export class AsrPipeline {
 
   pushAudio(pcm: Int16Array): Promise<void> {
     this.enqueuedSamples += pcm.length;
-    return this.enqueue(async () => {
-      if (!this.sessionId || pcm.length === 0) {
-        this.processedSamples += pcm.length;
-        return;
-      }
-      try {
-        if (!this.decoderId) {
-          // Reuse the loaded model. Only open a new decoder on actual
-          // resumed audio, never on a paused stop or an empty resume.
-          const sessionId = crypto.randomUUID();
-          await invoke('asr_start_session', { sessionId, preferredVariant: null });
-          this.decoderId = sessionId;
-        }
-        this.decoderSamples += pcm.length;
-        await invoke('asr_push_audio', {
-          sessionId: this.decoderId,
-          pcm: Array.from(pcm),
-        });
-      } catch (error) {
-        console.warn('[asrPipeline] pushAudio failed:', error);
-      } finally {
-        this.processedSamples += pcm.length;
-      }
+    const open = this.openPush;
+    if (open && open.samples + pcm.length <= MAX_PUSH_SAMPLES) {
+      open.chunks.push(pcm);
+      open.samples += pcm.length;
+      return open.sent;
+    }
+    const push: PendingPush = { chunks: [pcm], samples: pcm.length, sent: Promise.resolve() };
+    push.sent = this.enqueue(() => {
+      if (this.openPush === push) this.openPush = null;
+      return this.sendAudio(push);
     });
+    this.openPush = push;
+    return push.sent;
+  }
+
+  private async sendAudio({ chunks, samples }: PendingPush): Promise<void> {
+    if (!this.sessionId || samples === 0) {
+      this.processedSamples += samples;
+      return;
+    }
+    try {
+      if (!this.decoderId) {
+        // Reuse the loaded model. Only open a new decoder on actual
+        // resumed audio, never on a paused stop or an empty resume.
+        const sessionId = crypto.randomUUID();
+        await invoke('asr_start_session', { sessionId, preferredVariant: null });
+        this.decoderId = sessionId;
+      }
+      this.decoderSamples += samples;
+      await invoke('asr_push_audio', {
+        sessionId: this.decoderId,
+        pcm: chunks.flatMap((chunk) => Array.from(chunk)),
+      });
+    } catch (error) {
+      console.warn('[asrPipeline] pushAudio failed:', error);
+    } finally {
+      this.processedSamples += samples;
+    }
   }
 
   pause(): Promise<void> {
