@@ -28,6 +28,7 @@ struct GoogleTranslateData {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GoogleTranslation {
     translated_text: String,
     detected_source_language: Option<String>,
@@ -239,6 +240,28 @@ mod tests {
         assert_eq!(request.headers()["x-goog-api-key"], "fake-key-not-real");
         assert!(!format!("{request:?}").contains("fake-key-not-real"));
         assert!(google_api_request(&client, "bad\nkey").is_err());
+    }
+
+    #[test]
+    fn reads_the_response_format_google_documents() {
+        // https://cloud.google.com/translate/docs/reference/rest/v2/translate
+        let with_detection = r#"{
+          "data": {
+            "translations": [
+              { "translatedText": "Hallo Welt", "detectedSourceLanguage": "en", "model": "nmt" }
+            ]
+          }
+        }"#;
+        let parsed: GoogleTranslateResponse = serde_json::from_str(with_detection).unwrap();
+        let first = &parsed.data.translations[0];
+        assert_eq!(first.translated_text, "Hallo Welt");
+        assert_eq!(first.detected_source_language.as_deref(), Some("en"));
+
+        // The app always sends `source`, and then Google leaves the detected
+        // language out.
+        let without_detection = r#"{"data":{"translations":[{"translatedText":"你好，世界"}]}}"#;
+        let parsed: GoogleTranslateResponse = serde_json::from_str(without_detection).unwrap();
+        assert_eq!(parsed.data.translations[0].translated_text, "你好，世界");
     }
 
     #[tokio::test]
