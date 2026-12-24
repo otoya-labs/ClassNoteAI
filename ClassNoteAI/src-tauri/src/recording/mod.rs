@@ -32,12 +32,14 @@
 //!   is what makes the recovery / stitching logic actually testable from
 //!   `cargo test --lib`, which is the whole point of PR #38.
 
+pub mod storage_check;
 pub mod video_import;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use storage_check::describe_io_error;
 
 /// Default assumptions if no sidecar is present. Matches what the frontend
 /// AudioRecorder emits for `originalPcmData` (mic native rate → resampled
@@ -160,24 +162,58 @@ fn read_meta_or_default(in_progress_dir: &Path, lecture_id: &str) -> RecordingMe
         .unwrap_or_default()
 }
 
+/// What an append left on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AppendOutcome {
+    /// Cumulative bytes in the in-progress file.
+    pub bytes: u64,
+    /// Samples of silence inserted because the file was shorter than
+    /// `start_sample` said it should be.
+    pub filled_samples: u64,
+}
+
 /// Append bytes of PCM (i16 little-endian) to the in-progress file.
 ///
-/// First call creates the file and writes the sidecar meta. Subsequent
-/// calls append. Returns cumulative bytes on disk so the frontend can
-/// surface "N minutes of audio persisted" to the user if needed.
-pub fn append_pcm_chunk_inner(
+/// `start_sample` is where these samples belong in the recording. A caller
+/// that had to drop audio, or whose file vanished with an external disk,
+/// gets silence for the missing part, so later audio still lines up with the
+/// captions. Bytes past `start_sample` are the remains of a failed append and
+/// are cut off. `None` appends to whatever is there.
+///
+/// A failed append leaves the file as it was, so a retry cannot store the
+/// same audio twice.
+pub fn append_pcm_at_inner(
     in_progress_dir: &Path,
     lecture_id: &str,
     samples: &[i16],
     sample_rate: u32,
     channels: u16,
-) -> std::io::Result<u64> {
+    start_sample: Option<u64>,
+) -> std::io::Result<AppendOutcome> {
     let lecture_id = validate_lecture_id(lecture_id)?;
     fs::create_dir_all(in_progress_dir)?;
     let p = pcm_path(in_progress_dir, lecture_id);
-    let is_new = !p.exists();
+
+    // The sidecar goes first and must succeed. Without it a recovered
+    // recording is assumed to be 16 kHz and plays at a third of its speed.
+    // A disk that filled up during the first append used to leave exactly
+    // that: a PCM file whose sidecar was never retried.
+    let meta_file = meta_path(in_progress_dir, lecture_id);
+    let meta_ok = p.exists()
+        && fs::read_to_string(&meta_file)
+            .is_ok_and(|raw| serde_json::from_str::<RecordingMeta>(&raw).is_ok());
+    if !meta_ok {
+        let meta = RecordingMeta {
+            sample_rate,
+            channels,
+            started_at: chrono::Utc::now().to_rfc3339(),
+        };
+        fs::write(&meta_file, serde_json::to_string_pretty(&meta)?)?;
+    }
 
     let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
+    let before = f.metadata()?.len();
+    let start = start_sample.map_or(before, |n| n * 2);
     // i16 little-endian is the WAV PCM canonical encoding. Keeping the
     // on-disk bytes in the same format that WAV wants means finalize is
     // a pure prefix-with-header operation — no conversion.
@@ -185,21 +221,22 @@ pub fn append_pcm_chunk_inner(
     for &s in samples {
         buf.extend_from_slice(&s.to_le_bytes());
     }
-    f.write_all(&buf)?;
-    f.flush()?;
-
-    if is_new {
-        let meta = RecordingMeta {
-            sample_rate,
-            channels,
-            started_at: chrono::Utc::now().to_rfc3339(),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&meta) {
-            let _ = fs::write(meta_path(in_progress_dir, lecture_id), json);
+    let written = (|| {
+        if start != before {
+            f.set_len(start)?; // Extending fills with zeros, i.e. silence.
         }
+        f.write_all(&buf)?;
+        f.flush()
+    })();
+    if let Err(e) = written {
+        let _ = f.set_len(before.min(start));
+        return Err(e);
     }
 
-    Ok(fs::metadata(&p).map(|m| m.len()).unwrap_or(0))
+    Ok(AppendOutcome {
+        bytes: start + buf.len() as u64,
+        filled_samples: start.saturating_sub(before) / 2,
+    })
 }
 
 /// Append a single transcript segment to the lecture's JSONL sidecar.
@@ -349,6 +386,106 @@ fn write_wav_header<W: Write>(
     Ok(())
 }
 
+fn part_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// A WAV being written to a place the user picked, because the recording
+/// folder cannot take it. Holds what is already on disk plus the audio the
+/// frontend still has in memory, which arrives in several calls.
+pub struct RecordingCopy {
+    file: File,
+    partial: PathBuf,
+    dest: PathBuf,
+    samples: u64,
+    sample_rate: u32,
+}
+
+impl RecordingCopy {
+    /// Start with at most `disk_samples` samples of the in-progress file.
+    /// An unreadable file contributes nothing; `samples()` tells the caller.
+    pub fn begin(
+        in_progress_dir: &Path,
+        lecture_id: &str,
+        dest: &Path,
+        disk_samples: u64,
+        sample_rate: u32,
+    ) -> std::io::Result<Self> {
+        use std::io::Read;
+        let lecture_id = validate_lecture_id(lecture_id)?;
+        let partial = part_path(dest);
+        let mut copy = Self {
+            file: File::create(&partial)?,
+            partial,
+            dest: dest.to_path_buf(),
+            samples: 0,
+            sample_rate,
+        };
+        write_wav_header(&mut copy.file, 0, sample_rate, 1)?;
+        if let Ok(input) = File::open(pcm_path(in_progress_dir, lecture_id)) {
+            let mut input = input.take(disk_samples * 2);
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                // A failed read ends the part we can save; a failed write is
+                // the destination's problem and must be reported.
+                let n = match input.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                copy.file.write_all(&buf[..n])?;
+                copy.samples += n as u64 / 2;
+            }
+            copy.file.seek(SeekFrom::Start(44 + copy.samples * 2))?;
+        }
+        Ok(copy)
+    }
+
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    pub fn append(&mut self, leading_silence: u64, data: &[i16]) -> std::io::Result<()> {
+        let start = 44 + (self.samples + leading_silence) * 2;
+        self.file.set_len(start)?;
+        self.file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity(data.len() * 2);
+        for &s in data {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        self.file.write_all(&buf)?;
+        self.samples += leading_silence + data.len() as u64;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<u64> {
+        if self.samples == 0 {
+            // The recording folder is gone and memory held nothing either.
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let size = u32::try_from(self.samples * 2).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "recording is too large for a single WAV file",
+            )
+        })?;
+        self.file.set_len(44 + u64::from(size))?;
+        self.file.seek(SeekFrom::Start(0))?;
+        write_wav_header(&mut self.file, size, self.sample_rate, 1)?;
+        self.file.sync_all()?;
+        fs::rename(&self.partial, &self.dest)?;
+        Ok(self.samples)
+    }
+}
+
+impl Drop for RecordingCopy {
+    fn drop(&mut self) {
+        // Already renamed after a successful finish().
+        let _ = fs::remove_file(&self.partial);
+    }
+}
+
 /// Read the in-progress PCM, wrap as WAV, write to `final_path`, delete
 /// the scratch. Returns the bytes of the finalized WAV file.
 pub fn finalize_recording_inner(
@@ -372,15 +509,26 @@ pub fn finalize_recording_inner(
         fs::create_dir_all(parent)?;
     }
     let mut input = File::open(&p)?;
-    let mut output = File::create(final_path)?;
-    write_wav_header(
-        &mut output,
-        data_size as u32,
-        meta.sample_rate,
-        meta.channels,
-    )?;
-    std::io::copy(&mut input, &mut output)?;
-    output.flush()?;
+    // Build it under another name: a copy cut short by a full disk must not
+    // be picked up later as the lecture's finished WAV.
+    let partial = part_path(final_path);
+    let copied = (|| {
+        let mut output = File::create(&partial)?;
+        write_wav_header(
+            &mut output,
+            data_size as u32,
+            meta.sample_rate,
+            meta.channels,
+        )?;
+        std::io::copy(&mut input, &mut output)?;
+        output.flush()?;
+        drop(output);
+        fs::rename(&partial, final_path)
+    })();
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&partial);
+        return Err(e);
+    }
 
     // Clean up the scratch files. Best-effort — the finalized WAV is
     // already safely on disk, so partial cleanup won't lose anything.
@@ -461,10 +609,87 @@ pub async fn append_pcm_chunk(
     data: Vec<i16>,
     sample_rate: u32,
     channels: u16,
-) -> Result<u64, String> {
+    start_sample: Option<u64>,
+) -> Result<AppendOutcome, String> {
     let dir = crate::paths::get_in_progress_audio_dir()?;
-    append_pcm_chunk_inner(&dir, &lecture_id, &data, sample_rate, channels)
-        .map_err(|e| format!("Failed to append PCM chunk: {}", e))
+    append_pcm_at_inner(
+        &dir,
+        &lecture_id,
+        &data,
+        sample_rate,
+        channels,
+        start_sample,
+    )
+    .map_err(|e| describe_io_error("Failed to append PCM chunk", &e))
+}
+
+/// Try the recording folders before the microphone opens. Returns how many
+/// samples an earlier attempt at this lecture already left on disk.
+#[tauri::command]
+pub async fn check_recording_storage(lecture_id: String) -> Result<u64, String> {
+    let audio = crate::paths::get_audio_dir()?;
+    let in_progress = crate::paths::get_in_progress_audio_dir()?;
+    storage_check::check_writable(&audio, &in_progress)?;
+    let id = validate_lecture_id(&lecture_id).map_err(|e| e.to_string())?;
+    Ok(fs::metadata(pcm_path(&in_progress, id)).map_or(0, |m| m.len() / 2))
+}
+
+/// Give back the space held for saving captions. See `storage_check`.
+#[tauri::command]
+pub async fn release_recording_reserve() -> Result<(), String> {
+    storage_check::release_reserve(&crate::paths::get_in_progress_audio_dir()?);
+    Ok(())
+}
+
+static RECORDING_COPY: std::sync::Mutex<Option<RecordingCopy>> = std::sync::Mutex::new(None);
+
+/// Start saving a recording to a place the user picked. Returns the number
+/// of samples taken from the recording folder.
+#[tauri::command]
+pub async fn begin_recording_copy(
+    app: tauri::AppHandle,
+    lecture_id: String,
+    dest_path: String,
+    disk_samples: u64,
+    sample_rate: u32,
+) -> Result<u64, String> {
+    use tauri_plugin_fs::FsExt;
+    let dest = Path::new(&dest_path);
+    // The save dialog adds the chosen path to this scope. Anything else did
+    // not come from the user, so this is not a way to write arbitrary files.
+    if !app.fs_scope().is_allowed(dest) {
+        return Err("Rejected dest_path: not chosen in a save dialog".into());
+    }
+    let dir = crate::paths::get_in_progress_audio_dir()?;
+    let mut slot = RECORDING_COPY.lock().map_err(|e| e.to_string())?;
+    *slot = None; // Drop an abandoned attempt before it can touch the same file.
+    let copy = RecordingCopy::begin(&dir, &lecture_id, dest, disk_samples, sample_rate)
+        .map_err(|e| describe_io_error("Failed to create the copy", &e))?;
+    let samples = copy.samples();
+    *slot = Some(copy);
+    Ok(samples)
+}
+
+#[tauri::command]
+pub async fn append_recording_copy(leading_silence: u64, data: Vec<i16>) -> Result<(), String> {
+    let mut slot = RECORDING_COPY.lock().map_err(|e| e.to_string())?;
+    let copy = slot.as_mut().ok_or("no copy in progress")?;
+    let result = copy.append(leading_silence, &data);
+    if result.is_err() {
+        *slot = None; // Removes the unfinished file.
+    }
+    result.map_err(|e| describe_io_error("Failed to write the copy", &e))
+}
+
+#[tauri::command]
+pub async fn finish_recording_copy() -> Result<u64, String> {
+    let copy = RECORDING_COPY
+        .lock()
+        .map_err(|e| e.to_string())?
+        .take()
+        .ok_or("no copy in progress")?;
+    copy.finish()
+        .map_err(|e| describe_io_error("Failed to finish the copy", &e))
 }
 
 #[tauri::command]
@@ -502,8 +727,11 @@ pub async fn finalize_recording(lecture_id: String, final_path: String) -> Resul
         ));
     }
 
-    finalize_recording_inner(&in_progress, &lecture_id, requested)
-        .map_err(|e| format!("Failed to finalize recording: {}", e))
+    let bytes = finalize_recording_inner(&in_progress, &lecture_id, requested)
+        .map_err(|e| describe_io_error("Failed to finalize recording", &e))?;
+    // Also covers recovery after a crash, which never got to release it.
+    storage_check::release_reserve(&in_progress);
+    Ok(bytes)
 }
 
 #[tauri::command]
@@ -549,6 +777,106 @@ pub async fn discard_orphaned_transcript(lecture_id: String) -> Result<(), Strin
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Append without a position, as every caller did before `start_sample`.
+    fn append_pcm_chunk_inner(
+        dir: &Path,
+        id: &str,
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> std::io::Result<u64> {
+        append_pcm_at_inner(dir, id, samples, sample_rate, channels, None).map(|o| o.bytes)
+    }
+
+    fn pcm_samples(dir: &Path, id: &str) -> Vec<i16> {
+        fs::read(pcm_path(dir, id))
+            .unwrap()
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_lost_sidecar_is_written_again_with_the_real_sample_rate() {
+        let (_tmp, dir) = fresh();
+        append_pcm_chunk_inner(&dir, "lec", &[1, 2], 48_000, 1).unwrap();
+        // What a disk that filled up during the first append leaves behind.
+        fs::write(meta_path(&dir, "lec"), "").unwrap();
+        append_pcm_chunk_inner(&dir, "lec", &[3], 48_000, 1).unwrap();
+        assert_eq!(read_meta_or_default(&dir, "lec").sample_rate, 48_000);
+    }
+
+    /// Unix: a directory opens like a file but fails on the first read, which
+    /// stops the copy after the header is written, as a full disk would.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_cut_short_leaves_no_wav_behind() {
+        let (tmp, dir) = fresh();
+        fs::create_dir_all(pcm_path(&dir, "lec")).unwrap();
+        let final_path = tmp.path().join("lecture_lec_1.wav");
+        assert!(finalize_recording_inner(&dir, "lec", &final_path).is_err());
+        assert!(
+            !final_path.exists(),
+            "a truncated WAV would be mistaken for the recording"
+        );
+        assert!(!part_path(&final_path).exists());
+        assert!(pcm_path(&dir, "lec").exists());
+    }
+
+    #[test]
+    fn a_position_past_the_end_fills_the_gap_with_silence() {
+        let (_tmp, dir) = fresh();
+        append_pcm_at_inner(&dir, "lec", &[1, 2], 48_000, 1, Some(0)).unwrap();
+        let out = append_pcm_at_inner(&dir, "lec", &[9], 48_000, 1, Some(5)).unwrap();
+        assert_eq!(out.filled_samples, 3);
+        assert_eq!(out.bytes, 12);
+        assert_eq!(pcm_samples(&dir, "lec"), [1, 2, 0, 0, 0, 9]);
+    }
+
+    #[test]
+    fn a_position_before_the_end_replaces_a_half_written_append() {
+        let (_tmp, dir) = fresh();
+        append_pcm_at_inner(&dir, "lec", &[1, 2], 48_000, 1, Some(0)).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(pcm_path(&dir, "lec"))
+            .unwrap();
+        f.write_all(&[7, 7, 7]).unwrap(); // Cut in the middle of a sample.
+        append_pcm_at_inner(&dir, "lec", &[3, 4], 48_000, 1, Some(2)).unwrap();
+        assert_eq!(pcm_samples(&dir, "lec"), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_copy_joins_the_disk_part_and_the_memory_part() {
+        let (tmp, dir) = fresh();
+        append_pcm_chunk_inner(&dir, "lec", &[1, 2, 3], 48_000, 1).unwrap();
+        let dest = tmp.path().join("copy.wav");
+        // Only two samples are known to be good.
+        let mut copy = RecordingCopy::begin(&dir, "lec", &dest, 2, 48_000).unwrap();
+        assert_eq!(copy.samples(), 2);
+        copy.append(1, &[8]).unwrap();
+        copy.append(0, &[9]).unwrap();
+        assert!(!dest.exists(), "nothing half-finished under the real name");
+        assert_eq!(copy.finish().unwrap(), 5);
+        let mut wav = hound::WavReader::open(&dest).unwrap();
+        assert_eq!(wav.spec().sample_rate, 48_000);
+        let got: Vec<i16> = wav.samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(got, [1, 2, 0, 8, 9]);
+        assert!(pcm_path(&dir, "lec").exists(), "the original stays");
+    }
+
+    #[test]
+    fn an_abandoned_copy_removes_its_unfinished_file_only() {
+        let (tmp, dir) = fresh();
+        let dest = tmp.path().join("copy.wav");
+        fs::write(&dest, "older file").unwrap();
+        let copy = RecordingCopy::begin(&dir, "missing", &dest, 100, 48_000).unwrap();
+        assert_eq!(copy.samples(), 0);
+        drop(copy);
+        assert!(!part_path(&dest).exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "older file");
+    }
 
     fn fresh() -> (TempDir, PathBuf) {
         let tmp = TempDir::new().unwrap();

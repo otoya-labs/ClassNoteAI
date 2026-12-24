@@ -7,6 +7,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { AudioProcessor } from '../utils/audioProcessor';
 import { mediaPermissionService } from './mediaPermissionService';
 import { toastService } from './toastService';
+import {
+  MAX_UNSAVED_MINUTES,
+  RecordingStorageError,
+  storageProblemOf,
+  type StorageProblem,
+} from './recordingStorage';
 import type { DevAudioFileStream } from './devAudioFileSource';
 
 export interface AudioRecorderConfig {
@@ -25,6 +31,18 @@ export interface AudioInputDeviceInfo {
   deviceId?: string;
   label: string;
   sampleRate?: number;
+}
+
+/** 錄音有沒有順利寫進硬碟。 */
+export interface PersistenceStatus {
+  /** 目前寫不進去的原因；null 代表都寫進去了。 */
+  problem: StorageProblem | null;
+  /** 已經寫進硬碟的秒數。 */
+  diskSec: number;
+  /** 只在記憶體、還沒寫進硬碟的秒數。 */
+  unsavedSec: number;
+  /** 救不回來的秒數；在錄音裡以靜音補位，時間才對得上字幕。 */
+  lostSec: number;
 }
 
 export type AudioRecorderStatus = 'idle' | 'recording' | 'paused' | 'stopped' | 'error';
@@ -101,21 +119,26 @@ export class AudioRecorder {
   // persistence is disabled (e.g. during a mic-test / calibration run).
   private persistLectureId: string | null = null;
   private persistPending: Int16Array[] = [];
-  private persistWrite: Promise<void> | null = null;
+  private persistWrite: Promise<unknown> | null = null;
   private persistTimer: ReturnType<typeof setInterval> | null = null;
-  /** Consecutive flush failures. After N in a row we disable persistence
-   *  for the rest of the session instead of silently accumulating samples
-   *  in JS heap until the tab OOMs. */
-  private persistConsecutiveFailures = 0;
-  private persistDisabled = false;
+  private persistWriteStartedAt = 0;
+  private persistProblem: StorageProblem | null = null;
+  private onPersistenceCallback: ((status: PersistenceStatus) => void) | null = null;
+  /** Samples already in the file before this session; null if unknown. */
+  private persistBase: number | null = null;
+  /** Samples this session has put in the file, silence included. */
+  private persistedSamples = 0;
+  /** Dropped samples that belong right before `persistPending`. */
+  private persistGap = 0;
+  private persistLostSamples = 0;
+  private finalizing: Promise<string> | null = null;
+  private finalizedPath: string | null = null;
   private static readonly PERSIST_FLUSH_MS = 5_000;
-  private static readonly PERSIST_MAX_CONSECUTIVE_FAILURES = 5;
+  /** One IPC call carries at most this much, so retrying a long backlog
+   *  does not serialise all of it every five seconds. */
+  private static readonly PERSIST_SLICE_SECONDS = 10;
+  private static readonly PERSIST_STALL_MS = 10_000;
   private static readonly IN_MEMORY_FALLBACK_SECONDS = 120;
-  /** Hard cap on how many samples we'll hold in memory waiting to be
-   *  flushed. ~10 minutes of 48 kHz mono i16 = ~55 MB; above that we
-   *  refuse to retry and fall back to in-memory-only persistence so
-   *  the tab stays responsive. */
-  private static readonly PERSIST_MAX_PENDING_SAMPLES = 48_000 * 60 * 10;
 
   // 音頻處理器（用於格式轉換）
   private audioProcessor!: AudioProcessor;
@@ -325,7 +348,7 @@ export class AudioRecorder {
     // Queue a copy for crash-safe disk flush. The queue is drained by
     // the periodic timer; we don't invoke Tauri per chunk because that
     // would bombard the IPC bus every ~20-40ms.
-    if (this.persistLectureId && !this.persistDisabled) {
+    if (this.persistLectureId) {
       this.persistPending.push(originalPcmData);
     }
 
@@ -361,17 +384,74 @@ export class AudioRecorder {
    * the partial recording is still on disk and can be recovered on
    * next launch via `find_orphaned_recordings`.
    *
+   * `existingSamples` is what `checkRecordingStorage` found on disk for
+   * this lecture. Knowing it lets every write say where it belongs.
+   *
    * Safe to call while already recording — the timer is idempotent.
    */
-  public enablePersistence(lectureId: string): void {
+  public enablePersistence(lectureId: string, existingSamples: number | null = null): void {
     this.persistLectureId = lectureId;
     this.persistPending = [];
-    this.persistConsecutiveFailures = 0;
-    this.persistDisabled = false;
+    this.persistProblem = null;
+    this.persistBase = existingSamples;
+    this.persistedSamples = 0;
+    this.persistGap = 0;
+    this.persistLostSamples = 0;
+    this.finalizedPath = null;
     if (this.persistTimer) return;
-    this.persistTimer = setInterval(() => {
+    this.persistTimer = setInterval(() => this.persistTick(), AudioRecorder.PERSIST_FLUSH_MS);
+  }
+
+  /** 寫不進硬碟、狀況更新、恢復寫入時通知。 */
+  onPersistenceChange(callback: (status: PersistenceStatus) => void): void {
+    this.onPersistenceCallback = callback;
+  }
+
+  getPersistenceStatus(): PersistenceStatus {
+    const rate = this.persistRate();
+    return {
+      problem: this.persistProblem,
+      diskSec: this.persistedSamples / rate,
+      unsavedSec: this.pendingSamples() / rate,
+      lostSec: this.persistLostSamples / rate,
+    };
+  }
+
+  private persistRate(): number {
+    return this.recordingSampleRate || this.config.sampleRate;
+  }
+
+  private pendingSamples(): number {
+    return this.persistPending.reduce((n, c) => n + c.length, 0);
+  }
+
+  private reportPersistence(problem: StorageProblem | null): void {
+    // Nothing to say while everything keeps working.
+    if (!problem && !this.persistProblem) return;
+    this.persistProblem = problem;
+    this.onPersistenceCallback?.(this.getPersistenceStatus());
+  }
+
+  private persistTick(): void {
+    this.trimPending();
+    if (!this.persistWrite) {
       void this.flushPersistPending();
-    }, AudioRecorder.PERSIST_FLUSH_MS);
+    } else if (Date.now() - this.persistWriteStartedAt >= AudioRecorder.PERSIST_STALL_MS) {
+      // A disk that hangs never rejects the write, so nobody would be told.
+      this.reportPersistence('stalled');
+    }
+  }
+
+  /** Keep memory bounded: beyond the limit the oldest unsaved audio goes. */
+  private trimPending(): void {
+    const max = this.persistRate() * 60 * MAX_UNSAVED_MINUTES;
+    let total = this.pendingSamples();
+    while (total > max && this.persistPending.length > 1) {
+      const dropped = this.persistPending.shift()!.length;
+      total -= dropped;
+      this.persistGap += dropped;
+      this.persistLostSamples += dropped;
+    }
   }
 
   /** Stop periodic persistence without finalizing. Keeps the .pcm
@@ -389,82 +469,81 @@ export class AudioRecorder {
   /** Drain the pending queue to disk immediately. Invoked by the timer
    *  and by finalize / stop.
    *
-   *  Failure policy (v0.5.2 review fix): retry on transient failures but
-   *  give up after N consecutive failures OR when the pending buffer
-   *  exceeds PERSIST_MAX_PENDING_SAMPLES. Without this, a persistently-
-   *  broken Rust side (disk full, permission denied, deleted dir) would
-   *  cause the pending array to grow without bound — each 5s tick
-   *  re-serialising the whole thing and ballooning memory until the tab
-   *  died. After the hard cap, persistence is disabled for the rest of
-   *  the session; recording continues with bounded in-memory fallback. */
+   *  A failed write keeps its samples and is tried again on the next tick
+   *  for as long as the recording runs, so a disk that comes back is simply
+   *  written to again. `trimPending` keeps the queue bounded meanwhile. */
   private async flushPersistPending(): Promise<void> {
     const lectureId = this.persistLectureId;
     if (!lectureId) return;
     // A timer may already have emptied persistPending into an IPC call.
     // Wait for that write before sending the tail or wrapping the PCM.
     while (this.persistWrite) await this.persistWrite;
-    if (this.persistLectureId !== lectureId || this.persistDisabled || !this.persistPending.length) return;
-    this.persistWrite = this.appendPending(lectureId);
-    try {
-      await this.persistWrite;
-    } finally {
-      this.persistWrite = null;
+    while (this.persistLectureId === lectureId && this.persistPending.length) {
+      const write = this.appendSlice(lectureId);
+      this.persistWrite = write;
+      this.persistWriteStartedAt = Date.now();
+      try {
+        if (!await write) return;
+      } finally {
+        this.persistWrite = null;
+      }
     }
   }
 
-  private async appendPending(lectureId: string): Promise<void> {
-    const pending = this.persistPending;
-    this.persistPending = [];
-    const total = pending.reduce((n, c) => n + c.length, 0);
-    const merged = new Int16Array(total);
+  /** Write the oldest slice of the queue. Resolves to whether it worked. */
+  private async appendSlice(lectureId: string): Promise<boolean> {
+    const rate = this.persistRate();
+    const { data, gap } = this.takeSlice();
+    try {
+      const result = await invoke<{ filled_samples?: number } | null>('append_pcm_chunk', {
+        lectureId,
+        data: Array.from(data),
+        sampleRate: rate,
+        channels: 1,
+        startSample: this.persistBase === null
+          ? undefined
+          : this.persistBase + this.persistedSamples + gap,
+      });
+      if (this.persistLectureId !== lectureId) return false;
+      this.persistedSamples += gap + data.length;
+      // More silence than we asked for: the file itself lost its content,
+      // e.g. it was on a disk that was swapped.
+      this.persistLostSamples += Math.max(0, (result?.filled_samples ?? gap) - gap);
+      if (!this.persistPending.length) this.reportPersistence(null);
+      return true;
+    } catch (err) {
+      if (this.persistLectureId !== lectureId) return false;
+      console.warn('[AudioRecorder] persist flush failed, will retry:', err);
+      if (this.persistGap > 0) {
+        // The queue overflowed during this write. The slice is older than
+        // what was dropped, so it goes too.
+        this.persistGap += gap + data.length;
+        this.persistLostSamples += data.length;
+      } else {
+        this.persistGap = gap;
+        this.persistPending.unshift(data);
+      }
+      this.reportPersistence(storageProblemOf(err));
+      return false;
+    }
+  }
+
+  private takeSlice(): { data: Int16Array; gap: number } {
+    const max = this.persistRate() * AudioRecorder.PERSIST_SLICE_SECONDS;
+    let count = 0;
+    let total = 0;
+    while (count < this.persistPending.length && total < max) {
+      total += this.persistPending[count++].length;
+    }
+    const data = new Int16Array(total);
     let offset = 0;
-    for (const c of pending) {
-      merged.set(c, offset);
+    for (const c of this.persistPending.splice(0, count)) {
+      data.set(c, offset);
       offset += c.length;
     }
-    const sr = this.recordingSampleRate || this.config.sampleRate;
-    try {
-      await invoke('append_pcm_chunk', {
-        lectureId,
-        data: Array.from(merged),
-        sampleRate: sr,
-        channels: 1,
-      });
-      // Success — reset the failure counter so a later hiccup gets N
-      // fresh chances instead of using up a budget burnt earlier.
-      if (this.persistLectureId === lectureId) this.persistConsecutiveFailures = 0;
-    } catch (err) {
-      if (this.persistLectureId !== lectureId) return;
-      this.persistConsecutiveFailures += 1;
-      console.warn(
-        `[AudioRecorder] persist flush failed (${this.persistConsecutiveFailures}/${AudioRecorder.PERSIST_MAX_CONSECUTIVE_FAILURES}):`,
-        err,
-      );
-
-      // Decide whether to retry. Retrying means putting samples back at
-      // the head; giving up means dropping them from the persist queue.
-      const hitFailureCap =
-        this.persistConsecutiveFailures >= AudioRecorder.PERSIST_MAX_CONSECUTIVE_FAILURES;
-      const projectedPending =
-        merged.length + this.persistPending.reduce((n, c) => n + c.length, 0);
-      const hitSizeCap = projectedPending > AudioRecorder.PERSIST_MAX_PENDING_SAMPLES;
-
-      if (hitFailureCap || hitSizeCap) {
-        console.error(
-          `[AudioRecorder] Giving up on disk persistence for this session ` +
-            `(failures=${this.persistConsecutiveFailures}, pending_samples=${projectedPending}). ` +
-            `Recording will keep only the recent in-memory fallback window.`,
-        );
-        this.persistDisabled = true;
-        // Drop the merged samples; the bounded fallback window may still have recent audio.
-        return;
-      }
-
-      // Transient retry: re-prepend the merged buffer. Losing 5 s of
-      // already-in-memory audio on a disk hiccup is worse than the
-      // memory cost of keeping it for one more tick.
-      this.persistPending.unshift(merged);
-    }
+    const gap = this.persistGap;
+    this.persistGap = 0;
+    return { data, gap };
   }
 
   /**
@@ -476,19 +555,29 @@ export class AudioRecorder {
    * in JS memory on the way out.
    */
   public async finalizeToDisk(finalPath: string): Promise<string | null> {
-    if (!this.persistLectureId) return null;
-    const lectureId = this.persistLectureId;
+    // An earlier call may have finished after its caller stopped waiting.
+    if (!this.persistLectureId) return this.finalizedPath;
+    this.finalizing ??= this.finalize(this.persistLectureId, finalPath).finally(() => {
+      this.finalizing = null;
+    });
+    return this.finalizing;
+  }
+
+  private async finalize(lectureId: string, finalPath: string): Promise<string> {
     if (this.persistTimer) {
       clearInterval(this.persistTimer);
       this.persistTimer = null;
     }
     await this.flushPersistPending();
-    if (this.persistLectureId !== lectureId || this.persistDisabled || this.persistPending.length) {
-      throw new Error('錄音尚未完整寫入磁碟，已保留暫存音檔。');
+    if (this.persistLectureId !== lectureId || this.persistPending.length) {
+      throw new RecordingStorageError('錄音尚未完整寫入磁碟。', this.persistProblem ?? 'other');
     }
     try {
       await invoke('finalize_recording', { lectureId, finalPath });
-      if (this.persistLectureId === lectureId) this.disablePersistence();
+      if (this.persistLectureId === lectureId) {
+        this.disablePersistence();
+        this.finalizedPath = finalPath;
+      }
       return finalPath;
     } catch (err) {
       console.error('[AudioRecorder] finalize_recording failed:', err);
@@ -497,12 +586,47 @@ export class AudioRecorder {
   }
 
   /**
+   * Save the whole recording to a place the user picked: the part already
+   * on disk plus the part still in memory. Nothing is removed here, so a
+   * failed copy costs nothing. Returns the seconds the copy is missing,
+   * which is more than 0 when the recording folder cannot even be read.
+   */
+  public async copyTo(destPath: string): Promise<number> {
+    const lectureId = this.persistLectureId;
+    if (!lectureId) throw new Error('沒有還沒存好的錄音。');
+    if (this.persistWrite) {
+      throw new RecordingStorageError('a write to the recording folder is still pending', 'stalled');
+    }
+    const rate = this.persistRate();
+    const expected = (this.persistBase ?? 0) + this.persistedSamples;
+    const onDisk = await invoke<number>('begin_recording_copy', {
+      lectureId, destPath, diskSamples: expected, sampleRate: rate,
+    });
+    const max = rate * AudioRecorder.PERSIST_SLICE_SECONDS;
+    let leadingSilence = this.persistGap;
+    let slice: number[] = [];
+    const send = async () => {
+      if (!slice.length) return;
+      await invoke('append_recording_copy', { leadingSilence, data: slice });
+      leadingSilence = 0;
+      slice = [];
+    };
+    for (const chunk of [...this.persistPending]) {
+      for (const sample of chunk) slice.push(sample);
+      if (slice.length >= max) await send();
+    }
+    await send();
+    await invoke('finish_recording_copy');
+    return Math.max(0, expected - onDisk) / rate;
+  }
+
+  /**
    * Best-effort safety flush for "risky" moments such as page hide,
    * pause, or before-unload. Returns true when persistence is active
    * and the recorder attempted to drain its pending PCM queue.
    */
   public async flushPersistenceNow(): Promise<boolean> {
-    if (!this.persistLectureId || this.persistDisabled) return false;
+    if (!this.persistLectureId) return false;
     await this.flushPersistPending();
     return true;
   }
@@ -884,6 +1008,7 @@ export class AudioRecorder {
     this.onChunkCallback = null;
     this.onStatusChangeCallback = null;
     this.onErrorCallback = null;
+    this.onPersistenceCallback = null;
     this.recordedChunks = [];
     this.bufferedSampleCount = 0;
     this.totalRecordedSamples = 0;

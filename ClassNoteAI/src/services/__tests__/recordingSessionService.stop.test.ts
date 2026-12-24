@@ -11,7 +11,7 @@
  *
  * Failure policy assertions:
  *   • Step 1 fail → non-fatal, pipeline continues
- *   • Step 2 fail → fatal, stopPhase=failed, dispatch stop, early return
+ *   • Step 2 fail → stopPhase=failed, dispatch stop; step 3 still runs
  *   • Step 3 saveSubtitles fail → fatal, same as step 2
  *   • Step 3 globalSearch invalidate fail → non-fatal, continues to step 4
  *   • Step 4 / Step 5 background failures → tracker fail; status stays done
@@ -557,7 +557,7 @@ describe('stop() · 6-step pipeline', () => {
         expect(path.endsWith('.wav')).toBe(true);
     });
 
-    it('Step 2 finalize failure is fatal — stopPhase=failed, dispatch stop, early return', async () => {
+    it('Step 2 finalize failure → stopPhase=failed, dispatch stop, captions still saved', async () => {
         const events = captureRecordingChangeEvents();
         mockRecorderInstance.finalizeToDisk = vi.fn(async () => {
             throw new Error('disk full');
@@ -565,9 +565,10 @@ describe('stop() · 6-step pipeline', () => {
         await recordingSessionService.start('c', 'lecture-1');
         await recordingSessionService.stop();
 
-        // Pipeline aborted: step 3 (saveSubtitles) and step 6 (saveLecture)
-        // never ran, but `stop` event still fired.
-        expect(storageMockState.saveSubtitlesCalls).toHaveLength(0);
+        // Step 6 (saveLecture) never ran, but `stop` event still fired.
+        // Step 3 (saveSubtitles) used to be skipped as well, which threw away
+        // the captions of the whole lecture together with the audio.
+        expect(storageMockState.saveSubtitlesCalls).toHaveLength(1);
         expect(storageMockState.saveLectureCalls).toHaveLength(0);
         expect(recordingSessionService.getState().stopPhase).toBe('failed');
         expect(recordingSessionService.getState().status).toBe('stopped');

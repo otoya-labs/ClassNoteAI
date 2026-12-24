@@ -37,6 +37,18 @@ describe('recordingRecoveryService.recoverTranscript', () => {
     expect(saveCall).toBeUndefined();
   });
 
+  it('does not replace captions that were saved when only the audio failed', async () => {
+    setMockInvokeResult('read_orphaned_transcript', [
+      { id: 'a', timestamp: 1, text_en: 'hello', type: 'rough' },
+      { id: 'b', timestamp: 2, text_en: 'world', type: 'rough' },
+    ]);
+    setMockInvokeResult('get_subtitles', [{ id: 'a', text_en: 'hello', text_zh: '你好' }]);
+    expect(await recordingRecoveryService.recoverTranscript('lec')).toBe(2);
+    const saves = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'save_subtitles');
+    expect(saves).toHaveLength(1);
+    expect((saves[0][1] as { subtitles: { id: string }[] }).subtitles.map(s => s.id)).toEqual(['b']);
+  });
+
   it('imports every well-formed segment into sqlite via save_subtitles', async () => {
     setMockInvokeResult('read_orphaned_transcript', [
       {
@@ -116,7 +128,8 @@ describe('recordingRecoveryService.recover (full flow)', () => {
   it('imports subtitles before WAV conversion and deletes the sidecar only after saving the lecture', async () => {
     const path = await recordingRecoveryService.recover('lec-flow', 90);
     expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toEqual([
-      'get_lecture', 'read_orphaned_transcript', 'save_subtitles', 'get_audio_dir',
+      // get_subtitles is a read: captions already in the database must survive.
+      'get_lecture', 'read_orphaned_transcript', 'get_subtitles', 'save_subtitles', 'get_audio_dir',
       'finalize_recording', 'save_lecture', 'discard_orphaned_transcript',
     ]);
     expect(invoke).toHaveBeenCalledWith('save_subtitles', expect.objectContaining({
