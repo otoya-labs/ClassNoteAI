@@ -110,7 +110,7 @@ jobs:
 
   pr-check-macos:
     name: pr-check-macos
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
