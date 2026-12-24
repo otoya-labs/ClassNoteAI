@@ -32,6 +32,7 @@
 //!   is what makes the recovery / stitching logic actually testable from
 //!   `cargo test --lib`, which is the whole point of PR #38.
 
+mod pcm_file;
 pub mod storage_check;
 pub mod video_import;
 
@@ -211,31 +212,10 @@ pub fn append_pcm_at_inner(
         fs::write(&meta_file, serde_json::to_string_pretty(&meta)?)?;
     }
 
-    let mut f = OpenOptions::new().create(true).append(true).open(&p)?;
-    let before = f.metadata()?.len();
-    let start = start_sample.map_or(before, |n| n * 2);
-    // i16 little-endian is the WAV PCM canonical encoding. Keeping the
-    // on-disk bytes in the same format that WAV wants means finalize is
-    // a pure prefix-with-header operation — no conversion.
-    let mut buf = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    let written = (|| {
-        if start != before {
-            f.set_len(start)?; // Extending fills with zeros, i.e. silence.
-        }
-        f.write_all(&buf)?;
-        f.flush()
-    })();
-    if let Err(e) = written {
-        let _ = f.set_len(before.min(start));
-        return Err(e);
-    }
-
+    let (bytes, filled_samples) = pcm_file::write_samples_at(&p, start_sample, samples)?;
     Ok(AppendOutcome {
-        bytes: start + buf.len() as u64,
-        filled_samples: start.saturating_sub(before) / 2,
+        bytes,
+        filled_samples,
     })
 }
 
