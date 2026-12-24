@@ -38,7 +38,7 @@ Every AI feature goes through one interface in `src/services/llm/`, with three i
 
 Keys are held in the macOS Keychain or Windows Credential Manager by `src-tauri/src/secrets.rs` (from 0.7.4). Private Canvas links are kept there too: `canvas_links.rs` takes them out of a course or the settings before they reach the database.
 
-The web view may only contact the services listed in `src-tauri/capabilities/default.json`. Sites the user pastes go through `src-tauri/src/web_fetch.rs`, which asks the user about each new site, refuses addresses that are not public and limits size and time.
+The web view may only contact the services listed in `src-tauri/capabilities/default.json`. Sites the user pastes go through `src-tauri/src/web_fetch.rs`, which asks the user about each new site, refuses addresses that are not public or belong to this computer's own networks, and limits size and time. `site_prompt.rs` shows the question; Enter and Esc answer no.
 
 ## Code map
 

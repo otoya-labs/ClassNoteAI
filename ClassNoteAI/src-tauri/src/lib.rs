@@ -32,6 +32,7 @@ mod oauth;
 mod quit_guard;
 mod canvas_links;
 mod secrets;
+mod site_prompt;
 mod web_fetch;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;

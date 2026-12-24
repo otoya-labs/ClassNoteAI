@@ -8,11 +8,12 @@
 //!
 //!   * The user allows each new site in a native dialog ([`allow_site`]).
 //!     [`fetch_public_page`] refuses every other site, so script in the
-//!     webview cannot pick a destination on its own.
+//!     webview cannot pick a destination on its own. Enter and Esc answer no,
+//!     and a refused site is not asked about again for a while.
 //!   * GET only, with fixed headers and no cookies. http(s) on the default
 //!     port, no user info, no IP-literal hosts.
-//!   * The host is resolved once, every address must be public, and the
-//!     connection is pinned to those addresses (a second DNS answer cannot
+//!   * The host is resolved once, every address must be public and not on a
+//!     network this computer is connected to, and the connection is pinned to those addresses (a second DNS answer cannot
 //!     point it at the local network). Proxies are bypassed for the same
 //!     reason: the proxy would do its own lookup.
 //!   * Redirects are followed by hand, only to sites that are allowed too, with
@@ -22,10 +23,10 @@
 //! Feed URLs are credentials. Nothing here logs a URL or puts more than the
 //! host name in an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ use serde::{Deserialize, Serialize};
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a refused site stays refused without asking again.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// Vault entry with the feed sites the user allowed. Reserved for native
 /// code: the renderer can neither read nor write it (see `secrets.rs`).
 const ALLOWED_FEED_SITES: &str = "native.allowed-feed-sites";
@@ -157,6 +160,62 @@ pub(crate) fn is_public_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Is `ip` this computer or a device on a network it is connected to?
+///
+/// IPv6 gives every device in a home a public address, so being public does
+/// not make an address remote. `networks` are the interface addresses with
+/// their prefix lengths.
+fn is_on_local_network(ip: IpAddr, networks: &[(IpAddr, u8)]) -> bool {
+    // The IPv4 address behind an IPv6 spelling of it.
+    let ip = match ip {
+        IpAddr::V6(v6) => match (v6.to_ipv4_mapped(), v6.segments()) {
+            (Some(v4), _) => IpAddr::V4(v4),
+            (None, [0x64, 0xff9b, 0, 0, 0, 0, high, low]) => {
+                IpAddr::V4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
+            }
+            _ => ip,
+        },
+        v4 => v4,
+    };
+    networks.iter().any(|&(own, prefix)| {
+        let shared = match (ip, own) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+            _ => return false,
+        };
+        // An address assigned on its own is reported as /128, but an IPv6
+        // network is never smaller than /64. Prefix 0 would be the whole
+        // internet (some tunnels report it): then only the address counts.
+        let prefix = match own {
+            IpAddr::V6(_) if prefix > 64 => 64,
+            _ => prefix,
+        };
+        ip == own || (prefix > 0 && shared >= u32::from(prefix))
+    })
+}
+
+/// [`is_public_address`], and somewhere else than this computer and its
+/// networks. Looked up every time, since the computer can change networks.
+fn is_remote_address(ip: IpAddr) -> bool {
+    if !is_public_address(ip) {
+        return false;
+    }
+    let networks: Vec<(IpAddr, u8)> = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .map(|interface| match interface.addr {
+                if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+                if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("[web_fetch] could not list network interfaces, refusing: {e}");
+            return false;
+        }
+    };
+    !is_on_local_network(ip, &networks)
+}
+
 /* ─── URL rules ─────────────────────────────────────────────────── */
 
 /// What tests replace so they can talk to a server on this machine.
@@ -172,7 +231,7 @@ impl Rules {
     fn public() -> Self {
         Self {
             default_port_only: true,
-            address_ok: is_public_address,
+            address_ok: is_remote_address,
             lookup: None,
             max_bytes: None,
             total_timeout: TOTAL_TIMEOUT,
@@ -393,48 +452,48 @@ async fn ask_user(window: &tauri::WebviewWindow, kind: FetchKind, host: &str) ->
     if std::env::var("CLASSNOTEAI_AUTO_ALLOW_SITES").as_deref() == Ok("1") {
         return true;
     }
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     let message = match kind {
         FetchKind::Page => format!("要讓 ClassNote AI 讀取 {host} 的公開網頁嗎？\n\n只會讀取你貼上的課程頁面和它底下的相關頁面，不會帶上任何登入資料。關閉 App 後會重新詢問。"),
         FetchKind::Feed => format!("要讓 ClassNote AI 連到 {host} 讀取 Canvas 訂閱內容嗎？\n\n請確認這是你學校的 Canvas 網站。允許後，App 會定期到這個網站更新。"),
     };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    window
-        .dialog()
-        .message(message)
-        .title("允許連到這個網站？")
-        .buttons(MessageDialogButtons::OkCancelCustom("允許".into(), "不要".into()))
-        .parent(window)
-        .show(move |ok| {
-            let _ = tx.send(ok);
-        });
-    rx.await.unwrap_or(false)
+    crate::site_prompt::ask(window, "允許連到這個網站？", &message).await
 }
 
-/// Ask the user whether the app may read from the site in `url`, unless they
-/// already said yes. Call this from something the user just did, never from a
-/// background refresh.
-#[tauri::command]
-pub async fn allow_site(
-    window: tauri::WebviewWindow,
-    url: String,
-    kind: FetchKind,
-) -> Result<(), FetchError> {
+/// Sites the user refused, and when.
+static REFUSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+/// Make sure `host` is allowed, with `ask` as the way to find out.
+async fn allow<F, A>(kind: FetchKind, host: &str, ask: F) -> Result<(), FetchError>
+where
+    F: FnOnce() -> A,
+    A: std::future::Future<Output = bool>,
+{
     // One question at a time, so dialogs cannot be stacked up.
     static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    let host = check_url(&parse_url(&url)?, kind, &Rules::public())?;
-    let site = site_of(&host);
+    let site = site_of(host);
     let _asking = ASKING.lock().await;
     if is_allowed(kind, &site).await {
         return Ok(());
     }
-    if !ask_user(&window, kind, &host).await {
+    let refused = || REFUSED.lock().unwrap_or_else(|p| p.into_inner());
+    if refused().get(&site).is_some_and(|at| at.elapsed() < ASK_AGAIN_AFTER) {
+        return Err(fail(
+            FetchErrorKind::NotAllowed,
+            format!(
+                "剛才沒有允許連到 {host}，所以沒有讀取。要改變決定，請等 {} 秒再試。",
+                ASK_AGAIN_AFTER.as_secs()
+            ),
+        ));
+    }
+    if !ask().await {
+        refused().insert(site, Instant::now());
         return Err(fail(
             FetchErrorKind::NotAllowed,
             format!("沒有允許連到 {host}，所以沒有讀取。"),
         ));
     }
+    refused().remove(&site);
     remember(kind, &site);
     if kind == FetchKind::Feed {
         // Without a credential store the answer lasts until the app closes,
@@ -452,6 +511,19 @@ pub async fn allow_site(
         }
     }
     Ok(())
+}
+
+/// Ask the user whether the app may read from the site in `url`, unless they
+/// already said yes. Call this from something the user just did, never from a
+/// background refresh.
+#[tauri::command]
+pub async fn allow_site(
+    window: tauri::WebviewWindow,
+    url: String,
+    kind: FetchKind,
+) -> Result<(), FetchError> {
+    let host = check_url(&parse_url(&url)?, kind, &Rules::public())?;
+    allow(kind, &host, || ask_user(&window, kind, &host)).await
 }
 
 /// Read a page or feed from a site the user allowed.
@@ -662,5 +734,102 @@ mod tests {
         let url = Url::parse("https://canvas.example.edu:444/feeds/calendars/user_private.ics").unwrap();
         let error = check_url(&url, FetchKind::Feed, &Rules::public()).unwrap_err();
         assert!(!error.message.contains("user_private"));
+    }
+
+    #[test]
+    fn addresses_on_the_same_network_are_local_even_when_public() {
+        let networks: Vec<(IpAddr, u8)> = [
+            ("2600:1f18:1:2:aaaa::1", 64),
+            ("2a00:1450:4001:80b::9", 128), // assigned on its own
+            ("93.184.216.10", 24),
+            ("1.2.3.4", 0),
+        ]
+        .map(|(ip, prefix)| (ip.parse().unwrap(), prefix))
+        .to_vec();
+        for ip in [
+            "2600:1f18:1:2:aaaa::1",    // this computer
+            "2600:1f18:1:2::1",         // the router next to it
+            "2a00:1450:4001:80b::1234", // same /64 as the single address
+            "93.184.216.200",
+            "::ffff:93.184.216.200",
+            "64:ff9b::5db8:d8c8", // 93.184.216.200 through NAT64
+            "1.2.3.4",
+        ] {
+            assert!(is_on_local_network(ip.parse().unwrap(), &networks), "{ip} must be local");
+        }
+        for ip in ["2600:1f18:1:3::1", "2606:4700::1111", "93.184.217.1", "1.2.3.5", "8.8.8.8"] {
+            assert!(!is_on_local_network(ip.parse().unwrap(), &networks), "{ip} must be remote");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_address_of_this_computer_is_ever_contacted() {
+        let own: Vec<IpAddr> = if_addrs::get_if_addrs().unwrap().iter().map(|i| i.ip()).collect();
+        assert!(!own.is_empty());
+        let (port, hits) = server(|_| html("this computer")).await;
+        for ip in own {
+            let rules = Rules { default_port_only: false, lookup: Some(vec![ip]), ..Rules::public() };
+            let error = get(&format!("http://example.edu:{port}/"), &rules).await.unwrap_err();
+            assert_eq!(error.kind, FetchErrorKind::BlockedAddress, "{ip}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The name can answer differently after the first request.
+    #[tokio::test]
+    async fn the_address_is_checked_again_after_a_redirect() {
+        use std::sync::atomic::AtomicBool;
+        static TURNED_LOCAL: AtomicBool = AtomicBool::new(false);
+        let (port, hits) = server(|path| match path {
+            "/first" => {
+                TURNED_LOCAL.store(true, Ordering::SeqCst);
+                redirect("/second")
+            }
+            _ => html("must not be read"),
+        })
+        .await;
+        let mut rules = local_rules();
+        // Checked before connecting and once more on the open connection. Only
+        // the lookup for the second hop may see the change.
+        rules.address_ok = |_| {
+            static CHECKS: AtomicUsize = AtomicUsize::new(0);
+            CHECKS.fetch_add(1, Ordering::SeqCst) < 2 || !TURNED_LOCAL.load(Ordering::SeqCst)
+        };
+        let error = get(&format!("http://example.edu:{port}/first"), &rules).await.unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::BlockedAddress);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_site_is_not_asked_about_again_right_away() {
+        let asked = AtomicUsize::new(0);
+        let answer = |yes: bool| {
+            let asked = &asked;
+            move || async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                yes
+            }
+        };
+        let page = FetchKind::Page;
+        assert!(allow(page, "refused.example.edu", answer(false)).await.is_err());
+        // Not even for another spelling or another purpose.
+        for (kind, host) in [
+            (page, "refused.example.edu"),
+            (page, "WWW.refused.example.edu."),
+            (FetchKind::Feed, "refused.example.edu"),
+        ] {
+            let error = allow(kind, host, answer(true)).await.unwrap_err();
+            assert_eq!(error.kind, FetchErrorKind::NotAllowed);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!is_allowed(page, "refused.example.edu").await);
+
+        // Other sites are not affected, and later the user can say yes.
+        allow(page, "other.example.edu", answer(true)).await.unwrap();
+        let earlier = Instant::now().checked_sub(ASK_AGAIN_AFTER).unwrap();
+        REFUSED.lock().unwrap().insert("refused.example.edu".into(), earlier);
+        allow(page, "refused.example.edu", answer(true)).await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(is_allowed(page, "refused.example.edu").await);
     }
 }
