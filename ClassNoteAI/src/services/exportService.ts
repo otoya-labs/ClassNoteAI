@@ -251,7 +251,11 @@ export async function exportLecture(
         suggestedName = `${safeName}.srt`;
     } else {
         const { loadUserNotes } = await import('../components/h18/userNotesStore');
-        const { getExamMarks } = await import('./examMarksStore');
+        const { captionAtMark, getExamMarks } = await import('./examMarksStore');
+        const marks = getExamMarks(lectureId).map(mark => {
+            const caption = captionAtMark(mark, subtitles);
+            return caption ? { ...mark, text: caption.text_en || caption.text_zh || '' } : mark;
+        });
         const note = await storageService.getNote(lectureId);
         const course = lecture.course_id ? await storageService.getCourse(lecture.course_id) : null;
         content = exportLectureMarkdown(
@@ -262,7 +266,7 @@ export async function exportLecture(
                 id: lectureId,
                 title: lecture.title,
             },
-            { ...note, personalNotes: loadUserNotes(lectureId), marks: getExamMarks(lectureId) },
+            { ...note, personalNotes: loadUserNotes(lectureId), marks },
             subtitles,
         );
         suggestedName = `${safeName}.md`;

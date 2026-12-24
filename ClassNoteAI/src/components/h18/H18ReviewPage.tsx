@@ -52,6 +52,7 @@ import {
     subscribeUserNotes,
 } from './userNotesStore';
 import {
+    captionAtMark,
     getExamMarks,
     subscribeExamMarks,
     type ExamMark,
@@ -1442,7 +1443,12 @@ export default function H18ReviewPage({
                                     >
                                         ⚑ 錄音時標記的考點 · {examMarks.length}
                                     </div>
-                                    {examMarks.map((m) => (
+                                    {examMarks.map((m) => {
+                                        const caption = captionAtMark(m, subs);
+                                        const text = m.text || (caption && (
+                                            (lang === 'zh' && translationOf(caption)) ||
+                                            caption.fine_text || caption.text_en));
+                                        return (
                                         <button
                                             key={`${m.elapsedSec}-${m.markedAtMs}`}
                                             type="button"
@@ -1462,16 +1468,17 @@ export default function H18ReviewPage({
                                                 ⚑ {fmtTime(m.elapsedSec)}
                                                 {m.label ? ` · ${m.label}` : ''}
                                             </div>
-                                            {m.text && (
+                                            {text && (
                                                 <div
                                                     className={s.qaAnswer}
                                                     style={{ color: 'var(--h18-text-mid)' }}
                                                 >
-                                                    {m.text}
+                                                    {text}
                                                 </div>
                                             )}
                                         </button>
-                                    ))}
+                                        );
+                                    })}
                                 </>
                             )}
 

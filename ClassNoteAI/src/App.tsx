@@ -26,11 +26,13 @@ import { audioDeviceService } from "./services/audioDeviceService";
 import { recordingSessionService } from "./services/recordingSessionService";
 import type { RecordingSessionState } from "./services/recordingSessionService";
 import { taskTrackerService } from "./services/taskTrackerService";
+import { attachQuitGuard } from "./services/quitGuard";
 import { useAgentAutomationBridge } from "./services/agentAutomationService";
 import { useAgentAiStateBridge } from "./services/agentAiStateService";
 import { useAgentWorkflowBridge } from "./services/agentWorkflowService";
 import { useAuth } from "./contexts/AuthContext";
 import type { User } from "./services/authService";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type AppState = 'loading' | 'setup' | 'ready';
@@ -62,6 +64,7 @@ export interface CloseRequestDeps {
         mustFinalizeSync: () => Promise<boolean>;
     };
     confirm: {
+        canAsk?: () => boolean;
         ask: (req: {
             title: string;
             message: string;
@@ -72,17 +75,30 @@ export interface CloseRequestDeps {
     };
     toast: { warning: (message: string, detail?: string) => void };
     win: { destroy: () => Promise<void> };
+    /** Ends the whole app, including a detached AI tutor window. */
+    quit?: () => Promise<void>;
 }
 
 /** The custom close button and the native close event share a single prompt
- *  and a single save. destroy() avoids dispatching another close request. */
+ *  and a single save. destroy() avoids dispatching another close request.
+ *  An app-level quit joins the same flow, upgrading a pending close. */
 export function createCloseRequestHandler(deps: CloseRequestDeps) {
     let pending = false;
-    return async (event?: { preventDefault: () => void }): Promise<void> => {
+    let quitting = false;
+    // Without a mounted dialog nobody can answer. Take the confirming
+    // choice, which saves first, rather than leave the app unable to close.
+    const ask = (req: Parameters<CloseRequestDeps['confirm']['ask']>[0]) =>
+        deps.confirm.canAsk?.() === false ? Promise.resolve(true) : deps.confirm.ask(req);
+    return async (
+        event?: { preventDefault: () => void },
+        scope: 'window' | 'app' = 'window',
+    ): Promise<void> => {
         // Tauri would otherwise destroy the window after this handler returns,
         // even for a repeated request while the first one is still pending.
         event?.preventDefault();
-        if (pending || deps.installingUpdate?.current) return;
+        if (deps.installingUpdate?.current) return;
+        if (scope === 'app') quitting = true;
+        if (pending) return;
         pending = true;
         try {
             const state = deps.recordingSession.getState();
@@ -92,7 +108,7 @@ export function createCloseRequestHandler(deps: CloseRequestDeps) {
             }
             if (state.status === 'recording' || state.status === 'paused') {
                 const elapsedMin = Math.max(1, Math.round(state.elapsed / 60));
-                const ok = await deps.confirm.ask({
+                const ok = await ask({
                     title: '正在錄音',
                     message: `課堂錄音 (${elapsedMin} 分鐘) 仍在進行中。要結束並儲存嗎？`,
                     confirmLabel: '儲存並關閉',
@@ -108,7 +124,7 @@ export function createCloseRequestHandler(deps: CloseRequestDeps) {
                     return;
                 }
             } else if (state.stopPhase === 'failed') {
-                const ok = await deps.confirm.ask({
+                const ok = await ask({
                     title: '錄音未完整儲存',
                     message: '關閉後可能遺失部分錄音或字幕。仍要關閉視窗嗎？',
                     confirmLabel: '仍要關閉',
@@ -121,12 +137,13 @@ export function createCloseRequestHandler(deps: CloseRequestDeps) {
             // A new session may have started while awaiting a dialog or IPC.
             const latest = deps.recordingSession.getState();
             if (latest.status !== 'idle' && latest.status !== 'stopped') return;
-            await deps.win.destroy();
+            await (quitting && deps.quit ? deps.quit() : deps.win.destroy());
         } catch (err) {
             console.error('[App] Could not close window:', err);
             deps.toast.warning('無法關閉視窗', '請確認錄音已儲存後再試。');
         } finally {
             pending = false;
+            quitting = false;
         }
     };
 }
@@ -246,6 +263,7 @@ function MainWindow({ user }: { user: User | null }) {
     confirm: confirmService,
     toast: toastService,
     win: { destroy: () => getCurrentWindow().destroy() },
+    quit: () => invoke<void>('quit_guard_exit'),
   }), []);
 
   useEffect(() => {
@@ -253,7 +271,7 @@ function MainWindow({ user }: { user: User | null }) {
     let cancelled = false;
     (async () => {
       try {
-        const dispose = await getCurrentWindow().onCloseRequested(requestClose);
+        const dispose = await getCurrentWindow().onCloseRequested(event => requestClose(event));
         if (cancelled) dispose();
         else unlisten = dispose;
       } catch (err) {
@@ -263,6 +281,21 @@ function MainWindow({ user }: { user: User | null }) {
     return () => {
       cancelled = true;
       unlisten?.();
+    };
+  }, [requestClose]);
+
+  useEffect(() => {
+    let detach: (() => void) | undefined;
+    let cancelled = false;
+    void attachQuitGuard(recordingSessionService, () => void requestClose(undefined, 'app'))
+      .then(dispose => {
+        if (cancelled) dispose();
+        else detach = dispose;
+      })
+      .catch(err => console.warn('[App] quit guard wire-up failed:', err));
+    return () => {
+      cancelled = true;
+      detach?.();
     };
   }, [requestClose]);
 

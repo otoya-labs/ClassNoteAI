@@ -262,7 +262,9 @@ pub fn read_transcript_segments_inner(
     Ok(out)
 }
 
-/// Count parseable lines without materialising the full segment list.
+/// Count sentences without materialising the full segment list. A sentence
+/// is appended again under the same id when its translation arrives, so
+/// distinct ids are counted, not lines.
 /// Used by `find_orphaned_recordings_inner` so the recovery UI can
 /// show "+N transcript segments" alongside the audio duration without
 /// pulling potentially-thousands of segments into a Tauri payload
@@ -273,11 +275,12 @@ fn count_transcript_segments(in_progress_dir: &Path, lecture_id: &str) -> u64 {
         return 0;
     };
     raw.lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty() && serde_json::from_str::<serde_json::Value>(t).is_ok()
+        .filter_map(|l| {
+            let segment: serde_json::Value = serde_json::from_str(l.trim()).ok()?;
+            segment.get("id")?.as_str().map(str::to_owned)
         })
-        .count() as u64
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64
 }
 
 /// Delete the transcript JSONL for a lecture. Called by `discard_*`
@@ -852,6 +855,19 @@ mod tests {
         }
         assert_eq!(count_transcript_segments(&dir, "lec-c"), 7);
         assert_eq!(count_transcript_segments(&dir, "missing"), 0);
+    }
+
+    #[test]
+    fn count_transcript_segments_counts_a_translated_sentence_once() {
+        let (_tmp, dir) = fresh();
+        for i in 0..3 {
+            let mut segment = sample_segment(&format!("s-{}", i), "x");
+            segment.text_zh = None;
+            append_transcript_segment_inner(&dir, "lec-t", &segment).unwrap();
+            segment.text_zh = Some("譯文".into());
+            append_transcript_segment_inner(&dir, "lec-t", &segment).unwrap();
+        }
+        assert_eq!(count_transcript_segments(&dir, "lec-t"), 3);
     }
 
     #[test]

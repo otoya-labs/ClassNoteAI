@@ -83,6 +83,12 @@ class ConfirmService {
         return this.active;
     }
 
+    /** False when no dialog is mounted (e.g. after a render crash). A
+     *  request made then would never be answered. */
+    canAsk(): boolean {
+        return this.listeners.size > 0;
+    }
+
     subscribe(cb: Listener): () => void {
         this.listeners.add(cb);
         return () => this.listeners.delete(cb);

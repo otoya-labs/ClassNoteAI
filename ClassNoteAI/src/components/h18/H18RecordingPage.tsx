@@ -13,10 +13,14 @@ import { courseColor } from './courseColor';
 import FloatingNotesPanel from './FloatingNotesPanel';
 import { useAppSettings } from './useAppSettings';
 import { addExamMark, getExamMarks } from '../../services/examMarksStore';
+import { transcriptionService } from '../../services/transcriptionService';
 import { LecturePdf, useLecturePdf } from './LecturePdf';
 import { keymapService } from '../../services/keymapService';
 import { SHORTCUTS_CHANGE_EVENT } from '../../services/__contracts__/keymapService.contract';
 import s from './H18RecordingPage.module.css';
+
+/** Backlog beyond which the caption on screen is no longer what was just said. */
+const MARK_LAG_SEC = 3;
 
 export interface H18RecordingPageProps {
     courseId: string;
@@ -239,12 +243,15 @@ export default function H18RecordingPage({
     };
 
     const handleAddMark = () => {
+        // When captions lag, the text on screen is an earlier sentence. Keep
+        // only the time; review and export look up the caption spoken then.
+        const lagging = transcriptionService.getBacklogSec() >= MARK_LAG_SEC;
         // Committing a caption clears the interim text, but the committed
         // sentence is still visible. Match the text shown in SubPane.
         const last = session.segments[session.segments.length - 1];
         const source = (last?.displayText || last?.text || '').trim();
         const interim = session.currentText?.trim();
-        const text = interim && interim !== source ? interim
+        const text = lagging ? '' : interim && interim !== source ? interim
             : settings?.subtitle?.display_mode === 'zh' && last?.displayTranslation?.trim()
                 ? last.displayTranslation.trim() : source;
         const result = addExamMark(lectureId, {
@@ -261,7 +268,8 @@ export default function H18RecordingPage({
         const preview = text.length > 60 ? text.slice(0, 60) + '…' : text;
         toastService.info(
             text ? '已標記考點' : '已標記時間',
-            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記${preview ? ' · ' + preview : ''}`,
+            `${fmtElapsed(session.elapsed)} · 共 ${total} 個標記${
+                preview ? ' · ' + preview : lagging ? ' · 字幕還沒跟上，存好後會補上這個時間的句子' : ''}`,
         );
     };
 

@@ -17,11 +17,13 @@
 const STORAGE_KEY_PREFIX = 'classnote-exam-marks-v1:';
 
 import { authService } from './authService';
+import type { Subtitle } from '../types';
 
 export interface ExamMark {
     /** Seconds since recording start when 「⚑」 was pressed. */
     elapsedSec: number;
-    /** Interim text or last visible caption. Empty for time-only marks. */
+    /** Interim text or last visible caption. Empty for time-only marks and
+     *  when captions lagged behind; see `captionAtMark`. */
     text: string;
     /** Wall-clock unix ms — for sort fallback. */
     markedAtMs: number;
@@ -106,6 +108,27 @@ export function addExamMark(lectureId: string, mark: ExamMark): 'saved' | 'dupli
     }
     const next = [...cur, mark].sort((a, b) => a.elapsedSec - b.elapsedSec);
     return writeMarks(lectureId, next) ? 'saved' : 'failed';
+}
+
+/** A caption that started longer ago than this was not being spoken. */
+const MAX_CAPTION_SEC = 30;
+
+/**
+ * The caption being spoken when a mark without text was made. Captions are
+ * timed by the audio, so this is right even if they appeared much later.
+ */
+export function captionAtMark<T extends Pick<Subtitle, 'timestamp'>>(
+    mark: ExamMark,
+    subtitles: T[],
+): T | undefined {
+    if (mark.text) return undefined;
+    let current: T | undefined;
+    for (const sub of subtitles) {
+        if (sub.timestamp <= mark.elapsedSec && (!current || sub.timestamp >= current.timestamp)) {
+            current = sub;
+        }
+    }
+    return current && mark.elapsedSec - current.timestamp <= MAX_CAPTION_SEC ? current : undefined;
 }
 
 export function removeExamMark(lectureId: string, elapsedSec: number): void {

@@ -29,6 +29,7 @@ pub mod downloads;
 // 同步模塊
 // Localhost OAuth callback listener (for ChatGPT OAuth sign-in)
 mod oauth;
+mod quit_guard;
 mod secrets;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;
@@ -3180,6 +3181,9 @@ pub fn run() {
                 }
             });
 
+            #[cfg(target_os = "macos")]
+            quit_guard::install(app.handle().clone());
+
             // App.tsx starts TranslateGemma after login with the user's
             // selected model and port. Do not race it with default settings.
             Ok(())
@@ -3188,6 +3192,9 @@ pub fn run() {
             secrets::secure_store_load,
             secrets::secure_store_put,
             secrets::secure_store_remove,
+            quit_guard::quit_guard_set,
+            quit_guard::quit_guard_ack,
+            quit_guard::quit_guard_exit,
             open_devtools,
             close_devtools,
             agent_bridge::agent_bridge_update_ui_state,
