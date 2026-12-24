@@ -41,6 +41,15 @@ const COURSE_SYLLABUS_RAW_DESCRIPTION_KEY = '_classnote_raw_description';
  */
 const COURSE_SYLLABUS_CANVAS_COURSE_ID_KEY = '_classnote_canvas_course_id';
 
+/**
+ * Private Canvas announcements link. The Rust side keeps it in the OS
+ * credential store and puts it into the course on load; when the store cannot
+ * be read the course carries the marker instead. A course saved with the
+ * marker keeps its stored link (`src-tauri/src/canvas_links.rs`).
+ */
+const COURSE_SYLLABUS_CANVAS_RSS_KEY = 'canvas_announcements_rss';
+const COURSE_SYLLABUS_CANVAS_RSS_STORED_KEY = '_classnote_canvas_rss_stored';
+
 /** Internal metadata keys — never displayed, never sent to AI. */
 const COURSE_SYLLABUS_META_KEYS: ReadonlySet<string> = new Set([
   COURSE_SYLLABUS_STATUS_KEY,
@@ -49,6 +58,8 @@ const COURSE_SYLLABUS_META_KEYS: ReadonlySet<string> = new Set([
   COURSE_SYLLABUS_ERROR_MESSAGE_KEY,
   COURSE_SYLLABUS_RAW_DESCRIPTION_KEY,
   COURSE_SYLLABUS_CANVAS_COURSE_ID_KEY,
+  COURSE_SYLLABUS_CANVAS_RSS_KEY,
+  COURSE_SYLLABUS_CANVAS_RSS_STORED_KEY,
 ]);
 
 /** Strip metadata so the resulting object is the AI-relevant content only. */
@@ -131,9 +142,37 @@ function splitSettingsSecrets(settings: AppSettings): { stripped: AppSettings; s
 }
 
 /**
- * Settings as they may leave the app in a backup file. While the
- * credential store is unavailable the `app_settings` row can still hold a
- * key written by an older build; that key must not end up in the export.
+ * `settings` with the Canvas calendar link (or the marker that one is stored)
+ * taken from `source`, and without any when `source` has none.
+ */
+function withCalendarLinkOf(source: AppSettings | null, settings: AppSettings): AppSettings {
+  const from = source?.integrations?.canvas;
+  const { calendar_rss: _link, calendar_rss_stored: _marker, ...canvas } = settings.integrations?.canvas ?? {};
+  const link = {
+    ...(from?.calendar_rss ? { calendar_rss: from.calendar_rss } : {}),
+    ...(from?.calendar_rss_stored ? { calendar_rss_stored: true } : {}),
+  };
+  if (!settings.integrations?.canvas && Object.keys(link).length === 0) return settings;
+  return { ...settings, integrations: { ...settings.integrations, canvas: { ...canvas, ...link } } };
+}
+
+/** Set when something was loaded whose Canvas link could not be read. */
+let waitingForLinks = false;
+if (typeof window !== 'undefined') {
+  // The credential store has answered, e.g. after the user unlocked it.
+  window.addEventListener('classnote-provider-status-changed', () => {
+    if (!waitingForLinks) return;
+    waitingForLinks = false;
+    window.dispatchEvent(new CustomEvent('classnote-settings-changed'));
+    window.dispatchEvent(new CustomEvent('classnote-courses-changed'));
+  });
+}
+
+/**
+ * Settings as they may leave the app in a backup file, without the private
+ * Canvas calendar link. While the credential store is unavailable the
+ * `app_settings` row can still hold a key or link written by an older build;
+ * those must not end up in the export.
  * A row that cannot be parsed is left out: we cannot tell what is in it.
  */
 function withoutSettingsSecrets(settings: Record<string, string>): Record<string, string> {
@@ -142,7 +181,8 @@ function withoutSettingsSecrets(settings: Record<string, string>): Record<string
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return rest;
-    return { ...rest, app_settings: JSON.stringify(splitSettingsSecrets(parsed as AppSettings).stripped) };
+    const { stripped } = splitSettingsSecrets(parsed as AppSettings);
+    return { ...rest, app_settings: JSON.stringify(withCalendarLinkOf(null, stripped)) };
   } catch {
     return rest;
   }
@@ -595,6 +635,9 @@ class StorageService {
   async listCourses(): Promise<Course[]> {
     const currentUser = authService.getUser()?.username || 'default_user';
     const list = await invoke<Course[]>('list_courses', { userId: currentUser });
+    if (list.some((c) => toCourseSyllabusRecord(c.syllabus_info)?.[COURSE_SYLLABUS_CANVAS_RSS_STORED_KEY])) {
+      waitingForLinks = true;
+    }
     return list.map(unpackCanvasCourseId);
   }
 
@@ -859,7 +902,12 @@ class StorageService {
       await this.saveSetting('app_settings', raw);
       return null;
     }
-    const settings = normalizeAppSettings(parsed as AppSettings & Record<string, unknown>);
+    let settings = normalizeAppSettings(parsed as AppSettings & Record<string, unknown>);
+    // Only backups from older builds carry the Canvas link. Without one, the
+    // link this install already has stays.
+    if (!settings.integrations?.canvas?.calendar_rss) {
+      settings = withCalendarLinkOf(await this.readStoredSettings(), settings);
+    }
     const { stripped, secret } = splitSettingsSecrets(settings);
     if (secret) {
       const { keyPersisted } = await this.writeAppSettings(settings);
@@ -882,6 +930,16 @@ class StorageService {
     }
     await this.saveSetting('app_settings', JSON.stringify(row));
     return null;
+  }
+
+  /** Current settings as stored. Throws when they cannot be read. */
+  private async readStoredSettings(): Promise<AppSettings | null> {
+    const raw = await this.getSetting('app_settings');
+    try {
+      return raw ? (JSON.parse(raw) as AppSettings) : null;
+    } catch {
+      return null; // not JSON, so there is no link in it
+    }
   }
 
   /**
@@ -910,6 +968,7 @@ class StorageService {
     }
     try {
       const settings = normalizeAppSettings(JSON.parse(settingsJson) as AppSettings & Record<string, unknown>);
+      if (settings.integrations?.canvas?.calendar_rss_stored) waitingForLinks = true;
       const { stripped, secret: plaintext } = splitSettingsSecrets(settings);
       const secretKey = googleApiKeyStorageKey();
       if (plaintext) {

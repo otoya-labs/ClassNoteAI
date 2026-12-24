@@ -519,7 +519,8 @@ function CourseEditor({
         } catch (err) {
             console.error('[CourseEditPage] save failed:', err);
             setError(
-                (err as Error)?.message || '儲存失敗，請查看 console。',
+                // Native commands reject with plain strings.
+                (typeof err === 'string' && err) || (err as Error)?.message || '儲存失敗，請查看 console。',
             );
             setSaving(false);
         }

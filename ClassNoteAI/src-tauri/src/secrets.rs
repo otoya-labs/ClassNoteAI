@@ -487,6 +487,53 @@ pub(crate) async fn native_put(name: &'static str, value: String) -> Result<(), 
     with_vault(move |v| v.put(HashMap::from([(name.to_string(), value)]))).await
 }
 
+/// The vault as the store for Canvas links. Blocking: call it off the async
+/// runtime's worker threads.
+pub struct NativeLinks;
+
+/// Reading a course list must not hang on a keychain prompt nobody answers.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Set while a read that ran into the timeout is still waiting.
+static READ_STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lock_vault() -> std::sync::MutexGuard<'static, Vault<Box<dyn Backend>>> {
+    VAULT.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl crate::canvas_links::LinkStore for NativeLinks {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if READ_STUCK.load(SeqCst) {
+            return Err("credential store is not answering".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let value = lock_vault().load().map(|mut map| map.remove(&name));
+            let _ = tx.send(value);
+            READ_STUCK.store(false, SeqCst);
+        });
+        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
+            READ_STUCK.store(true, SeqCst);
+            // The answer may have arrived between the timeout and the store.
+            if let Ok(value) = rx.try_recv() {
+                READ_STUCK.store(false, SeqCst);
+                return value;
+            }
+            Err("credential store is not answering".into())
+        })
+    }
+
+    fn put(&self, name: &str, value: &str) -> Result<(), String> {
+        debug_assert!(name.starts_with(NATIVE_PREFIX));
+        lock_vault().put(HashMap::from([(name.to_string(), value.to_string())]))
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        lock_vault().remove(&[name.to_string()])
+    }
+}
+
 /// All secrets, for the frontend's in-memory cache.
 #[tauri::command]
 pub async fn secure_store_load() -> Result<BTreeMap<String, String>, String> {

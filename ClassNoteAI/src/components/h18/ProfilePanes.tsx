@@ -2818,7 +2818,12 @@ export function PIntegrations() {
                             update({
                                 integrations: {
                                     ...integrations,
-                                    canvas: { ...canvas, calendar_rss: v.trim() || undefined },
+                                    canvas: {
+                                        ...canvas,
+                                        calendar_rss: v.trim() || undefined,
+                                        // The user's edit decides, also when it empties the field.
+                                        calendar_rss_stored: undefined,
+                                    },
                                 },
                             })
                         }
