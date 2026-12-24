@@ -2,12 +2,8 @@ name: Build and Release (Windows)
 run-name: ${{ inputs.retry_tag && format('Rebuild {0}', inputs.retry_tag) || github.ref_name }}
 
 on:
-  # Release bundles are expensive (~15–20 min per variant). Only run
-  # when we're actually cutting a release (tag push) or when someone
-  # manually kicks it off. Lightweight PR feedback lives in pr-check.yml.
-  push:
-    tags:
-      - 'v*'
+  # Manual only. Signed release bundles are built elsewhere and uploaded to a
+  # draft release here; merge-update-manifest.yml then publishes it.
   workflow_dispatch:
     inputs:
       version:

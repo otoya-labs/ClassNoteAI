@@ -2,14 +2,8 @@ name: Build and Release (macOS)
 run-name: ${{ inputs.retry_tag && format('Rebuild {0}', inputs.retry_tag) || github.ref_name }}
 
 on:
-  # Release bundles are expensive (~15–20 min). Only on tag push or
-  # manual dispatch. PR feedback lives in pr-check.yml.
-  push:
-    tags:
-      - 'v*'
-  # 每週日 UTC 00:00 自動觸發，保持 Rust + ct2rs cache 活躍
-  schedule:
-    - cron: '0 0 * * 0'
+  # Manual only. Signed release bundles are built elsewhere and uploaded to a
+  # draft release here; merge-update-manifest.yml then publishes it.
   workflow_dispatch:
     inputs:
       version:

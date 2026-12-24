@@ -124,7 +124,7 @@ Trunk-based development:
 - **Releases are tags, not branches.** Stable: `v0.6.0`, `v0.7.0`. Pre-release: `v0.6.0-alpha.4`, `v0.6.0-beta.1`. The auto-updater fetches by tag, not by branch.
 - **Short-lived `feat/*` branches** only for multi-week work (e.g. the v0.6.5 speech pipeline overhaul). Everyday fixes and small features land directly on `main`.
 - **After a feature branch merges**, archive it as a tag and delete the branch: `git tag archive/<name> <old-tip-sha> && git push origin archive/<name> && git push origin --delete <name>`. History stays reachable; branch list stays clean.
-- **PRs merge via squash** by default. Use merge-commit only when the branch's per-commit history is intentionally atomic and meaningful (rare).
+- **PRs merge with a merge commit.** Squash and rebase merging are turned off, so keep each commit meaningful.
 
 ### Current state
 
@@ -138,9 +138,9 @@ Considered and rejected for a solo-maintainer alpha-stage project. GitFlow works
 
 ## CI
 
-Pull requests run three jobs: `pr-check-frontend` (tests and a production frontend build), `pr-check-macos` and `pr-check-windows` (both `cargo check`). The macOS and Windows jobs must pass before merging. Changes that touch only Markdown skip them. See [.github/workflows/](.github/workflows/).
+Pull requests run three jobs: `pr-check-frontend` (tests and a production frontend build), `pr-check-macos` and `pr-check-windows` (both `cargo check`). CodeQL also scans four languages. All of these must pass before merging. Changes that touch only Markdown do not start the `pr-check` jobs, so a maintainer starts them by hand. See [.github/workflows/](.github/workflows/).
 
-Release is triggered on tag push matching `v*` — builds both platforms and uploads artifacts to the GitHub Release.
+Releases are started by hand: a reviewed `v*` tag is built and signed for both platforms, and the files are uploaded to a draft GitHub Release. The `Merge Update Manifest` workflow then checks the signatures and publishes it.
 
 ## Code style
 

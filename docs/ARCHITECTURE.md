@@ -53,4 +53,4 @@ Keys are held in the macOS Keychain or Windows Credential Manager by `src-tauri/
 
 ## Releases
 
-Pushing a `v*` tag builds a signed, notarized macOS app and two Windows installers (standard and CUDA) in GitHub Actions. The app reads an update manifest for its channel, checks the package signature and installs it. The current manifests are in [`docs/updater/`](updater).
+Each reviewed `v*` tag is built in GitHub Actions into a signed, notarized macOS app and two Windows installers (standard and CUDA). The app reads an update manifest for its channel, checks the package signature and installs it. The current manifests are in [`docs/updater/`](updater).
