@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { authService, User } from '../services/authService';
 import { recordingSessionService } from '../services/recordingSessionService';
+import { toastService } from '../services/toastService';
 import { taskTrackerService } from '../services/taskTrackerService';
 import { clearAll as clearAllKeys } from '../services/llm/keyStore';
 
@@ -141,6 +142,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const logout = async () => {
+        // Audio that could not be written lives only in memory, and the
+        // cleanup below would drop it. RecordingStorageAlert offers the choices.
+        const { status } = recordingSessionService.getState();
+        if (status === 'recording' || status === 'paused') {
+            await recordingSessionService.mustFinalizeSync().catch(() => false);
+        }
+        if (recordingSessionService.getState().unsaved) {
+            toastService.warning('還沒登出', '有一堂課的錄音還沒存好，請先處理再登出。');
+            return;
+        }
         // Finalizing a recording and clearing provider keys both resolve the
         // owner from authService. Keep it set until cleanup finishes.
         try {

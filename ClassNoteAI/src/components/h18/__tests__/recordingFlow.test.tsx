@@ -30,6 +30,7 @@ vi.mock('../../../services/transcriptionService', () => ({
     },
 }));
 
+import { invoke } from '@tauri-apps/api/core';
 import { installFakeBackend } from '../../../test/fakeBackend';
 import { authService } from '../../../services/authService';
 import { confirmService } from '../../../services/confirmService';
@@ -129,4 +130,25 @@ it('says the save failed, not that it succeeded, when no audio file could be wri
     await waitFor(() => expect(button('回到課程')).toBeEnabled());
     screen.getByText('儲存失敗，請檢查錄音和字幕。');
     expect(backend.lectures.get('l')?.status).not.toBe('completed');
+});
+
+it('stays idle and explains itself when the recording folder refuses writes, then starts on retry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    recorder.start.mockClear();
+    const answer = vi.mocked(invoke).getMockImplementation()!;
+    let refused = true;
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === 'check_recording_storage' && refused) throw '[disk_full] No space left on device';
+        return answer(cmd, args);
+    }) as typeof invoke);
+    await open();
+    await click(/開始錄音/);
+    await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent(/還沒開始錄音.*硬碟空間不夠.*騰出空間/));
+    expect(recorder.start).not.toHaveBeenCalled();
+    expect(backend.lectures.get('l')?.status).toBe('draft');
+
+    refused = false;
+    await click('再試一次');
+    await waitFor(() => expect(button('暫停')).toBeEnabled());
+    expect(backend.lectures.get('l')?.status).toBe('recording');
 });

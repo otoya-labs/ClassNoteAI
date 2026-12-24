@@ -5,6 +5,7 @@ import type { AppSettings, Course, Lecture } from '../../types';
 import { storageService } from '../../services/storageService';
 import { toastService } from '../../services/toastService';
 import { confirmService } from '../../services/confirmService';
+import { RecordingStorageError } from '../../services/recordingStorage';
 import {
     useRecordingSession,
     fmtElapsed,
@@ -122,6 +123,7 @@ export default function H18RecordingPage({
     }, [session.stopPhase]);
     const finishedDone = session.stopPhase === 'done';
     const finishFailed = session.stopPhase === 'failed';
+    const audioOutcome = differentLecture ? undefined : shared.state.audioOutcome;
 
     // The timer is a wall-clock estimate. Use the persisted audio sample
     // duration when available, without delaying the completion button.
@@ -179,10 +181,11 @@ export default function H18RecordingPage({
     }, []);
     const floatingNotesLabel = keymapService.getDisplayLabel('floatingNotes');
 
-    const handleStart = async () => {
+    const handleStart = async (): Promise<void> => {
         if (starting || importing || lecture?.id !== lectureId) return;
         setStarting(true);
         let promoted = false;
+        let storageError: RecordingStorageError | null = null;
         try {
             // Crash recovery only scans 'recording' rows. Promote drafts
             // before audio can reach disk and roll back failed attempts.
@@ -200,9 +203,21 @@ export default function H18RecordingPage({
                     toastService.error('無法還原待錄音狀態', '請重新開啟課堂確認。');
                 }
             }
-            toastService.error('無法開始錄音', (err as Error)?.message || String(err));
+            if (err instanceof RecordingStorageError) storageError = err;
+            else toastService.error('無法開始錄音', (err as Error)?.message || String(err));
         } finally {
             setStarting(false);
+        }
+        // A toast cuts this off after two lines and leaves by itself. Someone
+        // about to look at their slides must not miss that nothing is recorded.
+        if (storageError && await confirmService.ask({
+            title: '還沒開始錄音',
+            message: storageError.message,
+            confirmLabel: '再試一次',
+            cancelLabel: '先不錄',
+            variant: 'danger',
+        })) {
+            await handleStart();
         }
     };
 
@@ -493,7 +508,7 @@ export default function H18RecordingPage({
                         className={s.transportError}
                         style={{ color: 'var(--h18-hot)' }}
                     >
-                        儲存失敗 · 已嘗試保留現有字幕
+                        儲存失敗{shared.state.unsaved?.subtitlesSaved ? ' · 字幕已存好' : ''}
                     </span>
                 )}
 
@@ -537,7 +552,10 @@ export default function H18RecordingPage({
                                       : '課堂錄音'}
                             </div>
                             <h2 className={s.finishTitle}>
-                                {finishFailed ? '儲存失敗' : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
+                                {finishFailed ? '還沒全部存好'
+                                    : audioOutcome === 'copied' ? '課堂已儲存，音檔另外存放'
+                                    : audioOutcome ? '課堂已儲存，但沒有音檔'
+                                    : finishedDone ? '課堂已儲存' : '正在儲存課堂'}
                             </h2>
                             <div className={s.finishSub}>
                                 {/* stop() clears the live buffer after detaching the
@@ -546,7 +564,7 @@ export default function H18RecordingPage({
                                 {' · '}{session.state.segments.length || finishSnapshot.count} 句字幕
                             </div>
                         </div>
-                        {!finishFailed && <div className={s.finishSteps}>
+                        {!finishFailed && !audioOutcome && <div className={s.finishSteps}>
                             {FINISH_STEPS.map((step, i) => {
                                 // When the whole pipeline is finished
                                 // (stopPhase === 'done'), every step gets
@@ -581,6 +599,10 @@ export default function H18RecordingPage({
                             <span className={s.finishHint}>
                                 {finishFailed
                                     ? '儲存失敗，請檢查錄音和字幕。'
+                                    : audioOutcome === 'copied'
+                                    ? '音檔在你剛才選的位置。'
+                                    : audioOutcome === 'discarded'
+                                    ? '你選擇了不存音檔。'
                                     : finishedDone
                                     ? '可以回到課程了。'
                                     : session.stopPhase === 'transcribe' && shared.state.asrLagSec

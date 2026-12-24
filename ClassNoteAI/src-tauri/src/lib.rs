@@ -3353,7 +3353,12 @@ pub fn run() {
             save_chat_message,
             delete_chat_messages_by_session,
             // Crash-safe recording (v0.5.2): incremental PCM persistence + recovery
+            recording::check_recording_storage,
+            recording::release_recording_reserve,
             recording::append_pcm_chunk,
+            recording::begin_recording_copy,
+            recording::append_recording_copy,
+            recording::finish_recording_copy,
             recording::finalize_recording,
             recording::find_orphaned_recordings,
             recording::discard_orphaned_recording,

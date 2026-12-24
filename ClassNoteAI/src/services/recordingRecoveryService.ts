@@ -231,7 +231,13 @@ class RecordingRecoveryService {
       speaker_id: seg.speaker_id,
       created_at: createdAt,
     }));
-    await invoke('save_subtitles', { subtitles, userId });
+    // Captions already in the database were saved after recording ended, when
+    // only the audio failed. They are complete; the sidecar may lack the
+    // translations and refinements, and saving it would replace whole rows.
+    const saved = await invoke<Array<{ id: string }> | null>('get_subtitles', { lectureId });
+    const savedIds = new Set((saved ?? []).map(row => row.id));
+    const missing = subtitles.filter(row => !savedIds.has(row.id));
+    if (missing.length > 0) await invoke('save_subtitles', { subtitles: missing, userId });
     const lastTimestamp = subtitles.reduce((max, s) => Math.max(max, s.timestamp), 0);
     return { count: subtitles.length, lastTimestamp };
   }

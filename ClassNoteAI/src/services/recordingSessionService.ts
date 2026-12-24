@@ -24,7 +24,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { PersistedTranscriptSegment } from './recordingRecoveryService';
 import type { SubtitleState, SubtitleSegment } from '../types/subtitle';
-import type { Section, QARecord, ActionItem } from '../types';
+import type { Section, QARecord, ActionItem, Subtitle } from '../types';
+import type { ShowToastOptions } from './toastService';
 
 import {
     type RecordingSessionService,
@@ -37,7 +38,14 @@ import {
     type RecordingChangeDetail,
 } from './__contracts__/recordingSessionService.contract';
 
-import { AudioRecorder } from './audioRecorder';
+import { AudioRecorder, type PersistenceStatus } from './audioRecorder';
+import {
+    checkRecordingStorage,
+    formatSpan,
+    storageAdvice,
+    storageProblemOf,
+    type StorageProblem,
+} from './recordingStorage';
 import { authService } from './authService';
 import { transcriptionService } from './transcriptionService';
 import { subtitleService } from './subtitleService';
@@ -54,6 +62,7 @@ import {
     isAsrEngineStuck,
     releaseAsr,
 } from './asrExclusive';
+import { markSavedElsewhere } from './savedCopyFlag';
 import { markTranscriptIncomplete } from './transcriptRepairFlag';
 import {
     recordingSessionSafetyService,
@@ -104,6 +113,9 @@ const INITIAL_STATE: RecordingSessionState = Object.freeze({
     autoStopReason: undefined,
     asrLagSec: undefined,
     audioGapSec: undefined,
+    storageAlert: undefined,
+    unsaved: undefined,
+    audioOutcome: undefined,
 });
 
 /** Hidden-then-visible threshold for the "system probably slept" toast.
@@ -138,6 +150,16 @@ const SAVE_TIMEOUT_MS = 120_000;
 
 /** How long 「開始錄音」 waits for the transcription engine before giving up. */
 export const START_ENGINE_TIMEOUT_MS = 30_000;
+
+const COPY_FAILED: Record<StorageProblem, string> = {
+    disk_full: '選的位置空間不夠。請換一個位置再試。',
+    read_only: '選的位置不能寫入。請換一個位置再試。',
+    missing: '錄音資料夾或選的位置找不到。請確認外接碟有接好，或換一個位置再試。',
+    stalled: '硬碟一直沒有回應。請確認外接碟有接好再試。',
+    other: '寫入時出錯。請換一個位置再試。',
+};
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 async function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -197,6 +219,21 @@ function transcriptFields(
     };
 }
 
+/** 結束時沒存好的部分。已經存好的欄位設成 null／路徑，重試時跳過。 */
+interface UnfinishedSave {
+    lectureId: string;
+    courseId: string;
+    owner: string;
+    /** 還沒進資料庫的字幕；null 代表已經存好。 */
+    subtitles: Subtitle[] | null;
+    subtitleCount: number;
+    /** 已經存好的音檔；null 代表還沒存好。 */
+    audioPath: string | null;
+    audioProblem?: StorageProblem;
+    /** 根本沒有聲音可存（硬碟和記憶體都沒有），重試時不用管音檔。 */
+    noAudio?: boolean;
+}
+
 class RecordingSessionServiceImpl implements RecordingSessionService {
     private state: RecordingSessionState = { ...INITIAL_STATE, segments: [] };
     private subscribers = new Set<(s: RecordingSessionState) => void>();
@@ -245,6 +282,14 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private transcriptIncomplete = false;
     /** 結束時放棄等待、還沒翻成中文的句數。 */
     private untranslatedCount = 0;
+    private unfinished: UnfinishedSave | null = null;
+    private unfinishedBusy = false;
+    /** 這次結束時音檔沒存好的原因。 */
+    private failedAudio: StorageProblem | null = null;
+    /** 這次寫不進硬碟之前就已經遺失的秒數，用來算這一次又少了多少。 */
+    private lostBeforeOutage = 0;
+    /** 還開著、說的是當下狀況的通知；狀況一變就收掉。 */
+    private storageToast: number | null = null;
     /** Lazy-imported handle to toastService. We avoid top-level import so
      *  test bundles that don't render toasts (most of them) skip pulling
      *  the React tree. */
@@ -295,6 +340,11 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         if (this.state.status === 'stopping') {
             throw new Error('錄音仍在儲存中，請稍後再開始。');
+        }
+
+        // 錄音器只有一個，開始新的會清掉還留在記憶體裡的上一堂課。
+        if (this.unfinished && !await this.retryUnfinished()) {
+            throw new Error('上一堂課的錄音還沒存好，請先再試一次、另存，或選擇不存。');
         }
 
         // Already actively recording? Match-or-reject.
@@ -446,8 +496,14 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 transcriptionService.addAudioChunk(chunk);
             });
 
+            // Try the folder before opening the microphone. A lecture that
+            // cannot be stored must not look like it is being recorded.
+            const existingSamples = await checkRecordingStorage(lectureId);
+            if (abandoned()) return await this.discardAbandonedStart(null);
+            this.recorder.onPersistenceChange?.(this.onPersistenceChange);
+            this.lostBeforeOutage = 0;
             try {
-                this.recorder.enablePersistence(lectureId);
+                this.recorder.enablePersistence(lectureId, existingSamples);
             } catch {
                 // Persistence is a recovery feature; not fatal if it
                 // fails to wire up.
@@ -508,6 +564,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 autoStopReason: undefined,
                 asrLagSec: undefined,
                 audioGapSec: undefined,
+                storageAlert: undefined,
+                unsaved: undefined,
+                audioOutcome: undefined,
             });
             this.startElapsedTimer();
             await this.startSafetyValve();
@@ -518,6 +577,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             if (abandoned()) return await this.discardAbandonedStart(recorder);
             // Best-effort cleanup so callers can retry.
             this.cleanupListeners();
+            void this.releaseReserve();
             try {
                 recorder?.disablePersistence?.();
                 await recorder?.stop();
@@ -736,7 +796,10 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         // Stop the elapsed-timer regardless of which step we end up on.
         this.stopElapsedTimer();
-        this.setState({ status: 'stopping', stopPhase: 'transcribe', asrLagSec: undefined });
+        this.failedAudio = null;
+        this.setState({
+            status: 'stopping', stopPhase: 'transcribe', asrLagSec: undefined, storageAlert: undefined,
+        });
 
         // Freeze the audio before draining ASR or wrapping PCM. Otherwise
         // the microphone can still enqueue audio while the final write runs.
@@ -787,48 +850,24 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
 
         // ──────────────────────────────────────────────────────────────
         // Step 2 · segment — wrap PCM → WAV on disk via the Rust side.
-        // Audio is the user's source-of-truth; if this fails we abort
-        // the pipeline and surface a failure so the user knows their
-        // recording wasn't saved.
+        // A failure here must not take the captions down with it: step 3
+        // still runs, and the audio is kept for another attempt.
         // ──────────────────────────────────────────────────────────────
         this.setState({ stopPhase: 'segment' });
         let finalAudioPath: string | null = null;
+        let audioFailure: unknown = null;
         try {
-            // Build the canonical audio path the same way the recovery
-            // service does (recordingRecoveryService.recover) so the
-            // app's audio-path conventions stay consistent.
-            const audioDir = await withStopTimeout(
-                invoke<string>('get_audio_dir'), 'get_audio_dir', SAVE_TIMEOUT_MS,
-            );
-            const sep =
-                typeof navigator !== 'undefined' &&
-                navigator.userAgent.includes('Windows')
-                    ? '\\'
-                    : '/';
-            const finalPath = `${audioDir}${sep}lecture_${lectureId}_${Date.now()}.wav`;
-            if (!this.recorder) throw new Error('missing audio recorder');
-            finalAudioPath = await withStopTimeout(
-                this.recorder.finalizeToDisk(finalPath), 'finalizeToDisk', SAVE_TIMEOUT_MS,
-            );
+            finalAudioPath = await this.finalizeAudio(lectureId);
             if (!finalAudioPath) throw new Error('no WAV file was saved');
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 2 (segment) failed:',
                 err,
             );
-            this.cleanupListeners();
-            this.setState({
-                status: 'stopped',
-                stopPhase: 'failed',
-                error:
-                    err instanceof Error
-                        ? `audio finalize failed: ${err.message}`
-                        : 'audio finalize failed',
-            });
-            this.dispatch('stop');
-            if (!exiting) await this.emitFinalStopToast(segmentSaved);
-            return;
+            audioFailure = err;
         }
+        // The captions may share a full disk with the audio.
+        await this.releaseReserve();
 
         // ──────────────────────────────────────────────────────────────
         // Step 3 · index — saveSubtitles + invalidate global search
@@ -836,6 +875,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // review). Failure here is fatal for the pipeline.
         // ──────────────────────────────────────────────────────────────
         this.setState({ stopPhase: 'index' });
+        let subtitles: Subtitle[] = [];
+        let subtitleFailure: unknown = null;
         try {
             const storage = await this.storage();
             const segments = subtitleService.getSegments();
@@ -843,7 +884,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // The sidecar stores the original text and translation. Retain
             // the refined layers separately in SQLite on normal completion.
             const sessionStart = this.state.sessionStartMs ?? 0;
-            const subtitles = segments.map((seg, i) => {
+            subtitles = segments.map((seg, i) => {
                 const startMs = Math.max(0, seg.startTime - sessionStart);
                 return {
                     ...transcriptFields(seg, i, lectureId, sessionStart),
@@ -886,14 +927,33 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 '[recordingSession.stop] step 3 (index) failed:',
                 err,
             );
+            subtitleFailure = err;
+        }
+
+        if (audioFailure || subtitleFailure) {
+            const failures: string[] = [];
+            if (audioFailure) failures.push(`audio finalize failed: ${errorText(audioFailure)}`);
+            if (subtitleFailure) failures.push(`subtitles save failed: ${errorText(subtitleFailure)}`);
             this.cleanupListeners();
+            this.failedAudio = audioFailure ? storageProblemOf(audioFailure) : null;
+            const audio = this.recorder?.getPersistenceStatus?.();
+            const noAudio = !!audioFailure && !(audio && audio.diskSec + audio.unsavedSec > 0);
+            // With the captions saved and no sound to rescue there is
+            // nothing left to try.
+            if (subtitleFailure || !noAudio) {
+                this.keepUnfinished({
+                    lectureId, courseId, owner,
+                    subtitles: subtitleFailure ? subtitles : null,
+                    subtitleCount: subtitles.length,
+                    audioPath: finalAudioPath,
+                    audioProblem: this.failedAudio ?? undefined,
+                    noAudio,
+                });
+            }
             this.setState({
                 status: 'stopped',
                 stopPhase: 'failed',
-                error:
-                    err instanceof Error
-                        ? `subtitles save failed: ${err.message}`
-                        : 'subtitles save failed',
+                error: failures.join('; '),
             });
             this.dispatch('stop');
             if (!exiting) await this.emitFinalStopToast(segmentSaved);
@@ -904,76 +964,21 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // Save the lecture before running background tasks. The summary
         // reads the duration from SQLite to assign chapter timestamps.
         // ──────────────────────────────────────────────────────────────
-        // cp75.28 — also stamp the recorded duration. Pre cp75.28 this
-        // was a hardcoded `0` (and in the existing-row branch, simply
-        // omitted, so whatever stale value lived in `lecture.duration`
-        // got carried forward — usually `0` from start()). That zero
-        // cascaded into runBackgroundSummary → segmentSections /
-        // extractSectionsFromSummary's heading-spread formula
-        // `Math.round((i / N) * Math.max(0, durationSec))`, clamping
-        // every section's timestamp to 0; downstream groupSubsBySections
-        // then bucketed every subtitle into section 0, producing a
-        // single "1 段到底" wall of text. Stamping the real duration
-        // once here fixes both Issue 1 (章節 timestamp 全 00:00) and
-        // Issue 2 (段落不分段).
-        //
-        // The recorder's `getRecordingInfo()` computes duration as
-        // `totalSamples / sampleRate` — always non-zero after step 2's
-        // `finalizeToDisk` returned successfully. We round to integer
-        // seconds for storage (lecture.duration is `seconds`, integer).
-        // Falls back to 0 only when the recorder is null, missing the
-        // API (older test stubs), or throws.
-        let recordedDurationSec = 0;
         let lectureTitle = '';
         try {
-            const info = this.recorder?.getRecordingInfo?.();
-            if (info && Number.isFinite(info.duration) && info.duration > 0) {
-                recordedDurationSec = Math.round(info.duration);
-            }
-        } catch (err) {
-            console.warn(
-                '[recordingSession.stop] step 6 getRecordingInfo failed:',
-                err,
-            );
-            // duration=0 is a degraded-but-functional result.
-        }
-        try {
-            const storage = await this.storage();
-            const lecture = await withStopTimeout(
-                storage.getLecture(lectureId), 'getLecture', SAVE_TIMEOUT_MS,
-            );
-            if (lecture) {
-                lectureTitle = lecture.title?.trim() ?? '';
-                await withStopTimeout(storage.saveLecture({
-                    ...lecture,
-                    duration: recordedDurationSec,
-                    status: 'completed',
-                    audio_path: finalAudioPath,
-                    updated_at: new Date().toISOString(),
-                }), 'saveLecture', SAVE_TIMEOUT_MS);
-            } else {
-                // No row yet — happens in tests that never created one.
-                // Do a minimal upsert with the canonical shape. Cast
-                // because Lecture type requires fields we don't have
-                // here; the Rust side rejects truly invalid rows.
-                await withStopTimeout(storage.saveLecture({
-                    id: lectureId,
-                    course_id: courseId,
-                    title: '',
-                    date: new Date().toISOString(),
-                    duration: recordedDurationSec,
-                    status: 'completed',
-                    audio_path: finalAudioPath ?? undefined,
-                    created_at: new Date().toISOString(),
-                    updated_at: new Date().toISOString(),
-                } as unknown as Parameters<typeof storage.saveLecture>[0]), 'saveLecture', SAVE_TIMEOUT_MS);
-            }
+            lectureTitle = await this.saveLectureRow(lectureId, courseId, finalAudioPath);
         } catch (err) {
             console.error(
                 '[recordingSession.stop] step 6 (lecture status) failed:',
                 err,
             );
             this.cleanupListeners();
+            this.keepUnfinished({
+                lectureId, courseId, owner,
+                subtitles: null,
+                subtitleCount: subtitles.length,
+                audioPath: finalAudioPath,
+            });
             this.setState({
                 status: 'stopped',
                 stopPhase: 'failed',
@@ -1009,6 +1014,313 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (!exiting || this.transcriptIncomplete || this.untranslatedCount > 0) {
             await this.emitFinalStopToast(segmentSaved);
         }
+    }
+
+    /** Mark the lecture completed. Returns its title. */
+    private async saveLectureRow(
+        lectureId: string,
+        courseId: string,
+        audioPath: string | null,
+    ): Promise<string> {
+        // cp75.28 — also stamp the recorded duration. Pre cp75.28 this
+        // was a hardcoded `0` (and in the existing-row branch, simply
+        // omitted, so whatever stale value lived in `lecture.duration`
+        // got carried forward — usually `0` from start()). That zero
+        // cascaded into runBackgroundSummary → segmentSections /
+        // extractSectionsFromSummary's heading-spread formula
+        // `Math.round((i / N) * Math.max(0, durationSec))`, clamping
+        // every section's timestamp to 0; downstream groupSubsBySections
+        // then bucketed every subtitle into section 0, producing a
+        // single "1 段到底" wall of text. Stamping the real duration
+        // once here fixes both Issue 1 (章節 timestamp 全 00:00) and
+        // Issue 2 (段落不分段).
+        //
+        // The recorder's `getRecordingInfo()` computes duration as
+        // `totalSamples / sampleRate` — always non-zero after step 2's
+        // `finalizeToDisk` returned successfully. We round to integer
+        // seconds for storage (lecture.duration is `seconds`, integer).
+        // Falls back to 0 only when the recorder is null, missing the
+        // API (older test stubs), or throws.
+        let recordedDurationSec = 0;
+        try {
+            const info = this.recorder?.getRecordingInfo?.();
+            if (info && Number.isFinite(info.duration) && info.duration > 0) {
+                recordedDurationSec = Math.round(info.duration);
+            }
+        } catch (err) {
+            console.warn(
+                '[recordingSession.stop] step 6 getRecordingInfo failed:',
+                err,
+            );
+            // duration=0 is a degraded-but-functional result.
+        }
+        const storage = await this.storage();
+        const lecture = await withStopTimeout(
+            storage.getLecture(lectureId), 'getLecture', SAVE_TIMEOUT_MS,
+        );
+        if (lecture) {
+            await withStopTimeout(storage.saveLecture({
+                ...lecture,
+                duration: recordedDurationSec,
+                status: 'completed',
+                audio_path: audioPath ?? lecture.audio_path,
+                updated_at: new Date().toISOString(),
+            }), 'saveLecture', SAVE_TIMEOUT_MS);
+        } else {
+            // No row yet — happens in tests that never created one.
+            // Do a minimal upsert with the canonical shape. Cast
+            // because Lecture type requires fields we don't have
+            // here; the Rust side rejects truly invalid rows.
+            await withStopTimeout(storage.saveLecture({
+                id: lectureId,
+                course_id: courseId,
+                title: '',
+                date: new Date().toISOString(),
+                duration: recordedDurationSec,
+                status: 'completed',
+                audio_path: audioPath ?? undefined,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+            } as unknown as Parameters<typeof storage.saveLecture>[0]), 'saveLecture', SAVE_TIMEOUT_MS);
+        }
+        return lecture?.title?.trim() ?? '';
+    }
+
+    private async finalizeAudio(lectureId: string): Promise<string | null> {
+        if (!this.recorder) throw new Error('missing audio recorder');
+        // Build the canonical audio path the same way the recovery
+        // service does (recordingRecoveryService.recover) so the
+        // app's audio-path conventions stay consistent.
+        const audioDir = await withStopTimeout(
+            invoke<string>('get_audio_dir'), 'get_audio_dir', SAVE_TIMEOUT_MS,
+        );
+        const sep =
+            typeof navigator !== 'undefined' &&
+            navigator.userAgent.includes('Windows')
+                ? '\\'
+                : '/';
+        return await withStopTimeout(
+            this.recorder.finalizeToDisk(
+                `${audioDir}${sep}lecture_${lectureId}_${Date.now()}.wav`,
+            ),
+            'finalizeToDisk', SAVE_TIMEOUT_MS,
+        );
+    }
+
+    private async releaseReserve(): Promise<void> {
+        try {
+            await withStopTimeout(invoke('release_recording_reserve'), 'release reserve', 2_000);
+        } catch (err) {
+            console.warn('[recordingSession] could not release the reserved space', err);
+        }
+    }
+
+    // ─── 錄音寫不進硬碟 ────────────────────────────────────────────────
+
+    private readonly onPersistenceChange = (status: PersistenceStatus): void => {
+        if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
+        if (status.problem) {
+            void this.clearStorageToast();
+            this.setState({ storageAlert: {
+                problem: status.problem,
+                unsavedSec: status.unsavedSec,
+                lostSec: status.lostSec,
+            } });
+            return;
+        }
+        this.setState({ storageAlert: undefined });
+        const lost = status.lostSec - this.lostBeforeOutage;
+        this.lostBeforeOutage = status.lostSec;
+        // Captions committed meanwhile never reached the crash backup.
+        const { lectureId, sessionStartMs } = this.state;
+        if (lectureId) {
+            subtitleService.getSegments().forEach((seg, i) => {
+                const segment = transcriptFields(seg, i, lectureId, sessionStartMs ?? 0);
+                void this.queueTranscriptWrite(lectureId, () =>
+                    invoke<void>('append_transcript_segment', { lectureId, segment }),
+                );
+            });
+        }
+        void this.showStorageToast({
+            type: lost > 0 ? 'warning' : 'success',
+            message: '硬碟恢復了，錄音已經接著寫入',
+            detail: lost > 0
+                ? `有約 ${formatSpan(lost)}的聲音沒有存到，在錄音裡會是靜音。前後的聲音和字幕都在。`
+                : '剛才的聲音也補寫進去了，沒有少。',
+            durationMs: 0,
+        });
+    };
+
+    private async clearStorageToast(): Promise<void> {
+        const id = this.storageToast;
+        this.storageToast = null;
+        if (id !== null) (await this.toast()).dismiss(id);
+    }
+
+    private async showStorageToast(options: ShowToastOptions): Promise<void> {
+        try {
+            await this.clearStorageToast();
+            this.storageToast = (await this.toast()).show(options);
+        } catch (err) {
+            console.warn('[recordingSession] storage toast failed:', err);
+        }
+    }
+
+    /** 記住沒存好的部分，讓使用者可以再試、另存或放棄。 */
+    private keepUnfinished(save: UnfinishedSave): void {
+        this.unfinished = save;
+        this.publishUnfinished();
+    }
+
+    private publishUnfinished(lastError?: string): void {
+        const save = this.unfinished;
+        if (!save) {
+            this.setState({ unsaved: undefined });
+            return;
+        }
+        const audio = this.recorder?.getPersistenceStatus?.();
+        this.setState({ unsaved: {
+            audioProblem: save.audioPath || save.noAudio ? undefined : save.audioProblem ?? 'other',
+            diskSec: audio?.diskSec ?? 0,
+            memorySec: audio?.unsavedSec ?? 0,
+            subtitlesSaved: save.subtitles === null,
+            subtitleCount: save.subtitleCount,
+            busy: this.unfinishedBusy,
+            lastError,
+        } });
+    }
+
+    /** 一次只做一件。work 回傳給使用者看的失敗說明；沒有就是沒失敗。 */
+    private async runOnUnfinished(
+        work: (save: UnfinishedSave) => Promise<string | undefined>,
+    ): Promise<void> {
+        const save = this.unfinished;
+        if (!save || this.unfinishedBusy) return;
+        this.unfinishedBusy = true;
+        this.publishUnfinished();
+        let failure: string | undefined;
+        try {
+            failure = await work(save);
+        } catch (err) {
+            console.error('[recordingSession] unfinished save failed again:', err);
+            failure = `還沒有全部存好。（${errorText(err)}）`;
+        } finally {
+            this.unfinishedBusy = false;
+        }
+        // reset() 可能在等待期間把整個 session 換掉。
+        if (this.unfinished === save) this.publishUnfinished(failure);
+    }
+
+    /** 字幕沒進資料庫的話再存一次。回傳有沒有存好。 */
+    private async saveUnfinishedSubtitles(save: UnfinishedSave): Promise<boolean> {
+        if (!save.subtitles) return true;
+        try {
+            const storage = await this.storage();
+            await withStopTimeout(storage.saveSubtitles(save.subtitles), 'saveSubtitles', SAVE_TIMEOUT_MS);
+            save.subtitles = null;
+            return true;
+        } catch (err) {
+            console.error('[recordingSession] captions still not saved:', err);
+            return false;
+        }
+    }
+
+    private async completeUnfinished(
+        save: UnfinishedSave,
+        audioOutcome?: RecordingSessionState['audioOutcome'],
+    ): Promise<void> {
+        const title = await this.saveLectureRow(save.lectureId, save.courseId, save.audioPath);
+        this.unfinished = null;
+        void this.clearStorageToast();
+        if (this.transcriptIncomplete) markTranscriptIncomplete(save.lectureId);
+        void this.queueTranscriptWrite(save.lectureId, () =>
+            invoke<void>('discard_orphaned_transcript', { lectureId: save.lectureId }),
+        );
+        await this.launchBackgroundTasks(save.lectureId, title, save.owner, false);
+        this.setState({ stopPhase: 'done', error: undefined, unsaved: undefined, audioOutcome });
+        this.dispatch('stop');
+    }
+
+    /** 再試一次，只做還沒存好的部分。回傳是不是全部存好了。 */
+    async retryUnfinished(): Promise<boolean> {
+        const before = this.unfinished;
+        await this.runOnUnfinished(async (save) => {
+            // Each part gets its own attempt; one failing must not stop the other.
+            const captions = await this.saveUnfinishedSubtitles(save);
+            if (!save.audioPath && !save.noAudio) {
+                try {
+                    save.audioPath = await this.finalizeAudio(save.lectureId);
+                    if (!save.audioPath) throw new Error('no WAV file was saved');
+                } catch (err) {
+                    console.error('[recordingSession] audio still not saved:', err);
+                    save.audioProblem = storageProblemOf(err);
+                    const { what, fix } = storageAdvice(save.audioProblem);
+                    return `音檔還是存不了：${what}。${fix}${captions ? '' : '字幕也還沒存進資料庫。'}`;
+                }
+            }
+            if (!captions) return '字幕還是沒有存進資料庫。請確認硬碟有空間，再試一次。';
+            await this.completeUnfinished(save);
+            await this.emitFinalStopToast(true);
+            return undefined;
+        });
+        return !!before && this.unfinished === null;
+    }
+
+    /** 把音檔另存到使用者選的位置。字幕照樣存進這堂課。 */
+    async copyUnfinishedAudio(destPath: string): Promise<void> {
+        await this.runOnUnfinished(async (save) => {
+            if (!this.recorder) throw new Error('missing audio recorder');
+            let missingSec: number;
+            try {
+                missingSec = await this.recorder.copyTo(destPath);
+            } catch (err) {
+                console.error('[recordingSession] saving a copy failed:', err);
+                return `沒有另存成功：${COPY_FAILED[storageProblemOf(err)]}`;
+            }
+            const captions = await this.saveUnfinishedSubtitles(save);
+            const notes = [`檔案在 ${destPath}。`];
+            if (missingSec > 0) {
+                notes.push(`錄音資料夾讀不到，前面約 ${formatSpan(missingSec)}不在這個檔案裡。`);
+            }
+            const lostSec = this.recorder.getPersistenceStatus().lostSec;
+            if (lostSec > 0) notes.push(`錄音時就已經少掉的約 ${formatSpan(lostSec)}在檔案裡是靜音。`);
+            notes.push(captions ? '字幕已存進這堂課。' : '字幕還沒存進資料庫。');
+            const complete = missingSec === 0 && captions;
+            await this.showStorageToast({
+                type: complete ? 'success' : 'warning',
+                message: missingSec > 0 ? '只另存了一部分錄音' : '錄音已另存',
+                detail: notes.join(''),
+                durationMs: 0,
+            });
+            // The folder may come back with the missing part, so keep the
+            // rest until the user decides.
+            if (!complete) return notes.join('');
+            // This one stays true whatever happens next.
+            this.storageToast = null;
+            markSavedElsewhere(save.lectureId, destPath);
+            await this.completeUnfinished(save, 'copied');
+            this.recorder.disablePersistence();
+            return undefined;
+        });
+    }
+
+    /** 使用者決定不存了。已經在硬碟上的部分不刪。 */
+    async discardUnfinished(): Promise<void> {
+        const save = this.unfinished;
+        if (!save || this.unfinishedBusy) return;
+        this.recorder?.disablePersistence();
+        this.unfinished = null;
+        void this.clearStorageToast();
+        try {
+            await this.saveLectureRow(save.lectureId, save.courseId, save.audioPath);
+        } catch (err) {
+            console.warn('[recordingSession] could not close the discarded lecture', err);
+        }
+        this.setState({
+            stopPhase: 'done', error: undefined, unsaved: undefined,
+            audioOutcome: save.audioPath ? undefined : 'discarded',
+        });
+        this.dispatch('stop');
     }
 
     /**
@@ -1222,17 +1534,29 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
      * through this helper, since they fire long after stop() resolves.
      */
     private async emitFinalStopToast(segmentSaved: boolean): Promise<void> {
-        const { stopPhase, error } = this.state;
+        const { stopPhase } = this.state;
+        const lostSec = this.recorder?.getPersistenceStatus?.().lostSec ?? 0;
         // Only emit once we've reached a terminal stopPhase. Anything
         // else is a programming error in stop()'s control flow.
         if (stopPhase !== 'failed' && stopPhase !== 'done') return;
         try {
             const toast = await this.toast();
             if (stopPhase === 'failed') {
-                toast.warning(
-                    '錄音儲存發生問題',
-                    `字幕${segmentSaved ? '已' : '部分'}保留。${error ?? ''}`.trim(),
-                );
+                toast.warning('錄音儲存發生問題', this.describeFailedSave(segmentSaved));
+            } else if (lostSec > 0) {
+                const notes = [
+                    `硬碟寫不進去時，有約 ${formatSpan(lostSec)}的聲音沒有存到，在錄音裡會是靜音。`,
+                    this.transcriptIncomplete ? '最後幾句可能還沒有字幕。' : '字幕已儲存。',
+                ];
+                if (this.untranslatedCount > 0) {
+                    notes.push(`另有 ${this.untranslatedCount} 句還沒有中文翻譯。`);
+                }
+                toast.show({
+                    type: 'warning',
+                    message: '錄音已儲存，但中間少了一段聲音',
+                    detail: notes.join(''),
+                    durationMs: 0,
+                });
             } else if (this.transcriptIncomplete) {
                 const minutes = Math.floor(this.untranscribedSec / 60);
                 const seconds = this.untranscribedSec % 60;
@@ -1270,6 +1594,27 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 err,
             );
         }
+    }
+
+    /** 只講真的發生的事：哪些已經存好，哪些還沒有、還留在哪裡。 */
+    private describeFailedSave(subtitlesSaved: boolean): string {
+        const { unsaved, error } = this.state;
+        if (!this.failedAudio) {
+            return subtitlesSaved
+                ? `音檔和字幕已存好，但課堂資料還沒更新。（${error ?? ''}）`
+                : `只存好一部分：音檔已存好，字幕還沒存進資料庫。（${error ?? ''}）`;
+        }
+        const { what, fix } = storageAdvice(this.failedAudio);
+        const left: string[] = [];
+        if (unsaved && unsaved.diskSec >= 1) left.push(`${formatSpan(unsaved.diskSec)}在錄音資料夾裡`);
+        if (unsaved && unsaved.memorySec >= 1) {
+            left.push(`${formatSpan(unsaved.memorySec)}只在記憶體，關掉 App 就會不見`);
+        }
+        return [
+            `音檔還沒存好：${what}。${fix}`,
+            left.length ? `還留著的聲音：${left.join('，')}。` : '',
+            subtitlesSaved ? '字幕已存好。' : '字幕也還沒存進資料庫。',
+        ].join('');
     }
 
     /**
@@ -1774,6 +2119,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         // cp75.22 — pause-time accounting must not leak across resets.
         this.pauseStartedAtMs = null;
         this.totalPausedMs = 0;
+        this.unfinished = null;
         this.state = { ...INITIAL_STATE, segments: [] };
         // NOTE: subscribers Set is intentionally NOT cleared. Tests
         // that subscribe register their own cleanup; clearing here

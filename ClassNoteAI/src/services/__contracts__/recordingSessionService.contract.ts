@@ -11,6 +11,8 @@
  * is wired up under `src/services/recordingSessionService.ts` (Sprint 1).
  */
 
+import type { StorageProblem } from '../recordingStorage';
+
 export type RecordingStatus =
   | 'idle'
   | 'recording'
@@ -40,6 +42,31 @@ export interface RecordingSegment {
   textZh?: string;
 }
 
+/** 錄音中寫不進硬碟。錄音還在繼續，聲音先留在記憶體。 */
+export interface RecordingStorageAlert {
+  problem: StorageProblem;
+  /** 只在記憶體、還沒寫進硬碟的秒數。 */
+  unsavedSec: number;
+  /** 這次錄音到目前為止救不回來的秒數。 */
+  lostSec: number;
+}
+
+/** 結束後還沒存好的東西。存好或使用者放棄之前都留著，可以再試。 */
+export interface UnsavedRecording {
+  /** 音檔沒存好的原因；undefined 代表音檔已經存好，缺的是資料庫那邊。 */
+  audioProblem?: StorageProblem;
+  /** 已經在錄音資料夾裡的秒數。 */
+  diskSec: number;
+  /** 只在記憶體的秒數，關掉 App 就沒有了。 */
+  memorySec: number;
+  subtitlesSaved: boolean;
+  subtitleCount: number;
+  /** 正在重試或另存。 */
+  busy?: boolean;
+  /** 上一次重試或另存沒成功的說明。 */
+  lastError?: string;
+}
+
 export interface RecordingSessionState {
   status: RecordingStatus;
   lectureId?: string;
@@ -65,6 +92,10 @@ export interface RecordingSessionState {
   /** 這次錄音若是被安全閥自動結束的，記下原因（靜音太久／達時數上限）。 */
   autoStopReason?: 'hard_duration_cap' | 'long_silence';
   error?: string;
+  storageAlert?: RecordingStorageAlert;
+  unsaved?: UnsavedRecording;
+  /** 結束了，但音檔不在這堂課裡：另存到別處，或使用者選擇不存。 */
+  audioOutcome?: 'copied' | 'discarded';
 }
 
 export interface StartRecordingOptions {
@@ -96,6 +127,15 @@ export interface RecordingSessionService {
    * via TaskTrackerService may continue running after this resolves.
    */
   stop(): Promise<void>;
+
+  /** 再試一次還沒存好的部分。回傳是不是全部存好了。 */
+  retryUnfinished(): Promise<boolean>;
+
+  /** 把還沒存好的音檔另存到使用者選的位置。 */
+  copyUnfinishedAudio(destPath: string): Promise<void>;
+
+  /** 不存了；已經在硬碟上的部分不刪。 */
+  discardUnfinished(): Promise<void>;
 
   /** Subscribe to state transitions. Returns an unsubscribe fn. */
   subscribe(cb: (state: RecordingSessionState) => void): () => void;

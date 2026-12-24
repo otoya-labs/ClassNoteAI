@@ -1019,3 +1019,13 @@
     letter-spacing: 0.04em;
 }
 
+.copyNote {
+    margin-bottom: 12px;
+    padding: 8px 14px;
+    border-left: 3px solid var(--h18-border);
+    border-radius: 6px;
+    background: var(--h18-surface2);
+    color: var(--h18-text-mid);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}

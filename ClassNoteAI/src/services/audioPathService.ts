@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { exists } from '@tauri-apps/plugin-fs';
 import type { Lecture } from '../types';
+import { savedElsewhere } from './savedCopyFlag';
 
 const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
 
@@ -65,6 +66,8 @@ export async function resolveAudioPath(
 }
 
 export async function recoverAudioPath(lectureId: string): Promise<string | null> {
+  // What is left in the recording folder is only the beginning.
+  if (savedElsewhere(lectureId)) return null;
   return await invoke<string | null>('try_recover_audio_path', { lectureId });
 }
 

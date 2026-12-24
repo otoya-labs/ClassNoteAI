@@ -68,6 +68,16 @@ What happens to the last captions depends on the version. The stable 0.7.3 waits
 
 If the app closes during a recording, open it again. It offers to restore what was saved.
 
+### If the recording cannot be written to disk
+
+This describes 0.7.4-alpha.4 and later.
+
+- **開始錄音** (Start recording) first tries to write a test file. If that fails, recording does not start and the app says why.
+- If writing stops working during class (disk full, folder turned read-only, external drive came loose), a warning appears within seconds. Recording continues and the sound is held in memory, for up to 30 minutes; after that the oldest part is dropped. Writing resumes by itself once the disk is back, and any dropped part is silent in the recording.
+- If the audio still cannot be saved when you stop, the captions are saved to the lecture separately. If the app's whole folder cannot be written, for example because it is on an external drive that was unplugged, the captions stay in memory too. The app says what has been saved.
+- Press **再試一次** (Try again) or **另存到別處…** (Save somewhere else). Keep the app open until then: anything that is only in memory is gone once the app closes.
+- A copy saved somewhere else cannot be played on the lecture's page. The page shows where you saved it.
+
 ## Review a lecture
 
 Open the lecture from its course page.

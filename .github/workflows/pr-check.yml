@@ -232,6 +232,18 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      # The rest of this job only compiles. Resuming a recording depends on
+      # what Windows lets an open file do, so run those tests for real. The
+      # module needs nothing but std, which keeps this to a few seconds.
+      - name: Run recording file tests
+        shell: pwsh
+        working-directory: ClassNoteAI/src-tauri
+        run: |
+          rustc --edition 2021 --test src/recording/pcm_file.rs -o "$env:RUNNER_TEMP\pcm_file_tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\pcm_file_tests.exe"
+          exit $LASTEXITCODE
+
       - name: Install LLVM 18
         uses: KyleMayes/install-llvm-action@v2
         with:
