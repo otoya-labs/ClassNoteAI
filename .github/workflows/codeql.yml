@@ -1,0 +1,55 @@
+name: CodeQL
+
+# Code scanning on every push to main, on every PR, and once a week (new
+# queries can find something in unchanged code).
+#
+# This lives in the repository, not in the "default setup" switch of the
+# repository settings, so it is versioned and moves with the repository.
+# The two cannot be on at the same time: leave default setup off.
+#
+# The categories match the ones default setup used, so results replace the
+# earlier ones and fixed alerts close by themselves.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 15 * * 5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    env:
+      # Scan the whole tree on PRs too, not only the changed lines.
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
