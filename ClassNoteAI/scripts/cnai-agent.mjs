@@ -1154,11 +1154,6 @@ function isolatedProfileEnv(home) {
 }
 
 function launchAppForSmoke(options) {
-  // dev-ephemeral picks free ports and tears down the whole process tree.
-  // It is run by node directly: its path must never go through a shell.
-  const spec = options.isolatedHome
-    ? { command: process.execPath, args: [join(PROJECT_ROOT, 'scripts', 'dev-ephemeral.mjs')] }
-    : spawnSpec({ command: npmExec(), args: ['run', 'tauri', '--', 'dev'] });
   const env = {
     ...process.env,
     ...(options.isolatedHome ? isolatedProfileEnv(options.isolatedHome) : {}),
@@ -1175,12 +1170,21 @@ function launchAppForSmoke(options) {
   const log = options.isolatedHome
     ? openSync(join(resolve(options.isolatedHome), 'app-launch.log'), 'a')
     : 'ignore';
-  const child = spawn(spec.command, spec.args, {
+  const spawnOptions = {
     cwd: PROJECT_ROOT,
     env,
     stdio: ['ignore', log, log],
     windowsHide: true,
-  });
+  };
+  let child;
+  if (options.isolatedHome) {
+    // dev-ephemeral picks free ports and tears down the whole process tree.
+    // Node runs it directly: its path must never go through a shell.
+    child = spawn(process.execPath, [join(PROJECT_ROOT, 'scripts', 'dev-ephemeral.mjs')], spawnOptions);
+  } else {
+    const spec = spawnSpec({ command: npmExec(), args: ['run', 'tauri', '--', 'dev'] });
+    child = spawn(spec.command, spec.args, spawnOptions);
+  }
 
   return {
     child,
