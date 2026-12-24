@@ -34,6 +34,7 @@ import { MockMediaStreamTrack } from '../../test/setup';
 
 // AudioRecorder: record what was called, never touch real mic.
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => {

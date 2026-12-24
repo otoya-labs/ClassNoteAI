@@ -18,6 +18,7 @@ import { renderHook, act } from '@testing-library/react';
 
 // ─── Module mocks (must be declared before importing the singleton) ──
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

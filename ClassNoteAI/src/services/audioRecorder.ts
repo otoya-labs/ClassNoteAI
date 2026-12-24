@@ -475,6 +475,19 @@ export class AudioRecorder {
   }
 
   /**
+   * 在 start() 之前先打開麥克風。
+   *
+   * 視窗被蓋住或在背景時，WebKit 會扣住 getUserMedia，等看得到才回應。
+   * 所以要在按下「開始錄音」、視窗還在前面的當下就開，不能等辨識引擎
+   * 載入完才開：那段時間使用者可能已經切去看投影片，畫面就一直停在
+   * 「準備錄音中…」，一個字都沒錄。
+   */
+  async openStream(): Promise<void> {
+    if (this.status === 'recording' || this.mediaStream) return;
+    this.mediaStream = await this.getMediaStream();
+  }
+
+  /**
    * 更新狀態並觸發回調
    */
   private setStatus(status: AudioRecorderStatus): void {
@@ -509,8 +522,8 @@ export class AudioRecorder {
         console.log('[AudioRecorder] AudioContext 已恢復');
       }
 
-      // 獲取音頻流
-      this.mediaStream = await this.getMediaStream();
+      // 獲取音頻流（openStream() 開好的就直接用）
+      this.mediaStream ??= await this.getMediaStream();
 
       // 創建音頻源節點
       this.sourceNode = audioContext.createMediaStreamSource(this.mediaStream);
@@ -601,7 +614,9 @@ export class AudioRecorder {
    */
   async stop(): Promise<void> {
     if (this.status === 'idle' || this.status === 'stopped') {
-      console.warn('[AudioRecorder] 當前狀態不允許停止:', this.status);
+      // openStream() 開了麥克風、start() 卻沒跑到：一樣要收掉。
+      if (this.mediaStream) await this.cleanup();
+      else console.warn('[AudioRecorder] 當前狀態不允許停止:', this.status);
       return;
     }
 

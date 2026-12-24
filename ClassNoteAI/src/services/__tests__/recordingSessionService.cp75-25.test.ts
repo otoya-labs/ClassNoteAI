@@ -18,6 +18,7 @@ import { MockMediaStreamTrack } from '../../test/setup';
 // AudioRecorder mock — same shape as recordingSessionService.test.ts but
 // with `resume` configurable per-test (resolve / reject) to drive P1-C.
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => {

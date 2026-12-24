@@ -7,6 +7,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const recorder = vi.hoisted(() => ({
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

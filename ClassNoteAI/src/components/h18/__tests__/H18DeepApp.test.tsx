@@ -28,6 +28,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // useRecordingSession.test.ts so reset() doesn't try to spin up the
 // real AudioContext.
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

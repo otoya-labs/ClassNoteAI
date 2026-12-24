@@ -22,6 +22,7 @@ import { recordingSessionService } from '../recordingSessionService';
 // ─── Module mocks ───────────────────────────────────────────────────────
 
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

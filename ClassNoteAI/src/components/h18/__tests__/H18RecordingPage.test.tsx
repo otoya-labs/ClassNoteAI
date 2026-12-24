@@ -33,6 +33,7 @@ vi.mock('../../../services/ragService', () => ({
 
 // ─── Module mocks (must be declared before importing component) ──
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

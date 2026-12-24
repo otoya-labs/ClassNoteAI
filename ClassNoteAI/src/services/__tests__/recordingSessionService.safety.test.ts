@@ -28,6 +28,7 @@ const backlog = { sec: 0 };
 const capture: { sec: number | null } = { sec: null };
 
 const mockRecorderInstance = {
+    openStream: vi.fn(async () => undefined),
     onChunk: vi.fn(),
     enablePersistence: vi.fn(),
     start: vi.fn(async () => undefined),

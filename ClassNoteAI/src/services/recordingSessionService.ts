@@ -376,11 +376,6 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             } catch {
                 /* fields may not exist in test stubs; tolerate */
             }
-            // The transcription engine is native; if it never answers (model
-            // failed to load, runtime missing) the page used to sit on
-            // 「準備錄音中…」 forever. Give up with an explanation instead.
-            await withStartTimeout(transcriptionService.start());
-
             // Bring up the recorder. Lazy-construct so test runs that
             // never call start() don't pay the AudioContext cost.
             //
@@ -429,6 +424,16 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 // Persistence is a recovery feature; not fatal if it
                 // fails to wire up.
             }
+
+            // Open the microphone now, while the window is still in front:
+            // WebKit holds getUserMedia for a covered window, and loading the
+            // engine below can take long enough for the user to switch away.
+            await this.recorder.openStream();
+
+            // The transcription engine is native; if it never answers (model
+            // failed to load, runtime missing) the page used to sit on
+            // 「準備錄音中…」 forever. Give up with an explanation instead.
+            await withStartTimeout(transcriptionService.start());
 
             await this.recorder.start();
 
