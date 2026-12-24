@@ -770,10 +770,16 @@ mod tests {
     /// run: on macOS it uses the login keychain and can raise an OS
     /// prompt, so only run it deliberately, with the machine owner present:
     ///
-    ///   cargo test --lib secrets::tests::real_credential_store -- --ignored --nocapture
+    ///   CLASSNOTEAI_TEST_REAL_KEYCHAIN=1 cargo test --lib secrets::tests::real_credential_store -- --ignored --nocapture
+    ///
+    /// A plain `--ignored` run skips it.
     #[test]
     #[ignore = "touches the real OS credential store"]
     fn real_credential_store_roundtrip() {
+        if std::env::var("CLASSNOTEAI_TEST_REAL_KEYCHAIN").as_deref() != Ok("1") {
+            eprintln!("skipped: set CLASSNOTEAI_TEST_REAL_KEYCHAIN=1 to use the real credential store");
+            return;
+        }
         let service = format!("com.classnoteai.secrets.selftest-{}", std::process::id());
         let fake = "test-key-not-real-123";
         // Longer than Windows' 1280-UTF-16-unit blob limit, like an OAuth JWT.
