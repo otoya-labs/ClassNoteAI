@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { attachQuitGuard } from '../quitGuard';
+import { attachQuitGuard, needsQuitGuard } from '../quitGuard';
 import type { RecordingSessionState } from '../recordingSessionService';
 
 const base: RecordingSessionState = { status: 'idle', elapsed: 0, segments: [], currentText: '' };
@@ -28,9 +28,22 @@ describe('attachQuitGuard', () => {
         s.set({ status: 'recording', elapsed: 1 });
         s.set({ status: 'paused' });
         s.set({ status: 'stopping' });
+        expect(calls()).toEqual([false, true]);
         s.set({ status: 'stopped', stopPhase: 'failed' });
+        expect(calls()).toEqual([false, true]);
         s.set({ status: 'stopped', stopPhase: 'done' });
         expect(calls()).toEqual([false, true, false]);
+    });
+
+    it.each([
+        [{ status: 'recording' }, true],
+        [{ status: 'paused' }, true],
+        [{ status: 'stopping' }, true],
+        [{ status: 'stopped', stopPhase: 'failed' }, true],
+        [{ status: 'stopped', stopPhase: 'done' }, false],
+        [{ status: 'idle' }, false],
+    ] as const)('needs a guard for %o: %s', (patch, expected) => {
+        expect(needsQuitGuard({ ...base, ...patch })).toBe(expected);
     });
 
     it('acknowledges a quit request before handling it', async () => {

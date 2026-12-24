@@ -114,8 +114,10 @@ export function addExamMark(lectureId: string, mark: ExamMark): 'saved' | 'dupli
 const MAX_CAPTION_SEC = 30;
 
 /**
- * The caption being spoken when a mark without text was made. Captions are
- * timed by the audio, so this is right even if they appeared much later.
+ * The caption being spoken when a mark without text was made, however late
+ * it appeared. Approximate: live caption times count from before the engine
+ * and microphone were ready, so they run early by that start-up time and
+ * the next sentence can be picked near a boundary.
  */
 export function captionAtMark<T extends Pick<Subtitle, 'timestamp'>>(
     mark: ExamMark,

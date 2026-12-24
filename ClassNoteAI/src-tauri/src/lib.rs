@@ -3371,6 +3371,15 @@ pub fn run() {
             // sees the RAM (~600 MB) released cleanly before the
             // process exits. Useful for crash diagnostics where ort's
             // memory accounting matters.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+            {
+                quit_guard::window_destroyed(label);
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 translation::gemma_sidecar::shutdown();
                 asr::parakeet_engine::unload();
