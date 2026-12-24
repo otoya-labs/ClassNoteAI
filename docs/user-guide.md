@@ -30,7 +30,7 @@ Keep about 4 GB free for models, plus room for recordings.
 2. Choose the language captions are translated into.
 3. Connect an AI service, or skip it (**跳過此步驟**).
 4. Read the recording reminder and tick the box. Get any permission you need before recording a class.
-5. Add a Canvas calendar feed, or skip it. Only addresses ending in `instructure.com` work at the moment.
+5. Add a Canvas calendar feed, or skip it. If your school uses its own Canvas address, the app asks you to allow that site.
 6. Install the English speech model (about 850 MB). The optional search model (about 130 MB) lets the AI tutor find relevant passages.
 
 ## Set up translation
@@ -86,12 +86,13 @@ Model downloads, update checks and interface fonts happen by default. Everything
 | Goes out | To | How to stop it |
 |---|---|---|
 | Transcript and slide text, for summaries, chapters and answers | The cloud AI service you connected | Use local AI, or do not connect a service |
-| The syllabus you add to a course, pasted or from a PDF, including any names and email addresses in it. It is sent as soon as you create the course. | The same service | Leave the syllabus out, or use local AI |
+| The syllabus you add to a course, pasted, from a PDF or from a web page, including any names and email addresses in it. It is sent as soon as you create the course. | The same service | Leave the syllabus out, or use local AI |
 | Your questions to the AI tutor, with part of the earlier conversation and the passages it looks up | The same service | Use local AI |
 | Your notes, when you ask the AI tutor about them | The same service | Do not ask about your notes, or use local AI |
 | Caption text, if you choose Google | Google | Keep translation on the local model |
 | Caption text, if you change the translation server address to another computer | That computer | Keep the default address |
 | Requests for your calendar and announcements | Your school's Canvas | Do not add a feed |
+| Requests for a course page you gave the address of, and up to four related pages on the same site | That website | Paste the text or upload a PDF |
 | Model downloads | Hugging Face | Needed once per model |
 | Update checks | GitHub | Profile → About and updates |
 | Interface fonts | Google Fonts | No setting yet; the app uses system fonts when offline |
@@ -103,6 +104,8 @@ Profile → AI services also has a switch for reading slides with a vision model
 If you pick local AI, the app will not switch to a cloud service when the local one is unavailable. If you connected both cloud services and one is not set up, the app can use the other.
 
 **Keys and sign-ins.** In the stable 0.7.3, they are kept in the app's own data on your computer, unencrypted. The 0.7.4 pre-releases store them in the macOS Keychain or Windows Credential Manager.
+
+**Canvas links.** Anyone who has your calendar or announcements link can read that feed. After 0.7.4-alpha.2 the links are kept in the Keychain or Credential Manager too, links saved earlier are moved there, and exported files no longer contain them. Add them again after moving to another computer.
 
 ## Where your data is
 
@@ -132,8 +135,8 @@ Coming from v0.7.1 or older? See [upgrading](upgrading.md).
 
 - Only English speech is recognised.
 - The desktop app records from a microphone. It does not import audio or video files.
-- Filling in a course from a web address does not work yet; the app blocks the request. Paste the text or upload a PDF.
-- Canvas feeds work only for addresses ending in `instructure.com`. Schools that use their own domain are blocked.
+- Filling in a course from a web address works for public pages only, not for pages behind a sign-in or built by JavaScript. The app asks before it reads a new site, refuses addresses inside your own network, stops after 30 seconds or 2 MB per page, and does not use proxy settings.
+- In 0.7.4-alpha.2 and earlier, web addresses do not work at all, and Canvas feeds work only for addresses ending in `instructure.com`.
 - Slides that are scanned images have no text to read, so the AI tutor cannot use them.
 - Captions fall behind on a heavily loaded computer. If audio was missed, the 0.7.4 pre-releases show a warning on the recording page.
 - The 0.7.4 pre-releases were tested on macOS with audio files as input. They have not been tried by hand on Windows.

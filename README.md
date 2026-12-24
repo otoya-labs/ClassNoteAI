@@ -43,7 +43,7 @@ Ask in your own language. Answers list the transcript passages or slide pages th
 
 ### Keep a term in one place
 
-Paste a syllabus or upload it as a PDF, and the AI service fills in the schedule and topics for you to edit. A Canvas calendar feed can bring in due dates if your school's Canvas address ends in `instructure.com`.
+Paste a syllabus, upload it as a PDF or give the address of a public course page, and the AI service fills in the schedule and topics for you to edit. A Canvas calendar feed can bring in due dates. In the versions up to 0.7.4-alpha.2, course page addresses do not work and Canvas needs an address ending in `instructure.com`.
 
 <img src="docs/images/course.png" width="820" alt="Course page with the grading breakdown and ten weekly topics filled in from a syllabus">
 
@@ -87,7 +87,7 @@ There is no account server and no usage tracking. Recordings, transcripts, notes
 |---|---|
 | Transcripts, notes, slide text, course outlines and the questions you ask | If you connect a cloud AI service. Summaries then run automatically after each recording, and a syllabus is processed as soon as you add the course. |
 | Caption text | If you choose Google for translation, or point translation at a server on another computer. |
-| Your address, as with any website visit | When the app downloads models (Hugging Face), checks for updates (GitHub) or loads fonts (Google Fonts), and when you connect Canvas. |
+| Your address, as with any website visit | When the app downloads models (Hugging Face), checks for updates (GitHub) or loads fonts (Google Fonts), when you connect Canvas and when it reads a course page you gave it. |
 
 Audio is never uploaded. If you select a local AI server, the app does not fall back to a cloud one. [Details and settings](docs/user-guide.md#privacy-settings)
 
