@@ -130,6 +130,24 @@ function splitSettingsSecrets(settings: AppSettings): { stripped: AppSettings; s
   return { stripped: { ...settings, translation }, secret };
 }
 
+/**
+ * Settings as they may leave the app in a backup file. While the
+ * credential store is unavailable the `app_settings` row can still hold a
+ * key written by an older build; that key must not end up in the export.
+ * A row that cannot be parsed is left out: we cannot tell what is in it.
+ */
+function withoutSettingsSecrets(settings: Record<string, string>): Record<string, string> {
+  const { app_settings: raw, ...rest } = settings;
+  if (raw === undefined) return settings;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return rest;
+    return { ...rest, app_settings: JSON.stringify(splitSettingsSecrets(parsed as AppSettings).stripped) };
+  } catch {
+    return rest;
+  }
+}
+
 function normalizeAppSettings(settings: AppSettings | (AppSettings & Record<string, unknown>)): AppSettings {
   const normalized = { ...settings } as AppSettings & Record<string, unknown>;
   const rawOcrMode = normalized.ocr?.mode as string | undefined;
@@ -965,7 +983,7 @@ class StorageService {
             };
           })
         ),
-        settings: await this.getAllSettings(),
+        settings: withoutSettingsSecrets(await this.getAllSettings()),
       };
 
       return JSON.stringify(exportData, null, 2);
