@@ -1,9 +1,15 @@
 # ClassNoteAI · Code Signing
 
-> Status (2026-04-28): No production cert obtained yet. This doc captures the
-> intended flow so that the moment we have a cert (or SignPath account) we can
-> drop in `thumbprint` / env vars and ship signed builds. CI is currently
-> producing **unsigned** artifacts.
+> Status (checked on the published 0.7.3 and 0.7.4-alpha.2 files, 2026-12-24):
+>
+> - **macOS:** signed with a Developer ID certificate and notarized.
+> - **Windows:** installers have **no** Authenticode signature, so SmartScreen
+>   can warn. Section 2 describes what a certificate would need.
+> - **Updates:** every update package carries Tauri's own ed25519 signature,
+>   and the app checks it before installing.
+>
+> None of the signing keys are in this repository. How a release is made:
+> `.agent/skills/release_process/SKILL.md`.
 
 ## 1. Why sign
 
@@ -84,103 +90,48 @@ mind (manually re-run, or switch in conf and re-build).
 
 ### 3.2 Tauri config
 
-`tauri.conf.json → bundle.macOS`:
+`signingIdentity` stays `null` in `tauri.conf.json`. The release workflow
+imports the certificate into a temporary keychain, looks up the "Developer ID
+Application" identity and passes it as `APPLE_SIGNING_IDENTITY`. It signs the
+bundled native files first, then `tauri build` signs the app.
 
-```jsonc
-{
-  "macOS": {
-    "signingIdentity": "Developer ID Application: Your Company (TEAMID)",
-    "providerShortName": "TEAMID",
-    "entitlements": "entitlements.plist",
-    "exceptionDomain": "",
-    "minimumSystemVersion": "11.0"
-  }
-}
-```
-
-`entitlements.plist` minimum: `com.apple.security.cs.allow-jit` (Tauri
-webview), `com.apple.security.device.audio-input` (recording),
-`com.apple.security.network.client` (LLM provider calls).
+`Entitlements.plist` holds one entry, `com.apple.security.device.audio-input`,
+for recording.
 
 ### 3.3 Notarization
 
-After Tauri builds the `.dmg`:
+`tauri build` notarizes the app when `APPLE_ID`, `APPLE_PASSWORD` and
+`APPLE_TEAM_ID` are set, which the release workflow does.
 
-```sh
-xcrun notarytool submit ClassNoteAI.dmg \
-  --apple-id "$APPLE_ID" \
-  --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-  --team-id "$APPLE_TEAM_ID" \
-  --wait
+## 4. Secrets the release build uses
 
-xcrun stapler staple ClassNoteAI.dmg
-```
+They are kept where the signed builds are made, not in this repository.
 
-Tauri ≥ 2.0.0 can run this automatically when env vars `APPLE_ID`,
-`APPLE_PASSWORD`, `APPLE_TEAM_ID` are set during `tauri build`.
+| Name | Purpose |
+|------|---------|
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | ed25519 key for the **updater** signature |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` | Developer ID certificate as a base64 `.p12` |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarization |
 
-## 4. Environment variables
+There is no Windows signing secret.
 
-Set these in CI (GitHub Actions secrets, never check in):
+## 5. Adding Windows signing
 
-| Var                          | Purpose | Used by |
-|------------------------------|---------|---------|
-| `TAURI_SIGNING_PRIVATE_KEY`  | ed25519 priv key for **updater** signature | tauri build |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | passphrase for updater key | tauri build |
-| `WINDOWS_CERTIFICATE_THUMBPRINT` | SHA-1 of Windows cert (override conf at build time) | tauri build (Windows) |
-| `APPLE_ID`                   | Apple ID for notarization | tauri build (macOS) |
-| `APPLE_PASSWORD`             | app-specific password | tauri build (macOS) |
-| `APPLE_TEAM_ID`              | 10-char team id | tauri build (macOS) |
-| `APPLE_SIGNING_IDENTITY`     | Full identity string (overrides conf) | tauri build (macOS) |
-| `SIGNPATH_API_TOKEN`         | (if using SignPath) | signCommand |
+The certificate has to be available on the build machine, either:
 
-## 5. CI integration (GitHub Actions sketch)
+- a self-hosted runner with the HSM token plugged in, **or**
+- a hosted runner that imports a `.pfx` with `Import-PfxCertificate`, **or**
+- a signing service (SignPath, Azure Trusted Signing) called through
+  `bundle.windows.signCommand`.
 
-```yaml
-- name: Build & sign Tauri app
-  env:
-    TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_KEY_PW }}
-    # Windows-only
-    WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WIN_CERT_THUMBPRINT }}
-    # macOS-only
-    APPLE_ID: ${{ secrets.APPLE_ID }}
-    APPLE_PASSWORD: ${{ secrets.APPLE_APP_PW }}
-    APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-    APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGN_ID }}
-  run: npm run tauri build
-```
+Then set the thumbprint or the sign command (section 2.2), build a reviewed tag
+and check the installer as in section 6. The timestamp server is already set.
 
-For Windows, the cert must already be in the runner's cert store — either:
-- Self-hosted runner with the HSM dongle plugged in, **or**
-- Hosted runner + import a `.pfx` via PowerShell `Import-PfxCertificate` at
-  job start (cert content stored as base64 secret), **or**
-- SignPath/Trusted Signing — runner just calls their CLI.
-
-## 6. Current status (2026-04-28)
-
-- [x] `timestampUrl` set to DigiCert (this PR).
-- [x] CSP draft (Sprint 1 W4 will tighten).
-- [ ] Production Windows cert — **not acquired**. Decision pending: SignPath
-      vs DigiCert EV. Tracked in PHASE-7-PLAN §9.8 N3.
-- [ ] Apple Developer enrollment — **not done**. Blocker for macOS release.
-- [x] Updater ed25519 keypair — exists (`plugins.updater.pubkey` in conf,
-      private key in repo owner's local password manager).
-
-When cert arrives:
-
-1. Install cert (or upload to SignPath).
-2. Drop thumbprint into `WINDOWS_CERTIFICATE_THUMBPRINT` GH secret.
-3. Build the reviewed tag by hand; pushing a tag builds nothing. See
-   `.agent/skills/release_process/SKILL.md`.
-4. Verify: download artifact, `signtool verify /pa /v ClassNoteAI.exe`
-   should print `Successfully verified` and a future-dated countersignature
-   (the timestamp).
-
-## 7. Verifying a signed build
+## 6. Verifying a signed build
 
 ```powershell
 # Windows: expect "Successfully verified" + "The signature is timestamped"
+# once installers are signed; today it reports that no signature was found.
 signtool verify /pa /v ClassNoteAI_*.exe
 ```
 ```sh
@@ -189,7 +140,7 @@ codesign -dv --verbose=4 ClassNoteAI.app
 spctl -a -t exec -vv ClassNoteAI.app
 ```
 
-## 8. References
+## 7. References
 
 - Tauri Distribution docs: https://v2.tauri.app/distribute/
 - Microsoft signtool: https://learn.microsoft.com/en-us/dotnet/framework/tools/signtool-exe
