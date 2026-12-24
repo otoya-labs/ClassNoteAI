@@ -69,6 +69,7 @@ pub fn init(model_path: &Path) -> Result<(), String> {
     if SESSION.get().is_some() {
         return Ok(());
     }
+    crate::utils::onnx::ready()?;
     let session = Session::builder()
         .map_err(|e| format!("Silero: Session::builder failed ({})", e))?
         .commit_from_file(model_path)
@@ -299,5 +300,40 @@ mod tests {
             let err = try_detect_speech_segments(&[0i16; 16_000]);
             assert!(err.is_err());
         }
+    }
+
+    /// Without ONNX Runtime the `ort` crate deadlocks while building its own
+    /// error, which froze the app at startup. Runs in a fresh process because
+    /// the runtime can only be set up once per process.
+    #[test]
+    fn a_missing_onnx_runtime_is_an_error_and_not_a_hang() {
+        const CHILD: &str = "CLASSNOTEAI_TEST_WITHOUT_ORT";
+        if std::env::var_os(CHILD).is_some() {
+            crate::utils::onnx::init_onnx();
+            let error = init(Path::new("unused.onnx")).unwrap_err();
+            assert!(error.contains("ONNX Runtime"), "{error}");
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vad::silero::tests::a_missing_onnx_runtime_is_an_error_and_not_a_hang"])
+            .env(CHILD, "1")
+            .env("ORT_DYLIB_PATH", "/nonexistent/onnxruntime")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("startup hangs when ONNX Runtime is missing");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success());
     }
 }

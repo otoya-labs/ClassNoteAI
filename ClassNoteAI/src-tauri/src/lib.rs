@@ -590,6 +590,12 @@ async fn parakeet_load_model(variant: String) -> Result<(), String> {
         .map_err(|e| format!("load_model task join error: {e}"))?
 }
 
+/// Why speech recognition cannot run on this install, or `None` if it can.
+#[tauri::command]
+fn get_onnx_problem() -> Option<String> {
+    utils::onnx::ready().err()
+}
+
 #[tauri::command]
 async fn parakeet_unload_model() -> Result<(), String> {
     tokio::task::spawn_blocking(asr::parakeet_engine::unload)
@@ -3081,24 +3087,17 @@ pub fn run() {
             //
             // Bundled file is fetched into `resources/ort/` by
             // `scripts/fetch-onnxruntime.sh` at release build time.
-            // Missing file on local dev is fine — we just fall
-            // through to the normal PATH search.
+            // Without it `utils::onnx::ready` reports what is missing and
+            // the app starts without subtitles.
             if let Ok(resource_dir) = app.handle().path().resource_dir() {
                 let ort_dir = resource_dir.join("resources").join("ort");
-                let dll_name = if cfg!(target_os = "windows") {
-                    "onnxruntime.dll"
-                } else if cfg!(target_os = "macos") {
-                    "libonnxruntime.1.23.0.dylib"
-                } else {
-                    "libonnxruntime.so.1.23.0"
-                };
-                let bundled = ort_dir.join(dll_name);
+                let bundled = ort_dir.join(utils::onnx::DYLIB_NAME);
                 if bundled.exists() {
                     std::env::set_var("ORT_DYLIB_PATH", &bundled);
                     println!("[ORT] ORT_DYLIB_PATH set to bundled {:?}", bundled);
                 } else {
                     eprintln!(
-                        "[ORT] Bundled onnxruntime not found at {:?} — falling back to system PATH search",
+                        "[ORT] Bundled onnxruntime not found at {:?}",
                         bundled
                     );
                 }
@@ -3218,6 +3217,7 @@ pub fn run() {
             locate_gemma_binary,
             get_gemma_status,
             download_gemma_model,
+            get_onnx_problem,
             get_parakeet_status,
             parakeet_load_model,
             parakeet_unload_model,

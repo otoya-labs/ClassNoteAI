@@ -99,7 +99,7 @@ You need Node.js 20+, stable Rust, and the Xcode Command Line Tools or Visual St
 git clone https://github.com/otoya-labs/ClassNoteAI.git
 cd ClassNoteAI/ClassNoteAI
 npm ci
-bash src-tauri/scripts/fetch-onnxruntime.sh   # required: the app hangs at startup without it
+bash src-tauri/scripts/fetch-onnxruntime.sh   # speech recognition; without it the app opens but makes no subtitles
 npm run tauri:dev
 ```
 

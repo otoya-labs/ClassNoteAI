@@ -99,7 +99,7 @@ Intel Mac 和 Linux 沒有安裝檔。
 git clone https://github.com/otoya-labs/ClassNoteAI.git
 cd ClassNoteAI/ClassNoteAI
 npm ci
-bash src-tauri/scripts/fetch-onnxruntime.sh   # 必要：少了它，App 啟動時會卡住
+bash src-tauri/scripts/fetch-onnxruntime.sh   # 語音辨識要用；少了它，App 打得開但沒有字幕
 npm run tauri:dev
 ```
 
