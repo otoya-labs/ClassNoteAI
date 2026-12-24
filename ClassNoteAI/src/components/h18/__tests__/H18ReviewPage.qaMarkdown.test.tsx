@@ -96,7 +96,8 @@ vi.mock('../userNotesStore', () => ({
     subscribeUserNotes: vi.fn(() => () => {}),
 }));
 
-vi.mock('../../../services/examMarksStore', () => ({
+vi.mock('../../../services/examMarksStore', async importOriginal => ({
+    ...await importOriginal<typeof import('../../../services/examMarksStore')>(),
     getExamMarks: vi.fn(() => []),
     subscribeExamMarks: vi.fn(() => () => {}),
 }));

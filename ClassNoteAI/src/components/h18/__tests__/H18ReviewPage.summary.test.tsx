@@ -120,7 +120,8 @@ vi.mock('../userNotesStore', () => ({
 }));
 
 // examMarksStore — empty marks.
-vi.mock('../../../services/examMarksStore', () => ({
+vi.mock('../../../services/examMarksStore', async importOriginal => ({
+    ...await importOriginal<typeof import('../../../services/examMarksStore')>(),
     getExamMarks: vi.fn(() => []),
     subscribeExamMarks: vi.fn(() => () => {}),
 }));
@@ -309,6 +310,14 @@ describe('H18ReviewPage · playback and transcript navigation', () => {
         expect(container.querySelector('audio')).toBeNull();
         fireEvent.click(screen.getByRole('button', { name: '展開播放器' }));
         expect(container.querySelector('audio')!.currentTime).toBe(13);
+    });
+
+    it('shows the caption spoken at a mark that was made while captions lagged', async () => {
+        currentNote = mockNoteWithSummary;
+        vi.mocked(getExamMarks).mockReturnValue([{ elapsedSec: 40, text: '', markedAtMs: 1 }]);
+        await renderReview(true);
+        fireEvent.click(screen.getByRole('button', { name: /1 考點/ }));
+        expect(screen.getByRole('button', { name: /⚑ 00:40/ })).toHaveTextContent('下一句');
     });
 
     it('locates the first caption of a chapter without original audio, even on repeated clicks', async () => {

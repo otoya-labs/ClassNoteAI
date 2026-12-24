@@ -59,6 +59,7 @@ vi.mock('../../../services/audioRecorder', () => ({
 vi.mock('../../../services/transcriptionService', () => ({
     transcriptionService: {
         detachSubtitleBridge: vi.fn(),
+        getBacklogSec: vi.fn(() => 0),
         setLectureId: vi.fn(),
         start: vi.fn(async () => undefined),
         stop: vi.fn(async () => undefined),
@@ -131,6 +132,7 @@ import H18RecordingPage from '../H18RecordingPage';
 import ConfirmDialog from '../../ConfirmDialog';
 import { addExamMark, getExamMarks } from '../../../services/examMarksStore';
 import { toastService } from '../../../services/toastService';
+import { transcriptionService } from '../../../services/transcriptionService';
 import { recordingSessionService } from '../../../services/recordingSessionService';
 import { subtitleService } from '../../../services/subtitleService';
 import { confirmService } from '../../../services/confirmService';
@@ -338,6 +340,19 @@ describe('H18RecordingPage — paused recording and exam marks', () => {
         fireEvent.click(screen.getByRole('button', { name: /標記考點/ }));
         expect(addExamMark).toHaveBeenCalledWith('L1', expect.objectContaining({ elapsedSec: 60, text }));
         expect(toastService.info).toHaveBeenCalledWith('已標記考點', expect.stringContaining(text));
+    });
+
+    it('marks only the time while captions lag behind the speaker', async () => {
+        await mountRecording();
+        act(() => subtitleService.addSegment({
+            id: 'a', roughText: 'Earlier sentence', displayText: 'Earlier sentence',
+            source: 'rough', startTime: 0, endTime: 100,
+        }));
+        vi.mocked(transcriptionService.getBacklogSec).mockReturnValueOnce(40);
+        fireEvent.click(screen.getByRole('button', { name: /標記考點/ }));
+        expect(addExamMark).toHaveBeenCalledWith('L1', expect.objectContaining({ elapsedSec: 60, text: '' }));
+        expect(toastService.info).toHaveBeenCalledWith('已標記時間', expect.stringContaining('字幕還沒跟上'));
+        expect(toastService.info).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Earlier sentence'));
     });
 
     it('distinguishes an empty time mark, a duplicate and a failed write', async () => {

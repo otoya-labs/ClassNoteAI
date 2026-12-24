@@ -29,6 +29,7 @@ vi.mock('../storageService', () => ({
     },
 }));
 
+import { authService } from '../authService';
 import { storageService } from '../storageService';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
@@ -312,6 +313,20 @@ describe('exportService', () => {
             expect(writeCall[1]).toContain('# MD Lecture');
             expect(writeCall[1]).toContain('A summary');
             expect(writeCall[1]).toContain('### H');
+        });
+
+        it('fills in the caption spoken at a mark made while captions lagged', async () => {
+            localStorage.setItem(
+                `classnote-exam-marks-v1:${authService.getUserIdSegment()}:lec-lag`,
+                JSON.stringify([{ elapsedSec: 40, text: '', markedAtMs: 1 }]),
+            );
+            vi.mocked(storageService.getLecture).mockResolvedValueOnce({ id: 'lec-lag', title: 'Lag', duration: 60 } as never);
+            vi.mocked(storageService.getSubtitles).mockResolvedValueOnce([
+                { timestamp: 0, text_en: 'Earlier' }, { timestamp: 35, text_en: 'Just said' },
+            ] as never);
+            vi.mocked(save).mockResolvedValueOnce('/tmp/Lag.md');
+            await exportLecture('lec-lag', 'md');
+            expect(vi.mocked(writeTextFile).mock.calls[0][1]).toContain('[00:40] 考點 Just said');
         });
 
         it('returns null when user cancels save dialog', async () => {
