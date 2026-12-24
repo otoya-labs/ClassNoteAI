@@ -24,7 +24,17 @@ export class HttpError extends Error {
   }
 }
 
+/** A failure that another attempt cannot fix. Its message is shown as is. */
+export class PermanentHttpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PermanentHttpError';
+  }
+}
+
 export type HttpOptions = RequestInit & ClientOptions & {
+  /** Sends the request. Defaults to the Tauri HTTP plugin. */
+  transport?: (url: string, init: RequestInit & ClientOptions) => Promise<Response>;
   /** Time allowed until response headers arrive. 0 disables it. */
   timeoutMs?: number;
   /** Extra attempts. Only honoured for GET and HEAD. */
@@ -85,7 +95,7 @@ function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
 }
 
 export async function httpFetch(url: string, options: HttpOptions = {}): Promise<Response> {
-  const { timeoutMs, retries = DEFAULT_RETRIES, signal, ...init } = options;
+  const { timeoutMs, retries = DEFAULT_RETRIES, transport = fetch, signal, ...init } = options;
   const method = (init.method ?? 'GET').toUpperCase();
   const idempotent = method === 'GET' || method === 'HEAD';
   const attempts = idempotent ? retries + 1 : 1;
@@ -109,7 +119,7 @@ export async function httpFetch(url: string, options: HttpOptions = {}): Promise
     const last = attempt + 1 >= attempts;
 
     try {
-      const response = await fetch(url, { ...init, signal: controller.signal });
+      const response = await transport(url, { ...init, signal: controller.signal });
       const delay = !last && RETRY_STATUSES.has(response.status)
         ? retryDelay(attempt, response)
         : null;
@@ -119,7 +129,7 @@ export async function httpFetch(url: string, options: HttpOptions = {}): Promise
       await sleep(delay, signal);
     } catch (error) {
       // The caller cancelled: keep the original abort error.
-      if (signal?.aborted) throw error;
+      if (signal?.aborted || error instanceof PermanentHttpError) throw error;
       const elapsed = Date.now() - started;
       if (timedOut) {
         console.warn(`${label} timed out after ${elapsed}ms`);

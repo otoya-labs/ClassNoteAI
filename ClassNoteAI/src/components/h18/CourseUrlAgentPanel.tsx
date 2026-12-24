@@ -216,6 +216,8 @@ export default function CourseUrlAgentPanel({
                               ? '網址格式不正確'
                               : run.error.kind === 'not-html'
                                 ? '不是 HTML 頁面'
+                                : run.error.kind === 'not-allowed'
+                                  ? '沒有讀取這個網站'
                                 : run.error.kind === 'no-content'
                                   ? '抓不到內容'
                                   : run.error.kind === 'ai-failed'

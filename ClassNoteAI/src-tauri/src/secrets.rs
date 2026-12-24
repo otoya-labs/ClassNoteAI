@@ -459,10 +459,38 @@ where
     .map_err(|e| e.to_string())?
 }
 
+/// Entries under this prefix belong to native code. The renderer never sees
+/// them and cannot change them.
+const NATIVE_PREFIX: &str = "native.";
+
+fn reject_native<'a>(mut keys: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    if keys.any(|k| k.starts_with(NATIVE_PREFIX)) {
+        return Err("reserved credential name".into());
+    }
+    Ok(())
+}
+
+fn visible_to_renderer(mut map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.retain(|k, _| !k.starts_with(NATIVE_PREFIX));
+    map
+}
+
+/// Read one `native.` entry.
+pub(crate) async fn native_get(name: &'static str) -> Result<Option<String>, String> {
+    debug_assert!(name.starts_with(NATIVE_PREFIX));
+    with_vault(move |v| Ok(v.load()?.remove(name))).await
+}
+
+/// Write one `native.` entry.
+pub(crate) async fn native_put(name: &'static str, value: String) -> Result<(), String> {
+    debug_assert!(name.starts_with(NATIVE_PREFIX));
+    with_vault(move |v| v.put(HashMap::from([(name.to_string(), value)]))).await
+}
+
 /// All secrets, for the frontend's in-memory cache.
 #[tauri::command]
 pub async fn secure_store_load() -> Result<BTreeMap<String, String>, String> {
-    with_vault(|v| v.load()).await
+    with_vault(|v| v.load()).await.map(visible_to_renderer)
 }
 
 /// Emitted (payload: the originating window's label) after every change
@@ -479,6 +507,7 @@ pub async fn secure_store_put(
     window: tauri::Window,
     entries: HashMap<String, String>,
 ) -> Result<(), String> {
+    reject_native(entries.keys())?;
     with_vault(move |v| v.put(entries)).await?;
     announce_change(&window);
     Ok(())
@@ -486,6 +515,7 @@ pub async fn secure_store_put(
 
 #[tauri::command]
 pub async fn secure_store_remove(window: tauri::Window, keys: Vec<String>) -> Result<(), String> {
+    reject_native(keys.iter())?;
     with_vault(move |v| v.remove(&keys)).await?;
     announce_change(&window);
     Ok(())
@@ -855,5 +885,15 @@ mod tests {
         let parts = split_chunks("a🙂b🙂c", 3);
         assert_eq!(parts.concat(), "a🙂b🙂c");
         assert!(parts.iter().all(|p| utf16_len(p) <= 3));
+    }
+
+    #[test]
+    fn native_entries_are_out_of_reach_of_the_renderer() {
+        let native = "native.allowed-feed-sites".to_string();
+        let own = "llm.u.openai.apiKey".to_string();
+        assert!(reject_native([own.clone(), native.clone()].iter()).is_err());
+        assert!(reject_native([own.clone()].iter()).is_ok());
+        let map = BTreeMap::from([(native, "x".to_string()), (own.clone(), "y".to_string())]);
+        assert_eq!(visible_to_renderer(map).into_keys().collect::<Vec<_>>(), [own]);
     }
 }

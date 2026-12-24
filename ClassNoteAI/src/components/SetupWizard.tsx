@@ -594,6 +594,8 @@ export default function SetupWizard({ onComplete }: SetupWizardProps) {
 
         try {
             if (!skipped && canvasCalendarRssDraft.trim()) {
+                const { allowSite } = await import('../services/siteAccess');
+                await allowSite(canvasCalendarRssDraft.trim(), 'feed');
                 // Save URL into AppSettings.integrations.canvas.calendar_rss
                 const { storageService } = await import('../services/storageService');
                 storageServiceRef = storageService;

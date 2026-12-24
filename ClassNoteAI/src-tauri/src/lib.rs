@@ -31,6 +31,7 @@ pub mod downloads;
 mod oauth;
 mod quit_guard;
 mod secrets;
+mod web_fetch;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;
 // GPU backend detection (CUDA via nvidia-smi, Metal via cfg, Vulkan via filesystem)
@@ -3189,6 +3190,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            web_fetch::allow_site,
+            web_fetch::fetch_public_page,
             secrets::secure_store_load,
             secrets::secure_store_put,
             secrets::secure_store_remove,

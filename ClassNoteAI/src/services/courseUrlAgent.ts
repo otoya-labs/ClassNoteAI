@@ -14,7 +14,8 @@
  * 進度透過 async generator yield 出去；UI 即時 render 每一步。
  */
 
-import { httpFetch } from './httpClient';
+import { PermanentHttpError } from './httpClient';
+import { allowSite, fetchSite } from './siteAccess';
 import { extractSyllabus, type SyllabusInfo } from './llm';
 import { htmlHasPasswordInput, htmlLinks, htmlTitle, htmlToText, resolveHttpUrl } from '../utils/safeHtml';
 
@@ -54,6 +55,7 @@ export interface AgentResult {
 export type AgentErrorKind =
     | 'login-required'
     | 'fetch-failed'
+    | 'not-allowed'
     | 'not-html'
     | 'no-content'
     | 'ai-failed'
@@ -109,6 +111,12 @@ export async function* processCourseUrl(
     }
     if (!/^https?:$/i.test(parsedUrl.protocol)) {
         throw new AgentError('invalid-url', '只支援 http / https 網址。');
+    }
+
+    try {
+        await allowSite(parsedUrl.href, 'page');
+    } catch (err) {
+        throw new AgentError('not-allowed', (err as Error).message, err);
     }
 
     // ─── Phase 1: fetch root ───────────────────────────────────
@@ -264,14 +272,7 @@ async function fetchPage(url: string, signal?: AbortSignal): Promise<FetchedPage
         signal.addEventListener('abort', () => controller.abort(), { once: true });
     }
     try {
-        res = await httpFetch(url, {
-            method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 ClassNote-Agent/0.7',
-                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            },
-            signal: controller.signal,
-        });
+        res = await fetchSite(url, 'page', controller.signal);
     } catch (err) {
         clearTimeout(timeoutId);
         if (controller.signal.aborted) {
@@ -281,7 +282,7 @@ async function fetchPage(url: string, signal?: AbortSignal): Promise<FetchedPage
             );
         }
         throw new AgentError(
-            'fetch-failed',
+            err instanceof PermanentHttpError ? 'not-allowed' : 'fetch-failed',
             (err as Error)?.message || '網路錯誤',
             err,
         );
