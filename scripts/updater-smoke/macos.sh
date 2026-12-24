@@ -52,6 +52,14 @@ exe=$( /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Inf
 binary="$app/Contents/MacOS/$exe"
 
 codesign --verify --deep --strict "$app"
+[[ ! -e "$HOME/Library/Application Support/com.classnoteai" ]]
+if pgrep -x "$exe" >/dev/null; then exit 1; fi
+# The profile first: a problem there shows even before the target is public.
+if [[ "$channel" != stable ]]; then
+  node scripts/updater-smoke/profile.mjs seed "$binary" "$channel" "$baseline"
+  [[ "$(version_of "$work/old")" == "$baseline" ]]
+  codesign --verify --deep --strict "$app"
+fi
 for ((i=0;i<32;i++)); do
   if fetch "$feed" "$work/new/latest.json" &&
      node -e 'process.exit(require(process.argv[1]).version===process.argv[2] ? 0 : 1)' "$work/new/latest.json" "$expected"; then
@@ -64,15 +72,7 @@ done
 extract "$expected" "$work/new"
 reference="$work/new/ClassNoteAI.app/Contents/MacOS/$exe"
 codesign --verify --deep --strict "$work/new/ClassNoteAI.app"
-[[ ! -e "$HOME/Library/Application Support/com.classnoteai" ]]
-if pgrep -x "$exe" >/dev/null; then exit 1; fi
-
-if [[ "$channel" != stable ]]; then
-  node scripts/updater-smoke/profile.mjs seed "$binary" "$channel" "$baseline"
-  if pgrep -x "$exe" >/dev/null; then echo "::error::The baseline kept running"; exit 1; fi
-  [[ "$(version_of "$work/old")" == "$baseline" ]]
-  codesign --verify --deep --strict "$app"
-fi
+if pgrep -x "$exe" >/dev/null; then echo "::error::The baseline kept running"; exit 1; fi
 
 # Only launch the unmodified baseline. Its normal startup performs the entire update.
 "$binary" >"$work/app.log" 2>&1 &

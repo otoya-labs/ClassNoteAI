@@ -32,19 +32,17 @@ gh workflow run updater-smoke-macos.yml -R otoya-labs/ClassNoteAI -f baseline=0.
 gh run list -R otoya-labs/ClassNoteAI --workflow updater-smoke.yml --limit 3
 ```
 
-**測試版（`-alpha.N`、`-beta.N`）只有一種可以跑，要在公開之後手動啟動：**
+**測試版（`-alpha.N`、`-beta.N`）不會自己跑，公開而且測試頻道的清單併進 `main` 之後手動啟動：**
 
 ```bash
-gh workflow run updater-smoke.yml -R otoya-labs/ClassNoteAI -f baseline=0.7.3 -f target=0.7.4-alpha.3 -f variant=both -f mode=fresh
+# 從上一個測試版更新
+gh workflow run updater-smoke.yml       -R otoya-labs/ClassNoteAI -f channel=alpha -f baseline=0.7.4-alpha.2 -f target=0.7.4-alpha.4 -f variant=both -f mode=upgrade
+gh workflow run updater-smoke-macos.yml -R otoya-labs/ClassNoteAI -f channel=alpha -f baseline=0.7.4-alpha.2 -f target=0.7.4-alpha.4
+# 全新安裝（只有 Windows）
+gh workflow run updater-smoke.yml       -R otoya-labs/ClassNoteAI -f target=0.7.4-alpha.4 -f mode=fresh
 ```
 
-| 檢查 | 正式版 | 測試版 |
-|---|---|---|
-| Windows 全新安裝（`mode=fresh`） | 可以 | 可以 |
-| Windows 從舊版更新（`mode=upgrade`，`both` 也包含它） | 可以，舊版要 0.7.2 以上 | 不行，版號會被拒絕 |
-| Mac 從舊版更新（`updater-smoke-macos.yml`） | 可以 | 不行，沒有測試版的跑法 |
-
-測試版的更新過程，以及 Mac 上的全新安裝，只能照下面手動驗。
+加了 `channel=alpha` 或 `beta`，會先在舊版登入、建一門課、切到那個頻道，再看它自己更新；重開後檢查登入、課程和頻道都還在。0.7.2、0.7.3 不能用自動化選選單，課程和頻道會直接寫進測試用的資料庫。
 
 - `mode=upgrade`：裝 0.7.3 → 看它自己變成 0.7.4。`mode=fresh`：乾淨機器直接裝 0.7.4、開起來。`both` 兩段都跑。
 - 算過：每個工作都是綠的，執行頁的摘要有一行 `... to stable 0.7.4 ... responsive restart` 或 `fresh install of 0.7.4 ...`。
@@ -110,5 +108,5 @@ HOME=/tmp/cnai-rehearsal <舊版 .app>/Contents/MacOS/classnoteai
 照發版步驟發一個測試版（例如 `v0.7.4-alpha.1`），發行標成 prerelease，`releases/latest` 不變。之後：
 
 - 全新安裝：`gh workflow run updater-smoke.yml -f baseline=0.7.3 -f target=0.7.4-alpha.1 -f mode=fresh`
-- 更新：把一台 0.7.3 的「設定 → 關於與更新 → 通道」改成 alpha，檢查更新。
+- 更新：照第 2 節「測試版」那一段。
 

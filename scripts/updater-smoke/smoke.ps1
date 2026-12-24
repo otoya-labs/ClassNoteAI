@@ -200,6 +200,11 @@ function Wait-Release {
 }
 
 
+# The profile first: a problem there shows even before the target is public.
+if ($channel -ne 'stable') {
+    node "$PSScriptRoot\profile.mjs" seed $appPath $channel $baseline
+    if ($LASTEXITCODE -ne 0) { throw 'Preparing the test profile failed.' }
+}
 Wait-Release
 if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -Name classnoteai -ErrorAction SilentlyContinue)) {
     throw 'Baseline changed or launched before observation.'
@@ -207,14 +212,6 @@ if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -
 $observed = Join-Path $scratch 'observed'
 New-Item -ItemType Directory -Path $observed | Out-Null
 Copy-Item -LiteralPath "$scratch\stable.json" -Destination "$observed\latest.json"
-
-if ($channel -ne 'stable') {
-    node "$PSScriptRoot\profile.mjs" seed $appPath $channel $baseline
-    if ($LASTEXITCODE -ne 0) { throw 'Preparing the test profile failed.' }
-    if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -Name classnoteai -ErrorAction SilentlyContinue)) {
-        throw 'The baseline changed or kept running while the profile was prepared.'
-    }
-}
 
 # Launch once. Only observe the application's own update and the NSIS restart.
 try {
