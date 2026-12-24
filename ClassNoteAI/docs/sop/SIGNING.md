@@ -171,7 +171,8 @@ When cert arrives:
 
 1. Install cert (or upload to SignPath).
 2. Drop thumbprint into `WINDOWS_CERTIFICATE_THUMBPRINT` GH secret.
-3. Bump version, tag, push — CI signs + uploads to GitHub Releases.
+3. Build the reviewed tag by hand; pushing a tag builds nothing. See
+   `.agent/skills/release_process/SKILL.md`.
 4. Verify: download artifact, `signtool verify /pa /v ClassNoteAI.exe`
    should print `Successfully verified` and a future-dated countersignature
    (the timestamp).

@@ -1,8 +1,8 @@
 # Release 煙霧測試 SOP
 
-驗證 GitHub Actions build 出的 installer 在真實使用者環境下的端到端行為。
-每次推 pre-release tag（`v*-alpha.*` / `v*-rc.*`）後跑一次；stable tag（`v*`）
-推之前必跑一次。
+驗證簽章後的安裝檔在真實使用者環境下的端到端行為。推標籤不會編譯，安裝檔由
+維護者手動編譯後上傳到草稿發行（步驟見 `.agent/skills/release_process/SKILL.md`）。
+每次草稿的安裝檔準備好、公開之前跑一次；正式版沒跑過不要公開。
 
 ## 目的
 

@@ -4,12 +4,14 @@
 
 ## 1. 更新怎麼運作
 
-**發版（推 `v*` 標籤後全自動）**
+**發版（每一步都由維護者手動啟動，推標籤不會編譯也不會發版）**
 
-1. `release-macos.yml`、`release-windows.yml` 各自建置，把安裝檔和「各平台一小段清單」（`latest-macos-aarch64.json`、`latest-windows-x86_64.json`、`latest-windows-x86_64-cuda.json`）掛到一個**草稿**發行。
-2. 更新包用 Tauri 的 ed25519 金鑰簽名。私鑰放在 GitHub 倉庫密鑰 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；公鑰寫在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。Mac 另用 `APPLE_*` 五個密鑰做簽章和公證。
-3. 兩邊都成功後，`merge-update-manifest.yml` 把三小段合成一份 `latest.json`，重新驗一次每個安裝檔的簽名，上傳到發行、把草稿改成公開，並開一個 PR 更新 `docs/updater/{alpha,beta,stable}/latest.json`（GitHub Pages，給 alpha／beta 通道用）。
-4. 公開後自動跑 `updater-smoke.yml`（Windows CPU、CUDA）和 `updater-smoke-macos.yml`：在乾淨機器裝上一版，看它自己更新到新版。
+1. 維護者用看過的標籤和提交，在保管簽章金鑰的地方手動編譯 macOS 和 Windows 版，再把安裝檔和「各平台一小段清單」（`latest-macos-aarch64.json`、`latest-windows-x86_64.json`、`latest-windows-x86_64-cuda.json`）上傳到這個倉庫的**草稿**發行。
+2. 更新包用 Tauri 的 ed25519 金鑰簽名，私鑰不在這個倉庫；公鑰寫在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。Mac 版另外做 Apple 簽章和公證。
+3. 維護者手動啟動 `merge-update-manifest.yml`。它把三小段合成一份 `latest.json`，重新驗一次每個更新包的簽名，上傳到發行、把草稿改成公開，並推一條更新 `docs/updater/{alpha,beta,stable}/latest.json` 的分支（GitHub Pages，給 alpha／beta 通道用）。這條分支要併進 `main`，測試通道才收得到新版。
+4. 正式版公開後，會自動跑 `updater-smoke.yml`（Windows CPU、CUDA）和 `updater-smoke-macos.yml`：在乾淨機器裝上一版，看它自己更新到新版。測試版不會自動跑，要手動啟動。
+
+完整步驟在 `.agent/skills/release_process/SKILL.md`。
 
 **App 端**
 
@@ -22,7 +24,7 @@
 
 ### 自動（GitHub 乾淨機器，會留下紀錄連結和截圖）
 
-發布後會自己跑；要手動重跑：
+正式版發布後會自己跑；測試版，或要重跑時手動啟動：
 
 ```bash
 gh workflow run updater-smoke.yml       -R otoya-labs/ClassNoteAI -f baseline=0.7.3 -f target=0.7.4 -f variant=both -f mode=both
@@ -91,9 +93,8 @@ HOME=/tmp/cnai-rehearsal <舊版 .app>/Contents/MacOS/classnoteai
 
 ### 方法二：alpha 通道（走完整條發版流程，正式通道使用者收不到）
 
-推 `v0.7.4-alpha.1` 標籤：三個工作流程照跑，發行標成 prerelease，`releases/latest` 不變。之後：
+照發版步驟發一個測試版（例如 `v0.7.4-alpha.1`），發行標成 prerelease，`releases/latest` 不變。之後：
 
 - 全新安裝：`gh workflow run updater-smoke.yml -f baseline=0.7.3 -f target=0.7.4-alpha.1 -f mode=fresh`
 - 更新：把一台 0.7.3 的「設定 → 關於與更新 → 通道」改成 alpha，檢查更新。
 
-這個方法還沒實跑過（需要推標籤）。

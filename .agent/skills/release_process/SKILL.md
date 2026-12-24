@@ -1,194 +1,84 @@
 ---
 name: Release Process
-description: How to release a new version of ClassNoteAI with CI/CD auto-build and updater support
+description: How to release a new version of ClassNoteAI. Releases are started by hand; pushing a tag builds nothing.
 ---
 
 # ClassNoteAI 發布流程
 
-## 概述
+**推標籤不會編譯，也不會發版。** 每一步都由維護者手動啟動，公開之前可以隨時停下。
 
-本項目使用 **GitHub Actions** 自動構建，搭配 **Tauri Updater** 實現應用內自動更新。
+簽章用的金鑰不在這個倉庫。安裝檔由維護者在另一個保管金鑰的地方，用看過的提交手動編譯和簽章，再上傳到這裡的草稿發行。沒有那邊權限的人，只能做到步驟 2。
 
----
+## 1. 更新版號和發布說明
 
-## 關鍵文件
+版號要一致的地方：
 
-| 文件 | 用途 |
-| :-- | :-- |
-| `ClassNoteAI/src-tauri/tauri.conf.json` | 版本號、Updater 配置 |
-| `ClassNoteAI/package.json` | npm 版本號 (需同步更新) |
-| `.github/workflows/release-macos.yml` | macOS CI/CD 工作流 |
-| `ClassNoteAI/src/services/updateService.ts` | 客戶端更新邏輯 |
+| 檔案 | 位置 |
+|---|---|
+| `ClassNoteAI/VERSION` | 整個檔 |
+| `ClassNoteAI/package.json` | `version` |
+| `ClassNoteAI/package-lock.json` | 最上面兩處 `version` |
+| `ClassNoteAI/src-tauri/Cargo.toml` | `[package]` 的 `version` |
+| `ClassNoteAI/src-tauri/Cargo.lock` | `classnoteai` 套件的 `version` |
+| `ClassNoteAI/src-tauri/tauri.conf.json` | `version` |
 
----
-
-## 最佳實踐：Structured Release Notes
-
-CI 流程已配置為自動根據 Commit 訊息生成分類的 Release Notes。請在提交 Commit 時遵循以下 **Prefix** 規範：
-
-| 類別 | 對應 Prefix (不分大小寫) | 範例 |
-| :-- | :-- | :-- |
-| **⚠️ 破壞性更新 (Breaking)** | `break:`, `breaking:`, `!:` | `feat!: Drop Node 14 support` |
-| **✨ 新增 (New)** | `feat:`, `add:`, `new:` | `feat: Add dark mode toggle` |
-| **🔨 修改 (Modify)** | `mod:`, `update:`, `refactor:`, `chore:` | `mod: Update UI colors` |
-| **🗑️ 刪除 (Delete)** | `del:`, `remove:`, `delete:` | `del: Remove unused assets` |
-| **🐛 修正 (Fix)** | `fix:`, `bug:` | `fix: Resolve login crash` |
-
-**Fallback**：任何不符合上述 Prefix 的 commit 都會被歸類為「📦 其他 (Other)」。
-
----
-
-## 發布步驟
-
-### 1. 更新版本號
-
-> [!CAUTION]
-> **必須同時更新以下三處，版本號必須一致！**
-
-| 文件 | 位置 | 範例 |
-| :-- | :-- | :-- |
-| `ClassNoteAI/src-tauri/tauri.conf.json` | L4 | `"version": "0.3.0"` |
-| `ClassNoteAI/package.json` | L4 | `"version": "0.3.0"` |
-| `ClassNoteAI/src-tauri/Cargo.toml` | L3 | `version = "0.3.0"` |
-
-**快速查找命令：**
-```bash
-grep -n '"version"' ClassNoteAI/src-tauri/tauri.conf.json ClassNoteAI/package.json
-grep -n '^version' ClassNoteAI/src-tauri/Cargo.toml
-```
-
-### 2. 提交並推送
+檢查：
 
 ```bash
-git add -A
-git commit -m "vX.Y.Z: 版本描述
-
-變更說明..."
+python3 scripts/check_version_consistency.py --repo-root . source
 ```
 
-### 3. 創建並推送 Tag
+發布說明寫在 `docs/releases/v<版號>.md`，給使用者看，寫這版改了什麼、已知限制和還沒驗證的事。
+
+版號不能重用。公開過的版號有問題時，發下一個版號，不要重建。
+
+## 2. 併進 main
+
+照一般的合併請求流程，必過的檢查全部變綠才併。
+
+## 3. 建標籤
+
+在 `main` 上看過的那個提交建 `v<版號>`，只推這一個標籤：
 
 ```bash
-git tag vX.Y.Z
-git push origin main --tags
+git tag v<版號> <提交編號>
+git push origin v<版號>
 ```
 
-### 4. CI/CD 自動執行
+這一步不會觸發任何流程。
 
-推送 tag 後，GitHub Actions 自動：
+## 4. 編譯、簽章、上傳草稿
 
-1. Checkout 代碼
-2. 安裝 Node.js + Rust
-3. `npm ci` 安裝依賴
-4. `npm run tauri build --target aarch64-apple-darwin`
-5. 生成 `latest.json` (含簽名)
-6. 創建 GitHub Release，上傳：
-   - `ClassNoteAI_X.Y.Z_aarch64.dmg`
-   - `ClassNoteAI_X.Y.Z_aarch64.app.tar.gz`
-   - `latest.json`
-7. **自動生成 Release Notes**：
-   - 優先使用 GitHub 自動生成的 PR 摘要 (如果有)。
-   - **Fallback 機制**：如果自動生成為空 (例如無 PR)，則使用 `git log` 生成 Commit 列表。
+維護者用同一個標籤和提交編號，分別手動啟動 macOS 和 Windows 的簽章編譯。兩邊都成功後，把安裝檔、更新包和三份平台清單上傳成**草稿**發行：
 
-### 5. 驗證發布
-
-1. 檢查 GitHub Actions: `https://github.com/sklonely/ClassNoteAI/actions`
-2. 檢查 Release: `https://github.com/sklonely/ClassNoteAI/releases`
-3. 確認 `latest.json` 已上傳
-
----
-
-## Updater 配置
-
-### tauri.conf.json
-
-```json
-{
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6...",
-      "endpoints": [
-        "https://github.com/sklonely/ClassNoteAI/releases/latest/download/latest.json"
-      ]
-    }
-  }
-}
+```bash
+gh release create v<版號> -R otoya-labs/ClassNoteAI --verify-tag --draft \
+  --title v<版號> --notes-file docs/releases/v<版號>.md <檔案…>     # 測試版加 --prerelease
 ```
 
-### latest.json 結構
+這個倉庫的 `release-macos.yml` 和 `release-windows.yml` 只能手動啟動，而且這裡沒有簽章金鑰，不要用它們發版。
 
-CI/CD 自動生成：
+公開之前，先照 `ClassNoteAI/docs/sop/release-smoke-test.md` 試裝草稿裡的安裝檔。
 
-```json
-{
-  "version": "X.Y.Z",
-  "notes": "ClassNoteAI X.Y.Z 更新",
-  "pub_date": "2026-01-15T00:00:00Z",
-  "platforms": {
-    "darwin-aarch64": {
-      "signature": "...",
-      "url": "https://github.com/sklonely/ClassNoteAI/releases/download/vX.Y.Z/ClassNoteAI_X.Y.Z_aarch64.app.tar.gz"
-    }
-  }
-}
+## 5. 驗證簽章並公開
+
+```bash
+gh workflow run merge-update-manifest.yml -R otoya-labs/ClassNoteAI -f tag=v<版號>
 ```
 
----
+它會重驗每個更新包的簽章、合成 `latest.json`、把草稿改成公開，並推一條 `updater-manifest/v<版號>` 分支。**跑完就公開了，這一步不能收回。**
 
-## 用戶更新流程
+## 6. 更新測試頻道
 
-```
-舊版 App 啟動
-       ↓
-updateService.checkForUpdates()
-       ↓
-請求 latest.json
-       ↓
-比較版本號
-       ↓
-顯示更新提示
-       ↓
-用戶點擊「更新」
-       ↓
-downloadAndInstall()
-       ↓
-下載 → 驗證簽名 → 安裝 → relaunch
+流程不一定能自己開合併請求。沒有的話手動開：
+
+```bash
+gh pr create -R otoya-labs/ClassNoteAI --head updater-manifest/v<版號> --base main \
+  --title "chore(updater): publish manifest for v<版號>" --body ''
 ```
 
----
+檢查變綠後併進 main。在那之前，alpha 和 beta 頻道收不到新版，流程的最後一項檢查也會失敗；併完再重跑那一項。正式頻道讀的是發行附件，不受影響。
 
-## 破壞性更新處理
+## 7. 發布後驗證
 
-對於包含 Schema 變更的版本：
-
-1. **SQLite 遷移**：使用 `CREATE TABLE IF NOT EXISTS` + `ALTER TABLE` (自動處理)
-2. **localStorage 遷移**：在首次啟動時檢測並遷移 (如 chatSessionService)
-3. **記錄版本號**：可選在 Settings 表記錄 `db.schema_version`
-
----
-
-## GitHub Secrets 配置
-
-| Secret | 用途 |
-| :-- | :-- |
-| `TAURI_SIGNING_PRIVATE_KEY` | 更新包簽名私鑰 |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私鑰密碼 |
-
----
-
-## 常見問題
-
-### Q: CI 構建失敗？
-A: 檢查 GitHub Actions logs，常見原因：
-- Rust 編譯錯誤
-- npm 依賴問題
-- 簽名密鑰未配置
-
-### Q: 用戶無法收到更新？
-A: 確認：
-1. `latest.json` 已上傳到 Release
-2. 版本號正確 (新版 > 舊版)
-3. `endpoints` URL 正確
-
-### Q: Windows 版本？
-A: 目前禁用 (`.github/workflows/release-windows.yml.disabled`)，需要時改名為 `.yml` 並啟用
+照 `ClassNoteAI/docs/sop/update-verification.md`。
