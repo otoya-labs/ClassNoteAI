@@ -28,6 +28,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import { storageService } from '../../services/storageService';
 import { resolveActiveProvider } from '../../services/llm/registry';
 import { resolveOrRecoverAudioPath } from '../../services/audioPathService';
+import { savedElsewhere } from '../../services/savedCopyFlag';
 import type {
     Course,
     Lecture,
@@ -656,6 +657,7 @@ export default function H18ReviewPage({
     // row itself was persisted with `status='failed'` (stop pipeline
     // crashed mid-way). Independent of the recording singleton's state.
     const showFailedBanner = lecture.status === 'failed';
+    const copyPath = lecture.audio_path ? null : savedElsewhere(lecture.id);
 
     return (
         <div className={s.page}>
@@ -748,6 +750,11 @@ export default function H18ReviewPage({
                                 重新生成摘要
                             </button>
                         )}
+                    </div>
+                )}
+                {copyPath && (
+                    <div role="note" className={s.copyNote}>
+                        這堂課的錄音另存在 {copyPath}，所以這裡不能回放。
                     </div>
                 )}
                 <div className={s.heroTopRow}>

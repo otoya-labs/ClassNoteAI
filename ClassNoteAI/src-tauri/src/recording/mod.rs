@@ -717,6 +717,9 @@ pub async fn finalize_recording(lecture_id: String, final_path: String) -> Resul
 #[tauri::command]
 pub async fn find_orphaned_recordings() -> Result<Vec<OrphanedRecording>, String> {
     let dir = crate::paths::get_in_progress_audio_dir()?;
+    // Asked at startup. A crash, or a folder that was read-only when the
+    // recording ended, leaves the reserved space behind.
+    storage_check::release_reserve(&dir);
     find_orphaned_recordings_inner(&dir).map_err(|e| format!("Failed to scan orphans: {}", e))
 }
 

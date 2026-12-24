@@ -5,7 +5,7 @@
 //! File permissions differ between systems; compiling is not enough.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Write i16 little-endian samples so that they begin at `start_sample`, or at
@@ -17,7 +17,14 @@ pub fn write_samples_at(
     start_sample: Option<u64>,
     samples: &[i16],
 ) -> std::io::Result<(u64, u64)> {
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    // Not `append(true)`: on Windows that opens the file without the right to
+    // change its length, even together with `write(true)`, and every write
+    // that has to add silence is refused.
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
     let before = f.metadata()?.len();
     let start = start_sample.map_or(before, |n| n * 2);
     // i16 little-endian is the WAV PCM canonical encoding. Keeping the
@@ -31,6 +38,7 @@ pub fn write_samples_at(
         if start != before {
             f.set_len(start)?; // Extending fills with zeros, i.e. silence.
         }
+        f.seek(SeekFrom::Start(start))?;
         f.write_all(&buf)?;
         f.flush()
     })();

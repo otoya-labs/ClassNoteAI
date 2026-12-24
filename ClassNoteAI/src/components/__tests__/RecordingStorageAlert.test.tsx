@@ -20,7 +20,9 @@ import { installFakeBackend } from '../../test/fakeBackend';
 import { AudioRecorder } from '../../services/audioRecorder';
 import { authService } from '../../services/authService';
 import { confirmService } from '../../services/confirmService';
+import { recoverAudioPath } from '../../services/audioPathService';
 import { recordingSessionService } from '../../services/recordingSessionService';
+import { savedElsewhere } from '../../services/savedCopyFlag';
 import { subtitleService } from '../../services/subtitleService';
 import { toastService, type Toast } from '../../services/toastService';
 import ConfirmDialog from '../ConfirmDialog';
@@ -43,6 +45,7 @@ beforeEach(async () => {
     vi.spyOn(AudioRecorder.prototype, 'start').mockResolvedValue(undefined);
     vi.spyOn(AudioRecorder.prototype, 'stop').mockResolvedValue(undefined);
     recordingSessionService.reset();
+    localStorage.clear();
     backend = installFakeBackend();
     disk = {}; commands = []; captions = [];
     const backendInvoke = vi.mocked(invoke).getMockImplementation()!;
@@ -224,7 +227,44 @@ it('saves the audio to a place the user picks', async () => {
     expect(lastToast()).toMatchObject({ type: 'success', message: '錄音已另存' });
     expect(lastToast().detail).toContain('/usb/a.wav');
     expect(recordingSessionService.getState().audioOutcome).toBe('copied');
+    // The beginning left in the folder must not come back as the whole lecture.
+    disk.try_recover_audio_path = 'lecture_l_1.wav';
+    await expect(recoverAudioPath('l')).resolves.toBeNull();
+    expect(savedElsewhere('l')).toBe('/usb/a.wav');
     expect(backend.lectures.get('l')?.status).toBe('completed');
+});
+
+it('takes back "only part was saved" once everything is saved', async () => {
+    await start();
+    speak(5);
+    await tick();
+    disk.append_pcm_chunk = '[missing] No such file or directory';
+    speak(2);
+    await stop();
+    vi.mocked(save).mockResolvedValueOnce('/usb/a.wav');
+    disk.begin_recording_copy = 0;
+    await click(/另存到別處/);
+    await waitFor(() => expect(toasts.map(t => t.message)).toContain('只另存了一部分錄音'));
+    expect(savedElsewhere('l')).toBeNull();
+
+    delete disk.append_pcm_chunk;
+    await click('再試一次');
+    await waitFor(() => expect(lastToast().message).toBe('錄音已儲存'));
+    expect(toasts.map(t => t.message)).not.toContain('只另存了一部分錄音');
+});
+
+it('takes back "nothing is missing" when the disk fails again', async () => {
+    await start();
+    disk.append_pcm_chunk = '[missing] gone';
+    speak(5);
+    await tick();
+    delete disk.append_pcm_chunk;
+    await tick();
+    await waitFor(() => expect(toasts).toHaveLength(1));
+    disk.append_pcm_chunk = '[missing] gone';
+    speak(5);
+    await tick();
+    await waitFor(() => expect(toasts).toHaveLength(0));
 });
 
 it('does not let the next recording wipe audio that is still only in memory', async () => {

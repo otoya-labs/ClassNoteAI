@@ -25,6 +25,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { PersistedTranscriptSegment } from './recordingRecoveryService';
 import type { SubtitleState, SubtitleSegment } from '../types/subtitle';
 import type { Section, QARecord, ActionItem, Subtitle } from '../types';
+import type { ShowToastOptions } from './toastService';
 
 import {
     type RecordingSessionService,
@@ -61,6 +62,7 @@ import {
     isAsrEngineStuck,
     releaseAsr,
 } from './asrExclusive';
+import { markSavedElsewhere } from './savedCopyFlag';
 import { markTranscriptIncomplete } from './transcriptRepairFlag';
 import {
     recordingSessionSafetyService,
@@ -286,6 +288,8 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private failedAudio: StorageProblem | null = null;
     /** 這次寫不進硬碟之前就已經遺失的秒數，用來算這一次又少了多少。 */
     private lostBeforeOutage = 0;
+    /** 還開著、說的是當下狀況的通知；狀況一變就收掉。 */
+    private storageToast: number | null = null;
     /** Lazy-imported handle to toastService. We avoid top-level import so
      *  test bundles that don't render toasts (most of them) skip pulling
      *  the React tree. */
@@ -1116,6 +1120,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     private readonly onPersistenceChange = (status: PersistenceStatus): void => {
         if (this.state.status !== 'recording' && this.state.status !== 'paused') return;
         if (status.problem) {
+            void this.clearStorageToast();
             this.setState({ storageAlert: {
                 problem: status.problem,
                 unsavedSec: status.unsavedSec,
@@ -1136,15 +1141,30 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                 );
             });
         }
-        void this.toast().then((toast) => toast.show({
+        void this.showStorageToast({
             type: lost > 0 ? 'warning' : 'success',
             message: '硬碟恢復了，錄音已經接著寫入',
             detail: lost > 0
                 ? `有約 ${formatSpan(lost)}的聲音沒有存到，在錄音裡會是靜音。前後的聲音和字幕都在。`
                 : '剛才的聲音也補寫進去了，沒有少。',
             durationMs: 0,
-        })).catch(() => undefined);
+        });
     };
+
+    private async clearStorageToast(): Promise<void> {
+        const id = this.storageToast;
+        this.storageToast = null;
+        if (id !== null) (await this.toast()).dismiss(id);
+    }
+
+    private async showStorageToast(options: ShowToastOptions): Promise<void> {
+        try {
+            await this.clearStorageToast();
+            this.storageToast = (await this.toast()).show(options);
+        } catch (err) {
+            console.warn('[recordingSession] storage toast failed:', err);
+        }
+    }
 
     /** 記住沒存好的部分，讓使用者可以再試、另存或放棄。 */
     private keepUnfinished(save: UnfinishedSave): void {
@@ -1211,6 +1231,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
     ): Promise<void> {
         const title = await this.saveLectureRow(save.lectureId, save.courseId, save.audioPath);
         this.unfinished = null;
+        void this.clearStorageToast();
         if (this.transcriptIncomplete) markTranscriptIncomplete(save.lectureId);
         void this.queueTranscriptWrite(save.lectureId, () =>
             invoke<void>('discard_orphaned_transcript', { lectureId: save.lectureId }),
@@ -1265,8 +1286,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             if (lostSec > 0) notes.push(`錄音時就已經少掉的約 ${formatSpan(lostSec)}在檔案裡是靜音。`);
             notes.push(captions ? '字幕已存進這堂課。' : '字幕還沒存進資料庫。');
             const complete = missingSec === 0 && captions;
-            const toast = await this.toast();
-            toast.show({
+            await this.showStorageToast({
                 type: complete ? 'success' : 'warning',
                 message: missingSec > 0 ? '只另存了一部分錄音' : '錄音已另存',
                 detail: notes.join(''),
@@ -1275,6 +1295,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
             // The folder may come back with the missing part, so keep the
             // rest until the user decides.
             if (!complete) return notes.join('');
+            // This one stays true whatever happens next.
+            this.storageToast = null;
+            markSavedElsewhere(save.lectureId, destPath);
             await this.completeUnfinished(save, 'copied');
             this.recorder.disablePersistence();
             return undefined;
@@ -1287,6 +1310,7 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
         if (!save || this.unfinishedBusy) return;
         this.recorder?.disablePersistence();
         this.unfinished = null;
+        void this.clearStorageToast();
         try {
             await this.saveLectureRow(save.lectureId, save.courseId, save.audioPath);
         } catch (err) {
