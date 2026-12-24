@@ -51,10 +51,21 @@ git push origin v<版號>
 
 維護者用同一個標籤和提交編號，分別手動啟動 macOS 和 Windows 的簽章編譯。兩邊都成功後，把安裝檔、更新包和三份平台清單上傳成**草稿**發行：
 
+**測試版**（版號帶 `-alpha` 或 `-beta`）：
+
+```bash
+gh release create v<版號> -R otoya-labs/ClassNoteAI --verify-tag --draft --prerelease \
+  --title v<版號> --notes-file docs/releases/v<版號>.md <檔案…>
+```
+
+**正式版**：
+
 ```bash
 gh release create v<版號> -R otoya-labs/ClassNoteAI --verify-tag --draft \
-  --title v<版號> --notes-file docs/releases/v<版號>.md <檔案…>     # 測試版加 --prerelease
+  --title v<版號> --notes-file docs/releases/v<版號>.md <檔案…>
 ```
+
+兩條只差 `--prerelease`。測試版少了它，會推給所有正式版使用者。
 
 這個倉庫的 `release-macos.yml` 和 `release-windows.yml` 只能手動啟動，而且這裡沒有簽章金鑰，不要用它們發版。
 
@@ -66,7 +77,7 @@ gh release create v<版號> -R otoya-labs/ClassNoteAI --verify-tag --draft \
 gh workflow run merge-update-manifest.yml -R otoya-labs/ClassNoteAI -f tag=v<版號>
 ```
 
-它會重驗每個更新包的簽章、合成 `latest.json`、把草稿改成公開，並推一條 `updater-manifest/v<版號>` 分支。**跑完就公開了，這一步不能收回。**
+它會先檢查版號和「測試版」標記是否一致，不一致就停下，並印出修正指令。接著重驗每個更新包的簽章、合成 `latest.json`、把草稿改成公開，並推一條 `updater-manifest/v<版號>` 分支。**跑完就公開了，這一步不能收回。**
 
 ## 6. 更新測試頻道
 

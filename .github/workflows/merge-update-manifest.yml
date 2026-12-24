@@ -141,6 +141,16 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
 
+      # Before anything is uploaded, pushed or published.
+      - name: Check that the version and the pre-release mark agree
+        if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ctx.outputs.tag }}
+        run: |
+          MARKED=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+          bash scripts/check-release-channel.sh "$TAG" "$MARKED"
+
       - name: Download manifest fragments
         if: steps.wait.outputs.ok == 'true' || steps.ctx.outputs.skip_wait == 'true'
         env:

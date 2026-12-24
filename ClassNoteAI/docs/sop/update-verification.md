@@ -24,13 +24,27 @@
 
 ### 自動（GitHub 乾淨機器，會留下紀錄連結和截圖）
 
-正式版發布後會自己跑；測試版，或要重跑時手動啟動：
+正式版發布後會自己跑。要重跑時手動啟動：
 
 ```bash
 gh workflow run updater-smoke.yml       -R otoya-labs/ClassNoteAI -f baseline=0.7.3 -f target=0.7.4 -f variant=both -f mode=both
 gh workflow run updater-smoke-macos.yml -R otoya-labs/ClassNoteAI -f baseline=0.7.3 -f target=0.7.4
 gh run list -R otoya-labs/ClassNoteAI --workflow updater-smoke.yml --limit 3
 ```
+
+**測試版（`-alpha.N`、`-beta.N`）只有一種可以跑，要在公開之後手動啟動：**
+
+```bash
+gh workflow run updater-smoke.yml -R otoya-labs/ClassNoteAI -f baseline=0.7.3 -f target=0.7.4-alpha.3 -f variant=both -f mode=fresh
+```
+
+| 檢查 | 正式版 | 測試版 |
+|---|---|---|
+| Windows 全新安裝（`mode=fresh`） | 可以 | 可以 |
+| Windows 從舊版更新（`mode=upgrade`，`both` 也包含它） | 可以，舊版要 0.7.2 以上 | 不行，版號會被拒絕 |
+| Mac 從舊版更新（`updater-smoke-macos.yml`） | 可以 | 不行，沒有測試版的跑法 |
+
+測試版的更新過程，以及 Mac 上的全新安裝，只能照下面手動驗。
 
 - `mode=upgrade`：裝 0.7.3 → 看它自己變成 0.7.4。`mode=fresh`：乾淨機器直接裝 0.7.4、開起來。`both` 兩段都跑。
 - 算過：每個工作都是綠的，執行頁的摘要有一行 `... to stable 0.7.4 ... responsive restart` 或 `fresh install of 0.7.4 ...`。
