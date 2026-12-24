@@ -35,7 +35,7 @@ impl DatabaseManager {
         let db_path = app_data_dir.join("classnoteai.db");
 
         // 初始化數據庫表結構
-        let db = Database::new(&db_path)?;
+        let db = Database::open_at_startup(&db_path)?;
         drop(db); // 關閉連接
 
         Ok(Self {

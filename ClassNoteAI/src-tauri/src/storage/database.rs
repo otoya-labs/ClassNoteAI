@@ -70,6 +70,39 @@ impl Database {
         Ok(db)
     }
 
+    /// Like [`Database::new`], plus the once-per-install cleanup in
+    /// [`Database::erase_leftovers_once`]. A failed cleanup only gets logged:
+    /// the data is untouched and the next launch tries again.
+    pub fn open_at_startup(db_path: &PathBuf) -> SqlResult<Self> {
+        let db = Self::new(db_path)?;
+        match db.erase_leftovers_once() {
+            Ok(true) => println!("[Database] erased content left behind by older versions"),
+            Ok(false) => {}
+            Err(e) => eprintln!("[Database] cleanup failed, will retry next launch: {e}"),
+        }
+        Ok(db)
+    }
+
+    /// Older versions wrote without `secure_delete`, so a key they moved out
+    /// of the settings row can still sit in unused parts of the file.
+    /// `VACUUM` rebuilds the file from live rows only. It is atomic: if it
+    /// fails (disk full, file in use, crash) SQLite keeps the old content.
+    ///
+    /// `user_version` records that it is done, and is written last. Returns
+    /// whether the rebuild ran.
+    fn erase_leftovers_once(&self) -> SqlResult<bool> {
+        const DONE: i64 = 1;
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version >= DONE {
+            return Ok(false);
+        }
+        self.conn.execute_batch("VACUUM")?;
+        self.conn.pragma_update(None, "user_version", DONE)?;
+        Ok(true)
+    }
+
     /// Test-only: open an in-memory SQLite DB and run the same
     /// `init_tables` migration path as production. Used by the
     /// reusable harness in `storage::database_test` (Phase 7 Sprint 0
@@ -3082,5 +3115,88 @@ mod tests {
 
         db.save_setting("app_settings", "{}", "u").unwrap();
         assert!(!contains_marker());
+    }
+
+    const OLD_KEY: &str = "test-key-not-real-789";
+
+    fn file_contains(path: &std::path::Path, text: &str) -> bool {
+        std::fs::read(path)
+            .unwrap()
+            .windows(text.len())
+            .any(|w| w == text.as_bytes())
+    }
+
+    /// A database as 0.7.4-alpha.1 and alpha.2 left it: the key was moved out
+    /// of the settings row while `secure_delete` was still off.
+    fn database_with_leftover_key(path: &PathBuf) {
+        let db = Database::new(path).unwrap();
+        db.conn
+            .query_row("PRAGMA secure_delete = OFF", [], |_| Ok(()))
+            .unwrap();
+        db.save_course(&Course::new("u".into(), "Kept course".into(), None, None, None))
+            .unwrap();
+        db.save_setting("app_settings", &OLD_KEY.repeat(1000), "u").unwrap();
+        for i in 0..200 {
+            db.save_setting(&format!("other_{i}"), &format!("kept-{i}"), "u").unwrap();
+        }
+        db.save_setting("app_settings", "{\"theme\":\"dark\"}", "u").unwrap();
+        drop(db);
+        assert!(file_contains(path, OLD_KEY), "the setup must reproduce the leftover");
+    }
+
+    fn assert_nothing_lost(db: &Database) {
+        assert_eq!(db.get_setting("app_settings", "u").unwrap().unwrap(), "{\"theme\":\"dark\"}");
+        for i in 0..200 {
+            assert_eq!(db.get_setting(&format!("other_{i}"), "u").unwrap().unwrap(), format!("kept-{i}"));
+        }
+        assert_eq!(db.list_courses("u").unwrap()[0].title, "Kept course");
+        let ok: String = db.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ok, "ok");
+    }
+
+    #[test]
+    fn startup_erases_what_older_versions_left_in_the_file_once() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("upgrade.db");
+        database_with_leftover_key(&path);
+
+        let db = Database::open_at_startup(&path).unwrap();
+        assert_nothing_lost(&db);
+        // The app cannot create new leftovers (`secure_delete` is on). Making
+        // one here shows that the rewrite does not run a second time.
+        db.conn.query_row("PRAGMA secure_delete = OFF", [], |_| Ok(())).unwrap();
+        db.save_setting("later", &"written-after-the-rewrite".repeat(1000), "u").unwrap();
+        db.save_setting("later", "x", "u").unwrap();
+        drop(db);
+        assert!(!file_contains(&path, OLD_KEY));
+
+        drop(Database::open_at_startup(&path).unwrap());
+        assert!(file_contains(&path, "written-after-the-rewrite"), "the rewrite ran twice");
+    }
+
+    #[test]
+    fn a_failed_rewrite_keeps_the_data_and_is_retried() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("busy.db");
+        database_with_leftover_key(&path);
+
+        let db = Database::new(&path).unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        // Another reader holding the file makes the rewrite fail.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM settings", [], |_| Ok(()))
+            .unwrap();
+        assert!(db.erase_leftovers_once().is_err());
+        assert_nothing_lost(&db);
+        drop(db);
+        assert!(file_contains(&path, OLD_KEY));
+
+        reader.execute_batch("ROLLBACK").unwrap();
+        let db = Database::open_at_startup(&path).unwrap();
+        assert_nothing_lost(&db);
+        drop(db);
+        assert!(!file_contains(&path, OLD_KEY));
     }
 }
