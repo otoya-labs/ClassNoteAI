@@ -1,19 +1,19 @@
 {
-  "version": "0.7.4-alpha.4",
-  "notes": "ClassNoteAI 0.7.4-alpha.4 更新",
-  "pub_date": "2026-12-24T22:47:59Z",
+  "version": "0.7.4-alpha.2",
+  "notes": "ClassNoteAI 0.7.4-alpha.2 更新",
+  "pub_date": "2026-12-24T02:57:00Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEhOSU55SVhRalZ4em95YVBFN0k4cURCejJqSlBGYTNZN1lvbjN4L1FiMFdHNks2cmJ6UnMxR3ZJT3dQbWtwS1hQQmttUFVTcVowZUFYSTljL3V3M0E0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTUyNDc5CWZpbGU6Q2xhc3NOb3RlQUkuYXBwLnRhci5negl2ZXJzaW9uOjAuNy40LWFscGhhLjQKNnFTTmIrUlNDUm9jL0Y3WEl3eWVHdktucDNUVlhydXJpVnNTSnk1WTZJZkdvdUp2YldnMjBXdlVoMHY1SStSM3RWc1dROEppOXNDQndDcG1LMXhnQkE9PQo=",
-      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.4/ClassNoteAI_0.7.4-alpha.4_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEhEbXMxdHZKRHR5R3krNFJac1VranF1T2xoZW5VeHNNOGk3R25PaVZka3pOWVZkTk12dzRxUzZnQ1hocndhdUFrNU11V0FQaDdsR1diNDBaNVlaZWcwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDgxMDIwCWZpbGU6Q2xhc3NOb3RlQUkuYXBwLnRhci5negpzRVA2a3A3VlhZV1B0bWg2MVpVNUlpRngrYk14VEprQlJFbm9uUWlESDI1VFplTncrSHcxU2FrSWVzYzA5TGxPSkM3VGs4VUgrdGVNU0RML0V6Ni9CUT09Cg==",
+      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.2/ClassNoteAI_0.7.4-alpha.2_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEhYN3crMXdkelovWmVhcXdRRno1Zmc4MzRybFhONWsvQytsbHVsYjlXcEh3L3NHVXJ4cEd4eUVIZExkeUMzY1oreGJhYTBCeFpmK3l3bG5xeUVUZlEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTUxMTkzCWZpbGU6Q2xhc3NOb3RlQUlfMC43LjQtYWxwaGEuNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC43LjQtYWxwaGEuNApTcUd6aFNudEI5K3VmUHlUMXkyS09vOUlXQjU4ZWNXZHJ2SDNDalZ5blBiT3d4REZYNkk2VExza2k4bFRWNU5yVEw5WnltSW14a2U2eXkyZmlxcjVCdz09Cg==",
-      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.4/ClassNoteAI_0.7.4-alpha.4_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNEp5S1hJYndRd3pudWZYeWt6aXpsblYrT1NWcnBmQlBOM3lWWVRONy9MMXU0SWVKUlNSeGtYOHhwamh0THVnZWlBYk5aRG96bm9IZVhUSlVnRlBCQ0E0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDc4OTUwCWZpbGU6Q2xhc3NOb3RlQUlfMC43LjQtYWxwaGEuMl94NjQtc2V0dXAuZXhlCnpHNkpBSExyQWZvWWw4UHNBbi9CaFdYTDZTbm0vK2t4RS84dTRFYVRqK0ZoRWVRelV4N2ljR0RqK3Q3eVdyMEl1bmdMQXBURDB3SWtGQWZwRExZQ0JRPT0K",
+      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.2/ClassNoteAI_0.7.4-alpha.2_x64-setup.exe"
     },
     "windows-x86_64-cuda": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNE5Lb3NSZzNjVUt1aVVIS0U3TzRGYlBqZXlkWlVoRlhiOTRDc2xNc211bllVR09MZ05VRGdKU3pybjlxbUdLZ2VXL0RYYm1sbkZubHh0dlUvM0ltcHdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTUyMTI4CWZpbGU6Q2xhc3NOb3RlQUlfMC43LjQtYWxwaGEuNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC43LjQtYWxwaGEuNApvbVR4NWN2TlVkbUtlSUpRQ3l2NzVOS1pkTWxlaWZxTXB0ckFJdGRBUGI4VCtoWU9DSXZONWtCNzczWmczOTlyNXB6QzlmUHhVeUk0ell6YWc1VXdEUT09Cg==",
-      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.4/ClassNoteAI_0.7.4-alpha.4_x64-cuda-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZEt6NnIvdHAxNE1OeDVKblQ3czVGWGhiclMxTnZKVDE4NDdJUkdQbXBlZlFHS1J1aXdJdGM2NitEK1JHUlowUFU5c01DQ2RPQkZ4MUlITE12c1pXNWZVQVJkcGNSMXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDc5NTMzCWZpbGU6Q2xhc3NOb3RlQUlfMC43LjQtYWxwaGEuMl94NjQtc2V0dXAuZXhlCktObk84TjF6enFFZUppdVFxUGo1aGVaQlY1cXFKTDZSaXFiVEt2RlovNnlxVk43aUYxdkpqeGw5ZDBEVmNJUzFtTFE4QTB4MWNiQ0ErVWhRaXhpY0FBPT0K",
+      "url": "https://github.com/otoya-labs/ClassNoteAI/releases/download/v0.7.4-alpha.2/ClassNoteAI_0.7.4-alpha.2_x64-cuda-setup.exe"
     }
   }
 }
