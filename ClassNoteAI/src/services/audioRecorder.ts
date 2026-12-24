@@ -29,6 +29,48 @@ export interface AudioInputDeviceInfo {
 
 export type AudioRecorderStatus = 'idle' | 'recording' | 'paused' | 'stopped' | 'error';
 
+/** 系統答應過以後，開麥克風通常不到一秒。 */
+const MIC_TIMEOUT_MS = 20_000;
+/** 系統還沒問過使用者：授權視窗要留時間讀。 */
+const MIC_PROMPT_TIMEOUT_MS = 90_000;
+const MIC_TICK_MS = 500;
+
+export const MIC_TIMEOUT_MESSAGE =
+  '麥克風沒有回應。請確認麥克風有接好、系統設定允許 ClassNoteAI 使用麥克風，再按一次「開始錄音」；還是不行就關掉 App 重開。';
+
+const isMicrophoneTimeout = (error: unknown): boolean =>
+  error instanceof Error && error.message === MIC_TIMEOUT_MESSAGE;
+
+/**
+ * getUserMedia 可能永遠不回應，畫面就一直停在「準備錄音中…」。
+ *
+ * 只在視窗看得到、而且在最前面時計時：授權視窗開著、或視窗被蓋住時（系統
+ * 會扣住請求，看得到才回應）都不是故障。逾時後晚到的串流直接關掉。
+ */
+async function withMicrophoneTimeout(request: Promise<MediaStream>): Promise<MediaStream> {
+  const { state } = await mediaPermissionService.getMicrophonePermissionState();
+  const limit = state === 'prompt' ? MIC_PROMPT_TIMEOUT_MS : MIC_TIMEOUT_MS;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let waited = 0;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      waited += MIC_TICK_MS;
+      if (waited < limit) return;
+      void request.then(
+        stream => stream.getTracks().forEach(track => track.stop()),
+        () => undefined,
+      );
+      reject(new Error(MIC_TIMEOUT_MESSAGE));
+    }, MIC_TICK_MS);
+  });
+  try {
+    return await Promise.race([request, timedOut]);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 export class AudioRecorder {
   private audioContext: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
@@ -140,6 +182,8 @@ export class AudioRecorder {
     try {
       return await this.requestMediaStream(this.config.deviceId || undefined);
     } catch (error) {
+      // 逾時的說明已經寫給使用者看了，不要換成籠統的「初始化失敗」。
+      if (isMicrophoneTimeout(error)) throw error;
       console.error('[AudioRecorder] 麥克風權限獲取失敗:', error);
 
       if (
@@ -170,6 +214,7 @@ export class AudioRecorder {
             '[AudioRecorder] 系統預設麥克風回退失敗:',
             fallbackError,
           );
+          if (isMicrophoneTimeout(fallbackError)) throw fallbackError;
           throw mediaPermissionService.normalizeMicrophoneError(fallbackError);
         }
       }
@@ -179,9 +224,11 @@ export class AudioRecorder {
   }
 
   private async requestMediaStream(deviceId?: string): Promise<MediaStream> {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: this.buildAudioConstraints(deviceId),
-    });
+    const stream = await withMicrophoneTimeout(
+      navigator.mediaDevices.getUserMedia({
+        audio: this.buildAudioConstraints(deviceId),
+      }),
+    );
 
     console.log('[AudioRecorder] 麥克風權限獲取成功');
     this.syncResolvedDeviceId(stream);

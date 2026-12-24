@@ -35,6 +35,7 @@ vi.mock('../subtitleService', () => ({
 }));
 
 import { recordingSessionService } from '../recordingSessionService';
+import { audioDeviceService } from '../audioDeviceService';
 import { transcriptionService } from '../transcriptionService';
 
 describe('starting a recording', () => {
@@ -62,6 +63,24 @@ describe('starting a recording', () => {
         expect(calls).toEqual(['mic', 'engine', 'release']);
         expect(recordingSessionService.getState().status).toBe('idle');
         expect(recordingSessionService.getState().error).toBeUndefined();
+    });
+
+    it('leaves the next session alone when signed out during device preparation', async () => {
+        let finishPreparing!: () => void;
+        const prepare = vi.spyOn(audioDeviceService, 'preparePreferredInputDeviceForRecording')
+            .mockImplementationOnce(() => new Promise((resolve) => { finishPreparing = () => resolve(undefined); }));
+        const first = recordingSessionService.start('course', 'first-user');
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+        recordingSessionService.reset();
+        await recordingSessionService.start('course', 'second-user');
+        calls.length = 0;
+
+        finishPreparing();
+        await first;
+
+        // The overtaken start must not open, record with, or close the new recorder.
+        expect(calls).toEqual([]);
+        prepare.mockRestore();
     });
 
     it('releases the microphone when the engine fails to start', async () => {

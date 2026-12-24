@@ -194,10 +194,8 @@ class AudioDeviceService {
     await this.initialize();
     await this.refreshAudioInputDevices({ reason: 'before-recording' });
 
-    if (!this.hasPermissionDetails) {
-      await this.requestMicrophonePermission();
-    }
-
+    // 不要在這裡先開一次麥克風來拿裝置名稱：錄音器馬上就要開，多開的那一次
+    // 會佔掉「視窗還在前面」的時間，第二次開的時候使用者可能已經切走。
     return this.getPreferredDeviceId() || undefined;
   }
 

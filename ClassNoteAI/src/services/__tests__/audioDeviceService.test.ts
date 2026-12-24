@@ -221,4 +221,20 @@ describe('audioDeviceService', () => {
     expect(audioDeviceService.hasMicrophonePermissionDetails()).toBe(false);
     expect(saveSpy).not.toHaveBeenCalled();
   });
+
+  it('does not open the microphone just to name devices before recording', async () => {
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia,
+        enumerateDevices: vi.fn(async () => [{ kind: 'audioinput', deviceId: '', groupId: '', label: '' }]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+    audioDeviceService.destroy();
+    await audioDeviceService.preparePreferredInputDeviceForRecording();
+    expect(getUserMedia).not.toHaveBeenCalled();
+  });
 });

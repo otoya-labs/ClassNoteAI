@@ -426,6 +426,9 @@ class RecordingSessionServiceImpl implements RecordingSessionService {
                     err,
                 );
             }
+            // Signed out while preparing: the recorder that exists by now
+            // belongs to the next session.
+            if (abandoned()) return await this.discardAbandonedStart(null);
             if (!this.recorder) {
                 this.recorder = new AudioRecorder(
                     preferredDeviceId ? { deviceId: preferredDeviceId } : {},
