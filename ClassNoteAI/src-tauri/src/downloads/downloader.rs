@@ -109,9 +109,6 @@ pub async fn download_and_extract_zip<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync,
 {
-    use std::fs::File;
-    use zip::ZipArchive;
-
     // Create temp file for ZIP
     let zip_path = dest_dir.with_extension("zip");
 
@@ -123,47 +120,140 @@ where
     // Ensure output directory exists
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("創建目錄失敗: {}", e))?;
 
-    // Extract ZIP
-    let file = File::open(&zip_path).map_err(|e| format!("打開 ZIP 文件失敗: {}", e))?;
-
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("讀取 ZIP 文件失敗: {}", e))?;
-
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| format!("讀取 ZIP 條目失敗: {}", e))?;
-
-        // Get relative path, skipping top-level directory if present
-        let raw_name = file.name().to_string();
-        let path_parts: Vec<&str> = raw_name.split('/').collect();
-
-        let relative_path = if path_parts.len() > 1 {
-            path_parts[1..].join("/")
-        } else {
-            raw_name.clone()
-        };
-
-        if relative_path.is_empty() {
-            continue;
-        }
-
-        let outpath = dest_dir.join(&relative_path);
-
-        if file.name().ends_with('/') {
-            std::fs::create_dir_all(&outpath).map_err(|e| format!("創建目錄失敗: {}", e))?;
-        } else {
-            if let Some(parent) = outpath.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("創建父目錄失敗: {}", e))?;
-            }
-
-            let mut outfile = File::create(&outpath).map_err(|e| format!("創建文件失敗: {}", e))?;
-            std::io::copy(&mut file, &mut outfile).map_err(|e| format!("寫入文件失敗: {}", e))?;
-        }
-    }
+    let file =
+        std::fs::File::open(&zip_path).map_err(|e| format!("打開 ZIP 文件失敗: {}", e))?;
+    extract_zip(file, dest_dir)?;
 
     // Remove ZIP file to save space
     std::fs::remove_file(&zip_path).unwrap_or_else(|e| eprintln!("警告: 無法刪除 ZIP 文件: {}", e));
 
     println!("[Downloader] 解壓完成: {:?}", dest_dir);
     Ok(dest_dir.to_path_buf())
+}
+
+/// Where a ZIP entry goes under the destination, with the archive's
+/// top-level directory (if any) dropped. `Ok(None)` = nothing to write.
+///
+/// Every part must be a plain name: `..`, absolute paths and Windows
+/// drive prefixes would let an archive write outside the destination.
+fn entry_relative_path(raw_name: &str) -> Result<Option<PathBuf>, String> {
+    let relative = match raw_name.split_once('/') {
+        Some((_, rest)) => rest,
+        None => raw_name,
+    };
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let path = Path::new(relative);
+    let plain = !relative.contains('\\')
+        && !relative.starts_with('/')
+        && path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !plain {
+        return Err(format!("ZIP 內的路徑不合法: {:?}", raw_name));
+    }
+    Ok(Some(path.to_path_buf()))
+}
+
+/// Extract a model archive into `dest_dir`. All entry names are checked
+/// before anything is written, so a bad archive leaves nothing behind.
+fn extract_zip<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("讀取 ZIP 文件失敗: {}", e))?;
+
+    let mut targets = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("讀取 ZIP 條目失敗: {}", e))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("讀取 ZIP 條目失敗: {}", e))?;
+        targets.push(entry_relative_path(&name)?);
+    }
+
+    for (i, target) in targets.into_iter().enumerate() {
+        let Some(relative_path) = target else {
+            continue;
+        };
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("讀取 ZIP 條目失敗: {}", e))?;
+        let outpath = dest_dir.join(relative_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&outpath).map_err(|e| format!("創建目錄失敗: {}", e))?;
+            continue;
+        }
+        if let Some(parent) = outpath.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("創建父目錄失敗: {}", e))?;
+        }
+        let mut outfile =
+            std::fs::File::create(&outpath).map_err(|e| format!("創建文件失敗: {}", e))?;
+        std::io::copy(&mut entry, &mut outfile).map_err(|e| format!("寫入文件失敗: {}", e))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    fn archive(entries: &[(&str, &str)]) -> Cursor<Vec<u8>> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn extracts_and_drops_the_top_level_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model");
+        extract_zip(
+            archive(&[("m2m/model.bin", "weights"), ("m2m/sub/vocab.json", "{}")]),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("model.bin")).unwrap(),
+            "weights"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("sub/vocab.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn extracts_an_archive_without_a_top_level_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        extract_zip(archive(&[("model.bin", "weights")]), dir.path()).unwrap();
+        assert!(dir.path().join("model.bin").exists());
+    }
+
+    #[test]
+    fn rejects_names_that_leave_the_destination_and_writes_nothing() {
+        for bad in ["m2m/../../out.txt", "m2m//abs.txt", "m2m/..\\out.txt", ".."] {
+            assert!(entry_relative_path(bad).is_err(), "{bad} was accepted");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a/model");
+        let result = extract_zip(
+            archive(&[("m2m/ok.txt", "ok"), ("m2m/../../out.txt", "bad")]),
+            &dest,
+        );
+        assert!(result.is_err());
+        assert!(!dest.join("ok.txt").exists());
+        assert!(!dir.path().join("out.txt").exists());
+    }
 }

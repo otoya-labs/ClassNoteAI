@@ -107,15 +107,15 @@ futures-util = "0.3"
 # 0.16 which accepts CUDA 13 via the `cuda-version-from-build-system`
 # feature. No source changes needed for the 0.8→0.9 bump — the
 # Module / VarBuilder / tensor APIs we use are unchanged.
-candle-core = { version = "0.9", optional = true }
-candle-nn = { version = "0.9", optional = true }
-candle-transformers = { version = "0.9", optional = true }
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
+candle-transformers = { version = "0.11", optional = true }
 # Hugging Face Hub for model downloads
 hf-hub = { version = "0.3", optional = true }
 # Tokenizer for text preprocessing
 tokenizers = "0.21"
 # Random number generation for sampling
-rand = "0.8"
+rand = "0.10"
 # SQLite database for data storage
 rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
 # Date and time handling
@@ -123,7 +123,9 @@ chrono = { version = "0.4", features = ["serde"] }
 # UUID generation
 uuid = { version = "1.23", features = ["v4", "serde"] }
 # ZIP file extraction for model downloads
-zip = "0.6"
+# Only stored + deflate: the archives we read and write use nothing else, and
+# the optional decoders are extra attack surface.
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Regular expressions for text preprocessing
 regex = "1.12"
 # URL encoding for Google Translate unofficial API
@@ -196,9 +198,9 @@ tempfile = "3.8"
 # macOS-only Metal feature wiring for Candle (BGE embedding). Whisper +
 # CT2 are gone in v2 so the only thing here is the embedding model.
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.9", optional = true, features = ["metal"] }
-candle-nn = { version = "0.9", optional = true, features = ["metal"] }
-candle-transformers = { version = "0.9", optional = true, features = ["metal"] }
+candle-core = { version = "0.11", optional = true, features = ["metal"] }
+candle-nn = { version = "0.11", optional = true, features = ["metal"] }
+candle-transformers = { version = "0.11", optional = true, features = ["metal"] }
 # Agent bridge webview pixel capture (WKWebView takeSnapshot). Both crates
 # are already in the tree through wry/tao, so this adds no new downloads.
 objc2 = "0.6"

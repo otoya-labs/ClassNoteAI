@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use zip::write::FileOptions;
+use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 #[derive(Debug, Deserialize)]
@@ -47,7 +47,7 @@ pub fn build_diagnostic_zip(
         )
     })?;
     let mut zip = ZipWriter::new(file);
-    let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     zip.start_file("log/classnoteai.log", options)
         .map_err(|e| format!("Failed to add log file to zip: {}", e))?;
