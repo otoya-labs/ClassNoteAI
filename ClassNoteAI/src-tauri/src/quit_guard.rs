@@ -64,6 +64,14 @@ impl Guard {
         Decision::Ask(self.unacknowledged)
     }
 
+    /// A closed main window can no longer answer or lower the guard, but a
+    /// detached AI tutor window may keep the app running.
+    fn window_destroyed(&mut self, label: &str) {
+        if label == "main" {
+            self.active = false;
+        }
+    }
+
     fn acknowledge(&mut self) {
         self.unacknowledged = None;
     }
@@ -95,6 +103,12 @@ pub fn quit_guard_ack() {
 #[tauri::command]
 pub fn quit_guard_exit(app: tauri::AppHandle) {
     app.exit(0);
+}
+
+/// Call for every destroyed window.
+#[cfg(target_os = "macos")]
+pub fn window_destroyed(label: &str) {
+    guard().window_destroyed(label);
 }
 
 #[cfg(target_os = "macos")]
@@ -218,6 +232,17 @@ mod tests {
         assert_eq!(guard.request(), Decision::Ask(Some(2)));
         assert!(!guard.timed_out(1));
         assert!(guard.timed_out(2));
+    }
+
+    #[test]
+    fn closing_the_main_window_after_a_failed_save_lets_the_next_quit_through() {
+        let mut guard = Guard::new();
+        guard.active = true;
+        guard.window_destroyed("aiTutor-1");
+        assert_eq!(guard.request(), Decision::Ask(Some(1)));
+        guard.acknowledge();
+        guard.window_destroyed("main");
+        assert_eq!(guard.request(), Decision::Quit);
     }
 
     #[cfg(target_os = "macos")]

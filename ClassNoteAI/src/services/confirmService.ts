@@ -91,7 +91,11 @@ class ConfirmService {
 
     subscribe(cb: Listener): () => void {
         this.listeners.add(cb);
-        return () => this.listeners.delete(cb);
+        return () => {
+            this.listeners.delete(cb);
+            // Nobody is left to answer. Cancel, or the caller waits forever.
+            if (this.listeners.size === 0) this.dismiss();
+        };
     }
 
     private emit() {
