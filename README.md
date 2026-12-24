@@ -1,81 +1,130 @@
 <div align="center">
 
+**English** | [繁體中文](README.zh-TW.md)
+
 # ClassNote AI
 
-**A desktop study companion for recording lectures, turning them into searchable notes, and asking questions with your own AI tools.**
+**Follow lectures in English when it isn't your first language: live captions with translation, then a recording you can replay and ask questions about.**
 
-[![Release](https://img.shields.io/github/v/release/otoya-labs/ClassNoteAI)](https://github.com/otoya-labs/ClassNoteAI/releases/latest)
-![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS_(Apple_silicon)-0067C0?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/otoya-labs/ClassNoteAI/releases/latest)
+[![Download for Windows](https://img.shields.io/badge/Download-Windows_(x64)-0067C0?style=for-the-badge)](https://github.com/otoya-labs/ClassNoteAI/releases/latest)
 
-[Download](https://github.com/otoya-labs/ClassNoteAI/releases/latest) | [Landing Page](https://otoya-labs.github.io/ClassNoteAI/landing/) | [Contributing](CONTRIBUTING.md)
+[![Release](https://img.shields.io/github/v/release/otoya-labs/ClassNoteAI?label=stable)](https://github.com/otoya-labs/ClassNoteAI/releases/latest)
+
+<img src="docs/images/live-captions.gif" width="900" alt="Recording a lecture: English captions appear word by word, and a Chinese translation follows each sentence">
 
 </div>
 
----
+ClassNote AI is a desktop app. It records the lecture, transcribes it on your computer and keeps everything on your disk. The app is free to download. Connecting an AI service is optional, and a cloud service may charge you under your own account.
 
-ClassNote AI records English lectures on your computer. You can take notes while recording, then reopen the lecture to read the transcript and play the audio. Translation, summaries and Q&A depend on the services you configure.
+The app's interface is currently in Traditional Chinese only. Speech recognition is English only.
 
-## What It Does
+## Features
 
-| Area | Capability |
+### Captions while the lecturer is speaking
+
+English captions appear as the class goes on, each followed by a translation. Speech recognition and translation both run on your computer. Translate into Traditional Chinese, Simplified Chinese, Japanese or Korean. Take notes in a floating panel, or flag a moment that sounds like exam material.
+
+<img src="docs/images/live-captions.png" width="820" alt="Recording page: English captions with Chinese translations, and a floating notes panel beside them">
+
+### Review instead of re-listening
+
+Play the recording and the transcript follows along. Read in English, in translation or both, and open the lecture's PDF slides from the same page. Lectures export to SRT or Markdown.
+
+With an AI service connected, each lecture also gets chapters, a summary and practice questions. These are written in Chinese if your translation language is Chinese, and in English otherwise.
+
+<img src="docs/images/review.png" width="820" alt="Lecture review page: chapters on the left, a transcript in Chinese and English in the middle, an AI summary on the right">
+
+### Ask about the lecture
+
+Ask in your own language. Answers list the transcript passages or slide pages they draw on, so you can check them.
+
+<img src="docs/images/ai-tutor.png" width="820" alt="AI tutor answering a question in Chinese, with links to the transcript passages it used">
+
+### Keep a term in one place
+
+Paste a syllabus or upload it as a PDF, and the AI service fills in the schedule and topics for you to edit. A Canvas calendar feed can bring in due dates if your school's Canvas address ends in `instructure.com`.
+
+<img src="docs/images/course.png" width="820" alt="Course page with the grading breakdown and ten weekly topics filled in from a syllabus">
+
+<sub>Images show version 0.7.4-alpha.2 with a made-up course and a synthetic voice. The animation plays at real speed.</sub>
+
+## Download and first use
+
+Get the installer from the [latest release](https://github.com/otoya-labs/ClassNoteAI/releases/latest).
+
+| Your computer | File ending in |
 |---|---|
-| Live recording | Record a class and generate transcript captions while the session is running. |
-| Media import | The agent CLI exposes an experimental media import workflow. The desktop recording screen accepts PDF slides. |
-| Translation | Produce Chinese subtitles from English lecture audio, with final transcript text used for stable translation. |
-| Recording recovery | The app periodically saves audio during recording. After an interruption, check the recovery prompt. Automatic shutoff and speaker identification are still in development. |
-| Course memory | Search across lecture transcripts, PDFs, notes, and course material. |
-| AI assistant | Ask questions about a lecture or course using your configured AI provider. |
-| Local-first data | Store lecture data, subtitles, notes, and indexes on your machine. |
-| Desktop app | Runs as a macOS / Windows desktop app; no separate server setup for normal use. |
+| Mac with Apple silicon | `aarch64.dmg` |
+| Windows, 64-bit | `x64-setup.exe` |
+| Windows with an NVIDIA graphics card, for faster translation | `x64-cuda-setup.exe` |
 
-## Download
+Intel Macs and Linux have no installer.
 
-Get the latest build from [Releases](https://github.com/otoya-labs/ClassNoteAI/releases/latest).
+1. Open the app, enter a username and follow the setup. It downloads the English speech model (about 850 MB).
+2. For translated captions, open **個人頁 → 翻譯** (Profile → Translation) and download the translation model (about 2.5 GB).
+3. For summaries and questions, open **個人頁 → AI 服務** (Profile → AI services). Choose a model server on your own computer, [GitHub Models](https://docs.github.com/en/github-models) (AI models hosted by GitHub) or a ChatGPT subscription.
+4. Add a course, add a lecture and press **開始錄音** (Start recording). Try a short test before relying on it in class.
 
-**Existing installations of v0.6.0-alpha.7 through v0.7.1** use a retired update address. The original v0.7.1 app also lacks a working install action. Those binaries cannot fetch a fix themselves. For affected installations, [the release page](https://github.com/otoya-labs/ClassNoteAI/releases) provides replacements. Save your work and choose the same Windows variant.
+The [user guide](docs/user-guide.md) covers each step. If you have v0.7.1 or older, read [upgrading](docs/upgrading.md) first.
 
-From v0.7.2, ClassNoteAI checks for updates on startup. On an idle launch, a ten-second countdown precedes the automatic download, signature check, installation and restart. Choose **稍後再說** to defer. Interacting with the app cancels unattended installation for that launch. You can change this preference or check for updates under **個人頁 → 關於與更新**.
+One short test, with translation running on the computer:
 
-| Platform | Asset |
+| | Result |
 |---|---|
-| macOS | `ClassNoteAI_<version>_aarch64.dmg` |
-| Windows | `ClassNoteAI_<version>_x64-setup.exe` |
-| Windows GPU build | `ClassNoteAI_<version>_x64-cuda-setup.exe` |
+| Models downloaded | about 3.4 GB (speech 850 MB, translation 2.5 GB) |
+| Memory during a 105-second recording | about 5 GB |
+| Delay from the end of a sentence to its English caption | usually about 1 second; longest in this test, about 2.5 seconds |
+| Delay from the end of a sentence to its translation | usually about 2 seconds; longest in this test, about 4 seconds |
 
-## Before your first class
-
-**If you downloaded v0.7.1**, the setup wizard installs older models. Open **個人頁 → 本地轉錄模型** and download **parakeet-int8** for live English captions. Use **結束 · 儲存** before closing the window. The fixes on `main` have not shipped in that installer.
-
-**From v0.7.2**, first-run setup checks for Nemotron and downloads the INT8 files (about 851 MiB) if neither variant is installed. A cloud AI account is optional.
-
-1. Create a local profile, add a course and create a lecture. From v0.7.3, you can connect a local AI server during setup or later in **個人頁 → AI 服務**.
-2. Choose **準備錄音** on the home page for a scheduled class. Start recording on the lecture screen and speak in English. Confirm that the timer and captions advance.
-3. Add a note. Stop and save, then reopen the lecture and check playback, text and notes.
-4. Try this with a short sample before relying on the app during a class. Keep a backup for important sessions.
+<sub>Pre-release 0.7.4-alpha.2, built from source, on a Mac Studio (M3 Ultra, 256 GB memory) with macOS 27.2. The same 105 seconds of synthetic English speech, 25 sentences, recorded twice. Longer lectures use more memory, and captions fall further behind on a busy computer. The stable 0.7.3 was not measured; it lacks a fix that slows the memory growth. Slower computers were not measured either.</sub>
 
 ## Privacy
 
-- Lecture data is stored locally by default.
-- Local transcription and indexing do not require uploading class audio.
-- In v0.7.1, subtitle translation can send transcript text to Google if local translation fails, even without an API key. For sensitive material, avoid that release.
-- From v0.7.2, automatic subtitle translation uses Google only when selected. You can turn it off under **個人頁 → 翻譯**. Cloud summaries and Q&A can send lecture content to your configured provider.
-- There is no hidden telemetry pipeline for lecture content.
+There is no account server and no usage tracking. Recordings, transcripts, notes and the search index stay on your computer.
 
-## Development
+| Leaves your computer | When |
+|---|---|
+| Transcripts, notes, slide text, course outlines and the questions you ask | If you connect a cloud AI service. Summaries then run automatically after each recording, and a syllabus is processed as soon as you add the course. |
+| Caption text | If you choose Google for translation, or point translation at a server on another computer. |
+| Your address, as with any website visit | When the app downloads models (Hugging Face), checks for updates (GitHub) or loads fonts (Google Fonts), and when you connect Canvas. |
 
-For setup, CI notes, and contribution guidance, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Audio is never uploaded. If you select a local AI server, the app does not fall back to a cloud one. [Details and settings](docs/user-guide.md#privacy-settings)
 
-Common local commands live in the app directory:
+## Run from source
+
+You need Node.js 20+, stable Rust, and the Xcode Command Line Tools or Visual Studio with C++.
 
 ```bash
-cd ClassNoteAI
-npm install
+git clone https://github.com/otoya-labs/ClassNoteAI.git
+cd ClassNoteAI/ClassNoteAI
+npm ci
+bash src-tauri/scripts/fetch-onnxruntime.sh   # required: the app hangs at startup without it
 npm run tauri:dev
 ```
 
-The app workspace also includes an opt-in agent CLI for local debugging, smoke checks, and high-level workflow validation.
+The first build takes several minutes. On-device translation also needs `llama-server` on your `PATH`; on a Mac, `brew install llama.cpp` provides it.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for Windows, [tests](CONTRIBUTING.md#tests) and release builds.
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img src="docs/images/architecture.svg" width="640" alt="Diagram: the microphone feeds the React interface, which works with a Rust core. The core runs speech recognition, translation and search on your computer and stores data in SQLite. An AI service is optional.">
+</picture>
+
+The [architecture notes](docs/ARCHITECTURE.md) follow a lecture through the code.
+
+## Documentation
+
+- [User guide](docs/user-guide.md)
+- [Upgrading from older versions](docs/upgrading.md)
+- [All documentation](docs/README.md)
+- [Release notes](https://github.com/otoya-labs/ClassNoteAI/releases)
+
+Found a problem or have an idea? [Open an issue](https://github.com/otoya-labs/ClassNoteAI/issues).
 
 ## License
 
-[MIT License](LICENSE)
+MIT, as stated in [CONTRIBUTING.md](CONTRIBUTING.md#license).

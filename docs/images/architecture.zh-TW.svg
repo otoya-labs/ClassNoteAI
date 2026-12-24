@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 640" width="720" height="640" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" text-anchor="middle"><title>ClassNote AI 的組成</title><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#818b98"/></marker></defs>
+<rect x="10" y="90" width="700" height="390" rx="14" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="2"/><text x="694" y="118" text-anchor="end" font-size="18" fill="#59636e" letter-spacing="1">你的電腦</text>
+<rect x="65" y="10" width="230" height="50" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="180.0" y="43.0" font-size="23" font-weight="600" fill="#1f2328">麥克風</text>
+<path d="M180 60V128" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)"/>
+<rect x="40" y="130" width="280" height="84" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="180.0" y="168.0" font-size="23" font-weight="600" fill="#1f2328">介面</text>
+<text x="180.0" y="196.0" font-size="20" fill="#59636e">React + TypeScript</text>
+<rect x="400" y="130" width="280" height="84" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="540.0" y="168.0" font-size="23" font-weight="600" fill="#1f2328">核心程式</text>
+<text x="540.0" y="196.0" font-size="20" fill="#59636e">Rust + Tauri 2</text>
+<path d="M322 172H398" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)" marker-start="url(#m)"/>
+<path d="M540 214V252H135V276" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)"/>
+<path d="M540 252H360V276" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)"/>
+<path d="M540 252H585V276" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)"/>
+<rect x="30" y="278" width="210" height="84" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="135.0" y="316.0" font-size="23" font-weight="600" fill="#1f2328">語音轉文字</text>
+<text x="135.0" y="344.0" font-size="20" fill="#59636e">Nemotron</text>
+<rect x="255" y="278" width="210" height="84" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="360.0" y="316.0" font-size="23" font-weight="600" fill="#1f2328">翻譯</text>
+<text x="360.0" y="344.0" font-size="20" fill="#59636e">TranslateGemma</text>
+<rect x="480" y="278" width="210" height="84" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="585.0" y="316.0" font-size="23" font-weight="600" fill="#1f2328">搜尋索引</text>
+<text x="585.0" y="344.0" font-size="20" fill="#59636e">BGE-small</text>
+<path d="M540 214V252H702V424H692" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)"/>
+<rect x="30" y="384" width="660" height="80" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="2"/>
+<text x="360.0" y="420.0" font-size="23" font-weight="600" fill="#1f2328">錄音和逐字稿</text>
+<text x="360.0" y="448.0" font-size="20" fill="#59636e">SQLite 資料庫、錄音檔和 PDF</text>
+<path d="M40 172H20V546H28" fill="none" stroke="#818b98" stroke-width="2" marker-end="url(#m)" stroke-dasharray="7 5"/>
+<text x="360" y="512" font-size="18" fill="#59636e">你接了才會送出，而且只送文字</text>
+<rect x="30" y="528" width="660" height="90" rx="10" fill="#ffffff" stroke="#0969da" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="360.0" y="569.0" font-size="23" font-weight="600" fill="#1f2328">AI 服務（選用）</text>
+<text x="360.0" y="597.0" font-size="20" fill="#59636e">自己的本機服務、GitHub Models 或 ChatGPT</text>
+</svg>

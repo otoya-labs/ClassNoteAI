@@ -1,16 +1,16 @@
 # Contributing to ClassNote AI
 
-Prerequisites and build instructions for contributors. End-user documentation is in [`ClassNoteAI/README.md`](ClassNoteAI/README.md).
+Prerequisites and build instructions for contributors. For using the app, see the [user guide](docs/user-guide.md); for how the code fits together, see the [architecture notes](docs/ARCHITECTURE.md).
 
 ## Tech stack
 
 - **Frontend**: React 18 + TypeScript + Tailwind CSS + Vite
 - **App shell**: Tauri v2 (Rust)
-- **ASR**: whisper.cpp via `whisper-rs`
-- **Rough MT**: Opus-MT (en→zh) via `ct2rs` (CTranslate2)
-- **Embeddings**: Candle (`nomic-embed-text-v1`)
+- **Speech to text**: Nemotron streaming (English) via `parakeet-rs` and ONNX Runtime, in-process
+- **Translation**: TranslateGemma through a llama.cpp `llama-server` sidecar, or Google if selected
+- **Embeddings**: Candle (`bge-small-en-v1.5`)
 - **Storage**: SQLite (`rusqlite`, bundled)
-- **LLM**: GitHub Models / OpenAI Platform / Anthropic / Google Gemini / ChatGPT Codex OAuth (client-side, through `src/services/llm/`)
+- **AI services**: local OpenAI-compatible server / GitHub Models / ChatGPT subscription (through `src/services/llm/`)
 
 ## Prerequisites
 
@@ -18,18 +18,17 @@ Prerequisites and build instructions for contributors. End-user documentation is
 
 - Node.js 20+
 - Rust stable (install via [rustup](https://rustup.rs))
-- CMake 3.15+
 - Git
 
 ### macOS
 
 - Xcode Command Line Tools (`xcode-select --install`)
-- Apple Silicon or Intel Mac on macOS 11+
+- A Mac with Apple silicon (release builds target `aarch64` only)
+- `brew install llama.cpp`, if you want on-device translation. Development builds do not bundle the `llama-server` it needs.
 
 ### Windows
 
 - Visual Studio 2022 or 2026 with **Desktop development with C++** workload (needs MSVC + Windows SDK)
-- **LLVM 18** (newer is incompatible with the bindgen version used by `whisper-rs-sys` — see `src-tauri/scripts/winbuild.bat` for the version check)
 - Git Bash (ships with Git for Windows)
 
 ## Build
@@ -39,27 +38,40 @@ Prerequisites and build instructions for contributors. End-user documentation is
 git clone https://github.com/otoya-labs/ClassNoteAI.git
 cd ClassNoteAI/ClassNoteAI
 
-# Hydrate vendored Windows-patch crates (no-op on macOS but required for cargo to resolve [patch.crates-io])
-bash src-tauri/scripts/bootstrap-vendor.sh
-
 # Frontend deps
 npm ci
 
+# Required: ONNX Runtime. Without it the app hangs during startup.
+bash src-tauri/scripts/fetch-onnxruntime.sh
+
 # Dev run
-npm run tauri dev
+npm run tauri:dev
 ```
 
-On **Windows**, instead of `npm run tauri dev`, use the vcvars-wrapped batch:
+On **Windows**, use the batch file that sets up the Visual Studio environment first:
 
 ```bat
-src-tauri\scripts\win-tauri-build.bat
+src-tauri\scripts\win-tauri-dev.bat
 ```
 
 The wrapper auto-detects VS 2026 / VS 2022 / VS Build Tools. Override via env vars:
 
 - `VS_VCVARS` — path to `vcvars64.bat`
-- `LIBCLANG_PATH` — directory containing `libclang.dll` (LLVM 18)
 - `CMAKE_GENERATOR` — CMake Visual Studio generator string
+
+## Tests
+
+```bash
+# Frontend (from ClassNoteAI/)
+npx vitest run
+
+# Rust, macOS (from ClassNoteAI/src-tauri/, after fetch-onnxruntime.sh)
+ORT_DYLIB_PATH="$PWD/resources/ort/libonnxruntime.1.23.0.dylib" cargo test
+```
+
+Set `ORT_DYLIB_PATH` as shown. Without it, the ONNX Runtime test never finishes. On Windows the file is `resources/ort/onnxruntime.dll`.
+
+CI does not run the Rust tests, so run them yourself when you change Rust code.
 
 ## Release build
 
@@ -89,19 +101,19 @@ ClassNoteAI/
 │       ├── embeddingService.ts    # Candle wrapper
 │       ├── embeddingStorageService.ts  # SQLite-backed RAG store
 │       ├── ragService.ts      # Chunk + index + retrieve
-│       └── transcriptionService.ts  # Streaming ASR + batching
+│       ├── recordingSessionService.ts  # Recording lifecycle
+│       └── streaming/         # Words -> sentences -> translation
 ├── src-tauri/                 # Tauri Rust backend
 │   ├── src/
-│   │   ├── whisper/           # ASR (whisper-rs + model downloads)
-│   │   ├── translation/       # Rough MT (CTranslate2)
-│   │   ├── embedding/         # Candle nomic-embed-text-v1
+│   │   ├── asr/               # Nemotron speech to text
+│   │   ├── translation/       # TranslateGemma sidecar and Google
+│   │   ├── embedding/         # Candle bge-small-en-v1.5
 │   │   ├── storage/           # SQLite (courses, lectures, notes, subtitles, embeddings, chat)
 │   │   ├── oauth.rs           # Localhost listener for ChatGPT OAuth callback
 │   │   └── lib.rs             # Tauri command handlers
-│   ├── scripts/               # Dev helpers (winbuild.bat etc.) + bootstrap
-│   ├── vendor/                # Hydrated on demand — Windows patches for ct2rs/esaxx-rs
-│   └── vendor-patches/        # Committed .patch files (tiny)
-└── .github/workflows/         # Dual-platform CI (build-windows + build-macos)
+│   └── scripts/               # Windows helpers, ONNX Runtime download
+├── scripts/                   # Agent CLI and dev launchers
+└── evals/                     # Quality evaluations
 ```
 
 ## Branch strategy
@@ -126,7 +138,7 @@ Considered and rejected for a solo-maintainer alpha-stage project. GitFlow works
 
 ## CI
 
-Every PR runs `build-windows` and `build-macos`. The ruleset on `main` requires both status checks + one approving review (bypassable by repo admins). See [.github/workflows/](.github/workflows/) for details.
+Pull requests run three jobs: `pr-check-frontend` (tests and a production frontend build), `pr-check-macos` and `pr-check-windows` (both `cargo check`). The macOS and Windows jobs must pass before merging. Changes that touch only Markdown skip them. See [.github/workflows/](.github/workflows/).
 
 Release is triggered on tag push matching `v*` — builds both platforms and uploads artifacts to the GitHub Release.
 
@@ -134,20 +146,9 @@ Release is triggered on tag push matching `v*` — builds both platforms and upl
 
 - Conventional Commits for PR titles / commit messages (the CI release-notes generator parses these)
 - `tsc --noEmit` must pass
-- `cargo check` must pass on MSVC
-- `npx vitest run` must pass (frontend tests only; Rust tests run via CI)
-
-## Windows build notes
-
-Two upstream crates force `/MT` static CRT in ways that break the rest of the build. We keep small `.patch` files under `src-tauri/vendor-patches/` and hydrate them on demand via `scripts/bootstrap-vendor.sh`. Do not commit the hydrated `vendor/` directory — it's in `.gitignore`.
-
-If you change anything in `vendor/<crate>/`, regenerate the corresponding patch:
-
-```bash
-diff -u src-tauri/vendor/<crate>/<file> <path-to-original> \
-  | sed '1s|.*|--- a/<file>|;2s|.*|+++ b/<file>|' \
-  > src-tauri/vendor-patches/<crate>-<file>.patch
-```
+- `cargo check` must pass on macOS and Windows
+- `npx vitest run` must pass
+- `cargo test` must pass if you change Rust code; see [Tests](#tests)
 
 ## License
 
