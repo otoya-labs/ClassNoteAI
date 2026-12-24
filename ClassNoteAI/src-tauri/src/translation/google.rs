@@ -33,6 +33,20 @@ struct GoogleTranslation {
     detected_source_language: Option<String>,
 }
 
+/// The key travels in a header, not in the URL: URLs end up in proxy and
+/// server logs. Marked sensitive so it is not shown in debug output either.
+fn google_api_request(
+    client: &reqwest::Client,
+    api_key: &str,
+) -> Result<reqwest::RequestBuilder, TranslationError> {
+    let mut key = reqwest::header::HeaderValue::from_str(api_key.trim())
+        .map_err(|_| TranslationError::RemoteError("Google API 金鑰格式不正確".to_string()))?;
+    key.set_sensitive(true);
+    Ok(client
+        .post("https://translation.googleapis.com/language/translate/v2")
+        .header("x-goog-api-key", key))
+}
+
 /// Google 翻譯（使用官方 Google Cloud Translation API）
 ///
 /// API 文檔：https://cloud.google.com/translate/docs/reference/rest/v2/translate
@@ -64,12 +78,6 @@ pub async fn translate_with_google_api(
         _ => target_lang,
     };
 
-    // 構建請求 URL
-    let url = format!(
-        "https://translation.googleapis.com/language/translate/v2?key={}",
-        api_key
-    );
-
     // 構建請求體
     let request_body = json!({
         "q": [text],
@@ -79,10 +87,7 @@ pub async fn translate_with_google_api(
     });
 
     // 發送 HTTP 請求
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&url)
-        .header("Content-Type", "application/json")
+    let response = google_api_request(&reqwest::Client::new(), api_key)?
         .json(&request_body)
         .send()
         .await
@@ -222,6 +227,19 @@ pub async fn translate_with_google(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_key_is_sent_as_a_sensitive_header_and_not_in_the_url() {
+        let client = reqwest::Client::new();
+        let request = google_api_request(&client, " fake-key-not-real\n")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.url().query(), None);
+        assert_eq!(request.headers()["x-goog-api-key"], "fake-key-not-real");
+        assert!(!format!("{request:?}").contains("fake-key-not-real"));
+        assert!(google_api_request(&client, "bad\nkey").is_err());
+    }
 
     #[tokio::test]
     #[ignore] // 需要 API 密鑰，默認跳過

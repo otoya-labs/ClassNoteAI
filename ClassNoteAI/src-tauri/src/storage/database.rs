@@ -1204,8 +1204,8 @@ impl Database {
 
         if !course_exists {
             println!(
-                "[Database] 保存課程失敗: Course '{}' 不存在或不屬於用戶 '{}'。",
-                lecture.course_id, user_id
+                "[Database] 保存課程失敗: Course '{}' 不存在或不屬於目前的使用者。",
+                lecture.course_id
             );
             // ... (Auto creation logic removed/commented out in previous steps, just return error or log)
             return Err(rusqlite::Error::QueryReturnedNoRows); // Or ignore
