@@ -477,6 +477,8 @@ export interface AppSettings {
        * 各 course，分到對應課程的「待辦 / 提醒」區塊。
        */
       calendar_rss?: string;
+      /** A link is in the credential store but could not be read right now. */
+      calendar_rss_stored?: boolean;
       /**
        * 配對 wizard 內被使用者標記「忽略此課」的 Canvas course_id 清單。
        * - 不會出現在 rail 的虛擬課程占位

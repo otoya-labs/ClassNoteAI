@@ -89,7 +89,9 @@ export function useAppSettings() {
             // Every failed save must be visible — the screen has just been
             // rolled back, and e.g. a credential-store + database outage
             // rejects the whole settings row, not only translation fields.
-            toastService.error(patch.translation ? '翻譯設定未儲存' : '設定未儲存', '請重試。');
+            toastService.error(patch.translation ? '翻譯設定未儲存' : '設定未儲存',
+                // The native side explains a locked keychain itself.
+                typeof err === 'string' && err.includes('Canvas') ? err : '請重試。');
             console.warn('[useAppSettings] save failed:', err);
         }
     }, []);

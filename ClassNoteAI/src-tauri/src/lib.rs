@@ -30,7 +30,9 @@ pub mod downloads;
 // Localhost OAuth callback listener (for ChatGPT OAuth sign-in)
 mod oauth;
 mod quit_guard;
+mod canvas_links;
 mod secrets;
+mod web_fetch;
 // Crash-safe recording — incremental PCM persistence + orphan recovery
 pub mod recording;
 // GPU backend detection (CUDA via nvidia-smi, Metal via cfg, Vulkan via filesystem)
@@ -1257,6 +1259,26 @@ async fn load_translation_model_by_name(model_name: String) -> Result<String, St
 
 // ========== 數據存儲相關 Commands ==========
 
+/// Run database work that may also touch the credential store. Both block, so
+/// it gets its own thread.
+async fn with_db<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&storage::Database) -> Result<T, String> + Send + 'static,
+{
+    let manager = storage::get_db_manager()
+        .await
+        .map_err(|e| format!("數據庫未初始化: {}", e))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = manager
+            .get_db()
+            .map_err(|e| format!("數據庫連接失敗: {}", e))?;
+        f(&db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 保存科目
 ///
 /// cp75.34 — write-protection round 2. The Course struct already carries
@@ -1278,61 +1300,49 @@ async fn save_course(
     course: storage::Course,
     user_id: Option<String>,
 ) -> Result<(), String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("數據庫未初始化: {}", e))?;
-
     let mut course = course;
     course.updated_at = chrono::Utc::now().to_rfc3339();
 
-    let db = manager
-        .get_db()
-        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
-
-    let user = user_id.unwrap_or_else(|| "default_user".to_string());
-    if course.user_id != user {
-        return Err("無權保存此課程（user_id 不一致）".to_string());
-    }
-    // If the course already exists, the existing row must belong to the
-    // caller. New rows have no existing owner — fall through.
-    if db.find_course_owner_including_trashed(&course.id).is_some() {
-        verify_course_ownership_including_trashed(&db, &course.id, &user)?;
-    }
-
-    db.save_course(&course)
-        .map_err(|e| format!("保存科目失敗: {}", e))?;
-
-    Ok(())
+    with_db(move |db| {
+        let user = user_id.unwrap_or_else(|| "default_user".to_string());
+        if course.user_id != user {
+            return Err("無權保存此課程（user_id 不一致）".to_string());
+        }
+        // If the course already exists, the existing row must belong to the
+        // caller. New rows have no existing owner — fall through.
+        if db.find_course_owner_including_trashed(&course.id).is_some() {
+            verify_course_ownership_including_trashed(db, &course.id, &user)?;
+        }
+        canvas_links::save_course(&secrets::NativeLinks, db, &mut course)
+    })
+    .await
 }
 
 /// 獲取科目
 #[tauri::command]
 async fn get_course(id: String) -> Result<Option<storage::Course>, String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("數據庫未初始化: {}", e))?;
-
-    let db = manager
-        .get_db()
-        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
-
-    db.get_course(&id)
-        .map_err(|e| format!("獲取科目失敗: {}", e))
+    with_db(move |db| {
+        let course = db
+            .get_course(&id)
+            .map_err(|e| format!("獲取科目失敗: {}", e))?;
+        Ok(course.map(|c| canvas_links::open_course(&secrets::NativeLinks, c)))
+    })
+    .await
 }
 
 /// 列出所有科目
 #[tauri::command]
 async fn list_courses(user_id: String) -> Result<Vec<storage::Course>, String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("數據庫未初始化: {}", e))?;
-
-    let db = manager
-        .get_db()
-        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
-
-    db.list_courses(&user_id)
-        .map_err(|e| format!("列出科目失敗: {}", e))
+    with_db(move |db| {
+        let courses = db
+            .list_courses(&user_id)
+            .map_err(|e| format!("列出科目失敗: {}", e))?;
+        Ok(courses
+            .into_iter()
+            .map(|c| canvas_links::open_course(&secrets::NativeLinks, c))
+            .collect())
+    })
+    .await
 }
 
 /// 刪除科目
@@ -1712,19 +1722,11 @@ async fn save_setting(
     value: String,
     user_id: Option<String>,
 ) -> Result<(), String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("數據庫未初始化: {}", e))?;
-
-    let db = manager
-        .get_db()
-        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
-
-    let user = user_id.unwrap_or_else(|| "default_user".to_string());
-    db.save_setting(&key, &value, &user)
-        .map_err(|e| format!("保存設置失敗: {}", e))?;
-
-    Ok(())
+    with_db(move |db| {
+        let user = user_id.unwrap_or_else(|| "default_user".to_string());
+        canvas_links::save_setting(&secrets::NativeLinks, db, &key, &value, &user)
+    })
+    .await
 }
 
 /// 獲取設置
@@ -1733,17 +1735,14 @@ async fn get_setting(
     key: String,
     user_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    let manager = storage::get_db_manager()
-        .await
-        .map_err(|e| format!("數據庫未初始化: {}", e))?;
-
-    let db = manager
-        .get_db()
-        .map_err(|e| format!("數據庫連接失敗: {}", e))?;
-
-    let user = user_id.unwrap_or_else(|| "default_user".to_string());
-    db.get_setting(&key, &user)
-        .map_err(|e| format!("獲取設置失敗: {}", e))
+    with_db(move |db| {
+        let user = user_id.unwrap_or_else(|| "default_user".to_string());
+        let value = db
+            .get_setting(&key, &user)
+            .map_err(|e| format!("獲取設置失敗: {}", e))?;
+        Ok(value.map(|v| canvas_links::open_setting(&secrets::NativeLinks, &key, v, &user)))
+    })
+    .await
 }
 
 /// 獲取所有設置
@@ -3131,6 +3130,20 @@ pub fn run() {
                     eprintln!("數據庫初始化失敗: {}", e);
                 } else {
                     println!("數據庫初始化成功");
+                    // Off to the side: the app works with links that have
+                    // not moved yet.
+                    let moved = with_db(|db| {
+                        canvas_links::move_old_links(&secrets::NativeLinks, db)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await;
+                    match moved {
+                        Ok((0, 0)) => {}
+                        Ok((moved, left)) => println!(
+                            "[canvas_links] moved {moved} links to the credential store, {left} left"
+                        ),
+                        Err(e) => eprintln!("[canvas_links] moving links failed: {e}"),
+                    }
                 }
             });
 
@@ -3188,6 +3201,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            web_fetch::allow_site,
+            web_fetch::fetch_public_page,
             secrets::secure_store_load,
             secrets::secure_store_put,
             secrets::secure_store_remove,
@@ -3801,7 +3816,7 @@ async fn purge_course(id: String, user_id: Option<String>) -> Result<(), String>
     // the trash-aware verifier so the (now-gated) alive-only
     // `verify_course_ownership` doesn't reject with "找不到此課程".
     verify_course_ownership_including_trashed(&db, &id, &user)?;
-    db.purge_course(&id)
+    canvas_links::delete_courses(&secrets::NativeLinks, &db, |db| db.purge_course(&id))
         .map_err(|e| format!("永久刪除課程失敗: {}", e))?;
     Ok(())
 }
@@ -3882,8 +3897,10 @@ async fn hard_delete_trashed_older_than(
         .get_db()
         .map_err(|e| format!("數據庫連接失敗: {}", e))?;
     let user = user_id.unwrap_or_else(|| "default_user".to_string());
-    db.hard_delete_trashed_older_than(days, &user)
-        .map_err(|e| format!("永久清除過期垃圾桶失敗: {}", e))
+    canvas_links::delete_courses(&secrets::NativeLinks, &db, |db| {
+        db.hard_delete_trashed_older_than(days, &user)
+    })
+    .map_err(|e| format!("永久清除過期垃圾桶失敗: {}", e))
 }
 
 /// Phase 7 cp74.1: list every soft-deleted COURSE for the user. Mirrors

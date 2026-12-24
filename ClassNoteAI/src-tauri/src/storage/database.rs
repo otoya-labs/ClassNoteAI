@@ -32,6 +32,14 @@ pub fn drain_migration_notices() -> Vec<String> {
     }
 }
 
+/// A private Canvas feed link an older version wrote into a row.
+pub struct PlainCanvasLink {
+    /// `None` for the calendar link in the user's settings.
+    pub course_id: Option<String>,
+    pub user_id: String,
+    pub link: String,
+}
+
 /// 數據庫管理器
 pub struct Database {
     conn: Connection,
@@ -1172,6 +1180,85 @@ impl Database {
             Ok(course) => Ok(Some(course)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The stored `syllabus_info` of a course, trashed or not.
+    pub fn course_syllabus(&self, id: &str) -> SqlResult<Option<serde_json::Value>> {
+        let found = self.conn.query_row(
+            "SELECT syllabus_info FROM courses WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        match found {
+            Ok(text) => Ok(text.and_then(|t| serde_json::from_str(&t).ok())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ids of all courses whose `syllabus_info` has `marker` set.
+    pub fn courses_with_marked_link(&self, marker: &str) -> SqlResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM courses WHERE CASE WHEN json_valid(syllabus_info) \
+             THEN json_extract(syllabus_info, '$.' || ?1) END = 1",
+        )?;
+        let ids = stmt.query_map([marker], |row| row.get(0))?.collect();
+        ids
+    }
+
+    /// Canvas links still stored as plain text, for every user.
+    pub fn plain_canvas_links(&self) -> SqlResult<Vec<PlainCanvasLink>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, user_id, link FROM ( \
+                 SELECT id, user_id, CASE WHEN json_valid(syllabus_info) \
+                     THEN json_extract(syllabus_info, '$.canvas_announcements_rss') END AS link \
+                 FROM courses \
+                 UNION ALL \
+                 SELECT NULL, CASE WHEN key = 'app_settings' THEN 'default_user' \
+                     ELSE substr(key, 1, length(key) - length('::app_settings')) END, \
+                     CASE WHEN json_valid(value) \
+                     THEN json_extract(value, '$.integrations.canvas.calendar_rss') END \
+                 FROM settings WHERE key = 'app_settings' OR key LIKE '%::app_settings' \
+             ) WHERE typeof(link) = 'text' AND trim(link) <> ''",
+        )?;
+        let links = stmt
+            .query_map([], |row| {
+                Ok(PlainCanvasLink {
+                    course_id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    link: row.get(2)?,
+                })
+            })?
+            .collect();
+        links
+    }
+
+    /// Replace a link by the marker that it is in the credential store, in
+    /// one statement and only where the row still holds exactly that link.
+    pub fn mark_canvas_link_stored(&self, old: &PlainCanvasLink) -> SqlResult<usize> {
+        match &old.course_id {
+            Some(id) => self.conn.execute(
+                "UPDATE courses SET syllabus_info = json_set( \
+                     json_remove(syllabus_info, '$.canvas_announcements_rss'), \
+                     '$._classnote_canvas_rss_stored', json('true')) \
+                 WHERE id = ?1 AND json_valid(syllabus_info) \
+                   AND json_extract(syllabus_info, '$.canvas_announcements_rss') = ?2",
+                rusqlite::params![id, old.link],
+            ),
+            None => self.conn.execute(
+                "UPDATE settings SET value = json_set( \
+                     json_remove(value, '$.integrations.canvas.calendar_rss'), \
+                     '$.integrations.canvas.calendar_rss_stored', json('true')) \
+                 WHERE (key = ?1 OR (key = 'app_settings' AND ?2 = 'default_user')) \
+                   AND json_valid(value) \
+                   AND json_extract(value, '$.integrations.canvas.calendar_rss') = ?3",
+                rusqlite::params![
+                    Self::scoped_setting_key("app_settings", &old.user_id),
+                    old.user_id,
+                    old.link
+                ],
+            ),
         }
     }
 

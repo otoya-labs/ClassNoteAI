@@ -10,14 +10,15 @@
  * Atom 用 DOMParser 讀取 XML；
  * iCal 用 RFC 5545 line unfolding + key:value parser，純 string ops。
  *
- * Fetch 走 @tauri-apps/plugin-http 避開 webview CORS。
+ * Fetch 走 siteAccess（Rust 端），支援學校自己網域的 Canvas；網站要先經使用者允許。
  *
  * 不在這支做：
  *  - cache（看 canvasCacheService）
  *  - course 配對（看 PairingWizard / canvas_course_id 欄位）
  */
 
-import { httpFetch } from './httpClient';
+import { PermanentHttpError } from './httpClient';
+import { fetchSite } from './siteAccess';
 import { htmlToText } from '../utils/safeHtml';
 
 /* ════════════════════ types ════════════════════ */
@@ -409,10 +410,9 @@ function buildEvent(buf: IcsLine[]): CanvasCalendarEvent | null {
 /* ════════════════════ fetch wrappers ════════════════════ */
 
 async function fetchText(url: string): Promise<string> {
-    const res = await httpFetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/atom+xml, text/calendar, */*' },
-    }).catch(() => {
+    const res = await fetchSite(url, 'feed').catch((error) => {
+        // These say what to do and name the host at most.
+        if (error instanceof PermanentHttpError) throw error;
         // Native HTTP errors may contain the private feed URL.
         throw new Error('無法連線至 Canvas，請確認網路與訂閱網址。');
     });

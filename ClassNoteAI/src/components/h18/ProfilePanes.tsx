@@ -45,6 +45,7 @@ import { LOCAL_PROVIDER_ID, readLocalConnection } from '../../services/llm/provi
 import { credentialStoreName, keyStore } from '../../services/llm/keyStore';
 import { ChatGPTOAuthProvider } from '../../services/llm/providers/chatgpt-oauth';
 import { fetchCalendarFeed } from '../../services/canvasFeedService';
+import { allowSite } from '../../services/siteAccess';
 import { saveCanvasCache } from '../../services/canvasCacheService';
 import CanvasPairingWizard, { type PairingChanges } from './CanvasPairingWizard';
 import { keymapService, ShortcutConflictError } from '../../services/keymapService';
@@ -2736,6 +2737,7 @@ export function PIntegrations() {
         setPairingBusy(true);
         setPairingError(null);
         try {
+            await allowSite(calendarRss.trim(), 'feed');
             const feed = await fetchCalendarFeed(calendarRss.trim());
             saveCanvasCache('calendar:global', feed);
             const localCourses = await storageService.listCourses();
@@ -2816,7 +2818,12 @@ export function PIntegrations() {
                             update({
                                 integrations: {
                                     ...integrations,
-                                    canvas: { ...canvas, calendar_rss: v.trim() || undefined },
+                                    canvas: {
+                                        ...canvas,
+                                        calendar_rss: v.trim() || undefined,
+                                        // The user's edit decides, also when it empties the field.
+                                        calendar_rss_stored: undefined,
+                                    },
                                 },
                             })
                         }

@@ -19,6 +19,7 @@
  * (broadcast classnote-course-updated)，本頁監聽事件 reload。
  */
 
+import { allowSite } from '../../services/siteAccess';
 import { calendarDate, scheduleDatePrefix } from '../../utils/calendarDate';
 import { useEffect, useRef, useState, type ReactNode, type SetStateAction } from 'react';
 import { parseWeekdaysFromTime } from './weekParse';
@@ -510,12 +511,16 @@ function CourseEditor({
                 updated_at: new Date().toISOString(),
             };
 
+            if (nextSyllabus.canvas_announcements_rss) {
+                await allowSite(nextSyllabus.canvas_announcements_rss, 'feed');
+            }
             await storageService.saveCourse(next);
             onBack();
         } catch (err) {
             console.error('[CourseEditPage] save failed:', err);
             setError(
-                (err as Error)?.message || '儲存失敗，請查看 console。',
+                // Native commands reject with plain strings.
+                (typeof err === 'string' && err) || (err as Error)?.message || '儲存失敗，請查看 console。',
             );
             setSaving(false);
         }

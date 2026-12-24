@@ -105,6 +105,19 @@ vi.mock('@tauri-apps/plugin-http', () => ({
     })),
 }));
 
+// Pasted sites are read by a native command. Tests that care about the
+// response stub the HTTP plugin, so send these requests through it as well.
+// `siteAccess.test.ts` covers the native path.
+vi.mock('../services/siteAccess', async () => {
+    const { fetch } = await import('@tauri-apps/plugin-http');
+    const { httpFetch } = await import('../services/httpClient');
+    return {
+        allowSite: vi.fn(() => Promise.resolve()),
+        fetchSite: vi.fn((url: string, _kind: string, signal?: AbortSignal) =>
+            httpFetch(url, { method: 'GET', signal, transport: fetch })),
+    };
+});
+
 // Mock localStorage
 const localStorageMock = (() => {
     let store: Record<string, string> = {};
