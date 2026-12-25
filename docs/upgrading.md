@@ -24,4 +24,4 @@ The app checks for updates when it starts and installs them if you leave it idle
 
 ## Going back from 0.7.4 to 0.7.3
 
-The 0.7.4 pre-releases move keys and sign-ins to the system's credential store. After going back to 0.7.3 you need to enter them again.
+Version 0.7.4 moves keys, sign-ins and Canvas links to the system's credential store. After going back to 0.7.3 you need to enter them again.
