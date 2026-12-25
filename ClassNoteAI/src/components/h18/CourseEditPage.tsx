@@ -511,10 +511,27 @@ function CourseEditor({
                 updated_at: new Date().toISOString(),
             };
 
-            if (nextSyllabus.canvas_announcements_rss) {
-                await allowSite(nextSyllabus.canvas_announcements_rss, 'feed');
+            // A "no" only concerns the announcements link. Everything else is
+            // saved, and the course keeps the link it had.
+            const link = nextSyllabus.canvas_announcements_rss;
+            const storedLink = original.syllabus_info?.canvas_announcements_rss;
+            let declined: string | undefined;
+            if (link) {
+                try {
+                    await allowSite(link, 'feed');
+                } catch (err) {
+                    declined = (err as Error).message;
+                    nextSyllabus.canvas_announcements_rss = storedLink;
+                }
             }
             await storageService.saveCourse(next);
+            if (declined && link !== storedLink?.trim()) {
+                setOriginal(next);
+                setError(`其他修改已儲存，公告連結沒有儲存：${declined}`);
+                setSaving(false);
+                return;
+            }
+            if (declined) toastService.warning('課程已儲存，但目前讀不到公告', declined);
             onBack();
         } catch (err) {
             console.error('[CourseEditPage] save failed:', err);
