@@ -16,17 +16,11 @@ import { storageService } from '../../services/storageService';
 import { toastService } from '../../services/toastService';
 import type { AppSettings } from '../../types';
 
-const isGroup = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value);
-
-/** Like `{ ...stored, ...patch }`, but keeps the stored values inside each group. */
-function mergeIntoStored(stored: AppSettings, patch: Partial<AppSettings>): AppSettings {
-    const current = stored as unknown as Record<string, unknown>;
-    const merged = Object.entries(patch).map(([key, value]) => [
-        key, isGroup(value) && isGroup(current[key]) ? { ...current[key], ...value } : value,
-    ]);
-    return { ...stored, ...Object.fromEntries(merged) };
-}
+/**
+ * What to change. The function form gets the stored settings, so it can also be
+ * used before they have loaded.
+ */
+type SettingsPatch = Partial<AppSettings> | ((stored: AppSettings) => Partial<AppSettings>);
 
 export function useAppSettings() {
     const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -81,25 +75,22 @@ export function useAppSettings() {
             window.removeEventListener('classnote-settings-changed', onChange);
     }, [reload]);
 
-    const update = useCallback(async (patch: Partial<AppSettings>) => {
+    const update = useCallback(async (change: SettingsPatch) => {
+        // An object was built from what the caller could see. Without the
+        // stored settings that is made of defaults, and saving it would
+        // replace stored values the user did not touch.
+        const known = typeof change === 'function' || settingsRef.current !== null;
+        if (!settingsRef.current) await reload();
         // cp75.9: use ref'd latest, not the closure-captured `settings`.
         // `reload` never changes → callback identity is stable so
         // subscribers don't re-render needlessly.
-        let baseline = settingsRef.current;
-        let next: AppSettings;
-        if (baseline) {
-            next = { ...baseline, ...patch };
-        } else {
-            // Changed before the first load has finished. The caller built the
-            // patch without the stored values, so keep those next to it.
-            await reload();
-            baseline = settingsRef.current;
-            if (!baseline) {
-                toastService.error('設定未儲存', '請重試。');
-                return;
-            }
-            next = mergeIntoStored(baseline, patch);
+        const baseline = settingsRef.current;
+        if (!baseline || !known) {
+            toastService.error('設定未儲存', '剛才還沒讀到已存的設定，請再改一次。');
+            return;
         }
+        const patch = typeof change === 'function' ? change(baseline) : change;
+        const next = { ...baseline, ...patch } as AppSettings;
         setSettings(next);
         settingsRef.current = next;
         try {

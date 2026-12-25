@@ -273,11 +273,11 @@ export default function H18DeepApp({ onRequestClose }: H18DeepAppProps) {
     // ─── theme toggle (persist) ─────────────────────────────────────
     const toggleTheme = useCallback(() => {
         const next = theme === 'light' ? 'dark' : 'light';
-        return update({
+        return update((stored) => ({
             theme: next,
-            appearance: { ...settings?.appearance, themeMode: next },
-        });
-    }, [theme, settings?.appearance, update]);
+            appearance: { ...stored.appearance, themeMode: next },
+        }));
+    }, [theme, update]);
 
     // ─── nav handler ────────────────────────────────────────────────
     const handleNav = useCallback((target: H18ActiveNav | 'add') => {

@@ -64,12 +64,9 @@ export default function H18RecordingPage({
     });
     const setLayout = (next: RecLayout) => {
         setLayoutState(next);
-        void updateSettings({
-            appearance: {
-                ...(settings?.appearance || {}),
-                recordingLayout: next,
-            },
-        });
+        void updateSettings((stored) => ({
+            appearance: { ...stored.appearance, recordingLayout: next },
+        }));
     };
     const [followMode, setFollowMode] = useState(true);
     const [notesOpen, setNotesOpen] = useState(false);

@@ -14,7 +14,7 @@
  *  - PData 回收桶列表 → 顯示真資料 (storageService.listTrashed*)
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../../services/authService';
 import { audioDeviceService } from '../../services/audioDeviceService';
@@ -30,7 +30,7 @@ import {
 } from '../../services/gemmaSidecar';
 import { confirmService } from '../../services/confirmService';
 import { toastService } from '../../services/toastService';
-import type { Course, Lecture } from '../../types';
+import type { AppSettings, Course, Lecture } from '../../types';
 import { useAppSettings } from './useAppSettings';
 import LayoutPreviewSVG, { type Variant } from './LayoutPreviewSVG';
 import {
@@ -112,17 +112,36 @@ function useProviderStatus(providerId: string) {
 
 /* ────────── primitives ───────── */
 
+/** Whether the stored settings are there for the controls below to build on. */
+const SettingsReady = createContext(true);
+
 /**
- * A settings page. Its controls build on the stored values, so none of them can
- * be used until those have loaded. `display: contents` keeps the layout as is.
+ * A settings page. Its settings cannot be changed until the stored ones have
+ * been read: the page shows defaults until then, and saving one change would
+ * store those as well. Buttons that have nothing to do with settings still work.
  */
-function SettingsPane({ loading, children }: { loading: boolean; children: ReactNode }) {
+function SettingsPane({ settings, loading, reload, children }: {
+    settings: AppSettings | null;
+    loading: boolean;
+    reload: () => Promise<void>;
+    children: ReactNode;
+}) {
     return (
-        <div>
-            <fieldset disabled={loading} style={{ display: 'contents' }}>
+        <SettingsReady.Provider value={settings !== null}>
+            <div>
+                {settings === null && !loading && (
+                    <div
+                        role="alert"
+                        className={s.modalErrorBox}
+                        style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}
+                    >
+                        <span style={{ flex: 1 }}>讀不到已存的設定。這一頁顯示的是預設值，暫時不能修改。</span>
+                        <PBtn onClick={() => void reload()}>重新讀取</PBtn>
+                    </div>
+                )}
                 {children}
-            </fieldset>
-        </div>
+            </div>
+        </SettingsReady.Provider>
     );
 }
 
@@ -171,9 +190,11 @@ export function PSelect({
     options: string[];
     onChange?: (v: string) => void;
 }) {
+    const ready = useContext(SettingsReady);
     return (
         <select
             value={value}
+            disabled={!ready}
             onChange={(e) => onChange?.(e.target.value)}
             className={s.select}
         >
@@ -197,10 +218,11 @@ export function PToggle({
     label?: string;
     onChange?: (v: boolean) => void;
 }) {
+    const ready = useContext(SettingsReady);
     return (
         <button
             type="button"
-            disabled={disabled}
+            disabled={disabled || !ready}
             onClick={() => onChange?.(!on)}
             className={`${s.toggle} ${on ? s.toggleOn : ''}`}
             aria-pressed={on}
@@ -251,8 +273,10 @@ export function PInput({
     monospace?: boolean;
     wide?: boolean;
 }) {
+    const ready = useContext(SettingsReady);
     return (
         <input
+            disabled={!ready}
             type={secret ? 'password' : 'text'}
             autoComplete={secret ? 'off' : undefined}
             value={value}
@@ -272,12 +296,14 @@ export function PSeg<T extends string>({
     options: { value: T; label: string }[];
     onChange?: (v: T) => void;
 }) {
+    const ready = useContext(SettingsReady);
     return (
         <div className={s.seg}>
             {options.map((o) => (
                 <button
                     key={o.value}
                     type="button"
+                    disabled={!ready}
                     onClick={() => onChange?.(o.value)}
                     className={`${s.segBtn} ${o.value === value ? s.segBtnActive : ''}`}
                 >
@@ -428,7 +454,7 @@ interface TranscriptionStatus {
 }
 
 export function PTranscribe() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, update } = useAppSettings();
     const [status, setStatus] = useState<TranscriptionStatus | null>(null);
     const [statusError, setStatusError] = useState(false);
     const [downloading, setDownloading] = useState<TranscriptionVariant | null>(null);
@@ -529,7 +555,7 @@ export function PTranscribe() {
                                 downloading={downloading === v.variant}
                                 progress={downloading === v.variant ? progress : undefined}
                                 actionLabel={v.bytes_on_disk > 0 ? '繼續下載' : '下載'}
-                                onSelect={loading ? undefined : () => void update({
+                                onSelect={!settings ? undefined : () => void update({
                                     experimental: { ...settings?.experimental, parakeetVariant: v.variant },
                                 })}
                                 onDownload={downloading ? undefined : () => void download(v.variant)}
@@ -749,7 +775,7 @@ function SubtitleDisplayMode({ sub, update }: {
 }
 
 export function PTranslate() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const t = settings?.translation;
     const sub = settings?.subtitle;
 
@@ -959,7 +985,7 @@ export function PTranslate() {
     };
 
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader
                 title="翻譯服務"
                 hint="預設由本機 TranslateGemma 翻譯。選擇 Google 後，字幕文字會傳送至 Google，即使未填 API 金鑰也會傳送。"
@@ -1221,7 +1247,7 @@ function currentUsage() {
 }
 
 export function PCloud() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const [usage, setUsage] = useState(currentUsage);
     useEffect(() => {
         const refresh = () => setUsage(currentUsage());
@@ -1243,7 +1269,7 @@ export function PCloud() {
     const setupProvider = setupId ? PROVIDERS.find((p) => p.id === setupId) ?? null : null;
 
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader
                 title="AI 服務"
                 hint="選擇雲端或本機模型，供摘要、問答、關鍵字、課綱和 PDF 文字辨識使用。"
@@ -1742,14 +1768,14 @@ export function PAppearance({
     onToggleTheme: () => void;
     applyTheme: (t: 'light' | 'dark') => void;
 }) {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const appearance = settings?.appearance || {};
     const homeLayout: Variant = (appearance.layout as Variant) || 'A';
     const homeOpt =
         HOME_LAYOUT_OPTS.find((o) => o.v === homeLayout) || HOME_LAYOUT_OPTS[0];
     const followSystem = appearance.themeMode === 'system';
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader
                 title="介面與顯示"
                 hint="調整首頁佈局和主題。"
@@ -1790,6 +1816,7 @@ export function PAppearance({
                     <button
                         key={opt.v}
                         type="button"
+                        disabled={settings === null}
                         className={`${s.layoutCard} ${homeLayout === opt.v ? s.layoutCardActive : ''}`}
                         onClick={() =>
                             update({
@@ -1989,7 +2016,7 @@ const FONT_SIZE_OPTIONS = [
 ] as const;
 
 export function PAudio() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const sub = settings?.subtitle;
     const audioCfg = settings?.audio;
 
@@ -2035,7 +2062,7 @@ export function PAudio() {
         FONT_SIZE_OPTIONS.find((o) => o.value === fontSize)?.label || '標準';
 
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader
                 title="音訊與字幕"
                 hint="選擇錄音用的麥克風，調整字幕字級與雙語顯示。"
@@ -2062,6 +2089,7 @@ export function PAudio() {
                 right={
                     <select
                         aria-label="輸入裝置"
+                        disabled={settings === null}
                         className={s.select}
                         style={{ maxWidth: 'min(300px, 36vw)' }}
                         value={currentDevice}
@@ -2729,7 +2757,7 @@ export function PData() {
  * ════════════════════════════════════════════════════════════════ */
 
 export function PIntegrations() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const calendarRss =
         settings?.integrations?.canvas?.calendar_rss ?? '';
     const integrations = settings?.integrations || {};
@@ -2806,7 +2834,7 @@ export function PIntegrations() {
     };
 
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader
                 title="整合"
                 hint="連結 Canvas 行事曆，查看課程活動與作業期限。"
@@ -2892,7 +2920,7 @@ export function PIntegrations() {
  * ════════════════════════════════════════════════════════════════ */
 
 export function PAbout() {
-    const { settings, loading, update } = useAppSettings();
+    const { settings, loading, update, reload } = useAppSettings();
     const updates = settings?.updates;
     const promptUpdate = useUpdatePrompt();
     const setPreferences = (patch: { autoCheck?: boolean; autoInstall?: boolean; autoDownload?: boolean }) => {
@@ -3020,7 +3048,7 @@ export function PAbout() {
     };
 
     return (
-        <SettingsPane loading={loading}>
+        <SettingsPane settings={settings} loading={loading} reload={reload}>
             <PHeader title="關於與更新" />
 
             {/* Hero update card — 對應 prototype L2934 */}
