@@ -780,12 +780,32 @@ export class AudioRecorder {
     }
 
     if (this.audioContext && this.audioContext.state === 'suspended') {
+      this.reconnectSource();
       await this.audioContext.resume();
       console.log('[AudioRecorder] AudioContext 已恢復');
     }
 
     this.setStatus('recording');
     console.log('[AudioRecorder] 錄製已恢復');
+  }
+
+  /**
+   * 續錄前換一個新的來源節點，接同一支麥克風。
+   *
+   * 暫停時 WebKit 還會替舊節點留住約 1.3 秒的聲音。比這更短的暫停，舊節點會先
+   * 播暫停期間的聲音，再用快 5% 的速度追上現在；新節點從現在開始。
+   */
+  private reconnectSource(): void {
+    if (!this.audioContext || !this.mediaStream || !this.processorNode) return;
+    try {
+      const source = this.audioContext.createMediaStreamSource(this.mediaStream);
+      source.connect(this.processorNode);
+      this.sourceNode?.disconnect();
+      this.sourceNode = source;
+    } catch (error) {
+      // 沒有新節點就沿用舊的：聲音會快一小段，但不會斷。
+      console.warn('[AudioRecorder] 無法重接麥克風來源，沿用原本的:', error);
+    }
   }
 
   /**

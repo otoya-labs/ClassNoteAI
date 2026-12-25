@@ -32,6 +32,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { authService } from '../authService';
+import { adoptOldConnections } from './localConnection';
 
 // cp75.3 — multi-user-aware. Layout is `llm.<userId>.<providerId>.<field>`
 // (was `llm.<providerId>.<field>` — single shared bucket leaked API keys
@@ -603,6 +604,7 @@ async function completePendingSweeps(swept: string[]): Promise<void> {
 
 async function loadAndMigrate(load: Promise<Record<string, string> | null>): Promise<number> {
     const vault = await load;
+    adoptOldConnections(vault);
     const swept = adoptVault(vault);
     await completePendingSweeps(swept);
     const migrated = await migrateLegacy();
@@ -694,7 +696,10 @@ async function runInit(): Promise<KeyStoreInitResult> {
     // Listening for other windows' changes does not touch the store.
     void watchOtherWindows();
 
-    const hadLegacy = listLegacyKeys().length > 0;
+    const legacyKeys = listLegacyKeys();
+    const hadLegacy = legacyKeys.length > 0;
+    // Newer than a copy in the store, and readable even if the store is not.
+    adoptOldConnections(Object.fromEntries(legacyKeys.map((k) => [k, legacyRead(k)])));
     if (!hadLegacy && !storeInUse()) {
         // No marker ⇒ nothing was ever put in the store (the marker is
         // written and verified before every write), so there is nothing

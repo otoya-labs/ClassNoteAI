@@ -205,6 +205,11 @@ if ($channel -ne 'stable') {
     node "$PSScriptRoot\profile.mjs" seed $appPath $channel $baseline
     if ($LASTEXITCODE -ne 0) { throw 'Preparing the test profile failed.' }
 }
+if ($env:SMOKE_DATA -eq 'true') {
+    if ($channel -ne 'stable') { throw 'The full data check only supports the stable channel.' }
+    node "$PSScriptRoot\data.mjs" seed $appPath $baseline $shots
+    if ($LASTEXITCODE -ne 0) { throw 'Preparing the test data failed.' }
+}
 Wait-Release
 if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -Name classnoteai -ErrorAction SilentlyContinue)) {
     throw 'Baseline changed or launched before observation.'
@@ -253,6 +258,12 @@ try {
         $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to $channel $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
+        if ($env:SMOKE_DATA -eq 'true') {
+            node "$PSScriptRoot\data.mjs" check $appPath $expected $shots $app.Id
+            if ($LASTEXITCODE -ne 0) { throw 'The user data did not survive the update.' }
+            Save-Screenshot "upgrade-$variant-3-data-$expected"
+            return
+        }
         if ($channel -eq 'stable') {
             Save-HomeScreenshot $app "upgrade-$variant-3-home-$expected"
             return

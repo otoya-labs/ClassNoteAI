@@ -89,7 +89,7 @@ describe('local OpenAI-compatible provider', () => {
     configure();
     await expect(discoverLocalModels(url)).rejects.toThrow();
     expect((await testLocalChat({ endpoint: url, model })).ok).toBe(false);
-    keyStore.set(LOCAL_PROVIDER_ID, 'connection', JSON.stringify({ endpoint: url, model }));
+    localStorage.setItem('classnote-local-ai:default_user', JSON.stringify({ endpoint: url, model }));
     expect(await resolveActiveProvider()).toBeNull();
     await expect(chat([{ role: 'user', content: 'CS 101' }])).rejects.toMatchObject({ kind: 'auth' });
     expect(http).not.toHaveBeenCalled();
