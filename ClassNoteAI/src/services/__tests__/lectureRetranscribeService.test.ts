@@ -292,6 +292,21 @@ describe('transcriptRepairHint', () => {
         expect(transcriptRepairHint('lec', 2434, live(2420), true)).toEqual({ kind: 'flag' });
     });
 
+    it('完全沒有字幕：錄音再短也提示，例如中斷後還原的 55 秒錄音', () => {
+        expect(transcriptRepairHint('lec', 55, [], true)).toEqual({ kind: 'tail', missingSec: 55 });
+        expect(transcriptRepairHint('lec', 59.6, [], true)).toEqual({ kind: 'tail', missingSec: 60 });
+    });
+
+    it('有字幕的短錄音照舊：句尾的空檔不提示', () => {
+        expect(transcriptRepairHint('lec', 55, live(3), true)).toBeNull();
+    });
+
+    it('完全沒有字幕，但沒有錄音或長度未知：不提示', () => {
+        expect(transcriptRepairHint('lec', 55, [], false)).toBeNull();
+        expect(transcriptRepairHint('lec', undefined, [], true)).toBeNull();
+        expect(transcriptRepairHint('lec', 0, [], true)).toBeNull();
+    });
+
     it('沒有錄音就沒有東西可以補', () => {
         markTranscriptIncomplete('lec');
         expect(transcriptRepairHint('lec', 2434, live(10), false)).toBeNull();

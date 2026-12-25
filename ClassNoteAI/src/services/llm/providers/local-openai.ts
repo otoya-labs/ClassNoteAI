@@ -1,35 +1,18 @@
+import { authService } from '../../authService';
 import { httpFetch } from '../../httpClient';
 import { keyStore } from '../keyStore';
+import {
+  LOCAL_PROVIDER_ID, loadConnection, localEndpoint, storeConnection, type LocalConnection,
+} from '../localConnection';
 import { completeOpenAICompatible, streamOpenAICompatible, type OpenAICompatConfig } from '../openai-compat';
 import { LLMError, type LLMModelInfo, type LLMProvider, type LLMRequest } from '../types';
 
-export const LOCAL_PROVIDER_ID = 'local-openai';
+export { LOCAL_PROVIDER_ID, localEndpoint, type LocalConnection };
 export const DEFAULT_LOCAL_ENDPOINT = 'http://127.0.0.1:1234/v1';
 export const LOCAL_TEST_PROMPT = '請只回覆 OK。';
 
-export interface LocalConnection {
-  endpoint: string;
-  model: string;
-}
-
-// Restrict both model discovery and inference, including restored settings.
-// Resolve "localhost" to a literal loopback address rather than consulting DNS.
-export function localEndpoint(value: string): string {
-  const match = /^http:\/\/(?:localhost|127\.0\.0\.1):(\d{1,5})\/v1\/?$/i.exec(value.trim());
-  if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535) {
-    throw new LLMError('請輸入本機網址，例如 http://127.0.0.1:1234/v1。', 'provider', LOCAL_PROVIDER_ID);
-  }
-  return 'http://127.0.0.1:' + Number(match[1]) + '/v1';
-}
-
 export function readLocalConnection(): LocalConnection | null {
-  try {
-    const data = JSON.parse(keyStore.get(LOCAL_PROVIDER_ID, 'connection') ?? 'null');
-    if (typeof data?.model !== 'string' || !data.model.trim()) return null;
-    return { endpoint: localEndpoint(data.endpoint), model: data.model.trim() };
-  } catch {
-    return null;
-  }
+  return loadConnection(authService.getUserIdSegment());
 }
 
 export function saveLocalConnection(connection: LocalConnection | null): void {
@@ -37,11 +20,13 @@ export function saveLocalConnection(connection: LocalConnection | null): void {
     const endpoint = localEndpoint(connection.endpoint);
     const model = connection.model.trim();
     if (!model) throw new Error('請選擇模型。');
-    keyStore.set(LOCAL_PROVIDER_ID, 'connection', JSON.stringify({ endpoint, model }));
+    storeConnection(authService.getUserIdSegment(), { endpoint, model });
     const stored = readLocalConnection();
     if (stored?.endpoint !== endpoint || stored.model !== model) throw new Error('無法儲存本機模型設定。');
   } else {
-    keyStore.clear(LOCAL_PROVIDER_ID, 'connection');
+    storeConnection(authService.getUserIdSegment(), null);
+    // Left there by a version up to 0.7.4.
+    if (keyStore.has(LOCAL_PROVIDER_ID, 'connection')) keyStore.clear(LOCAL_PROVIDER_ID, 'connection');
     if (readLocalConnection()) throw new Error('無法清除本機模型設定。');
   }
 }

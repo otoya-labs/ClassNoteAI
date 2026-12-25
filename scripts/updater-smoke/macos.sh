@@ -26,6 +26,8 @@ echo "SMOKE_SHOTS=$work/screenshots" >> "$GITHUB_ENV"
 baseline=$SMOKE_BASELINE
 expected=$SMOKE_TARGET
 channel=${SMOKE_CHANNEL:-stable}
+data=${SMOKE_DATA:-false}
+[[ "$data" != true || "$channel" == stable ]] || fail "The full data check only supports the stable channel"
 case "$channel" in
   stable) feed="$base/latest/download/latest.json" ;;
   alpha|beta) feed="https://otoya-labs.github.io/ClassNoteAI/updater/$channel/latest.json" ;;
@@ -49,7 +51,14 @@ else node -e '
 fi
 fetch "$base/download/v$baseline/latest.json" "$work/old/latest.json"
 extract "$baseline" "$work/old"
-app="$work/old/ClassNoteAI.app"
+place="$work/old"
+if [[ "${SMOKE_IN_APPLICATIONS:-false}" == true ]]; then
+  # Where users keep it. Only possible on a clean runner.
+  [[ ! -e /Applications/ClassNoteAI.app ]] || fail "Refusing to replace an installed app"
+  mv "$work/old/ClassNoteAI.app" /Applications/
+  place=/Applications
+fi
+app="$place/ClassNoteAI.app"
 exe=$( /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" )
 [[ "$exe" == classnoteai ]] || fail "Unexpected executable name"
 binary="$app/Contents/MacOS/$exe"
@@ -60,7 +69,12 @@ if pgrep -x "$exe" >/dev/null; then exit 1; fi
 # The profile first: a problem there shows even before the target is public.
 if [[ "$channel" != stable ]]; then
   node scripts/updater-smoke/profile.mjs seed "$binary" "$channel" "$baseline"
-  [[ "$(version_of "$work/old")" == "$baseline" ]] || fail "The baseline changed before the observation"
+  [[ "$(version_of "$place")" == "$baseline" ]] || fail "The baseline changed before the observation"
+  codesign --verify --deep --strict "$app"
+fi
+if [[ "$data" == true ]]; then
+  node scripts/updater-smoke/data.mjs seed "$binary" "$baseline" "$work/screenshots"
+  [[ "$(version_of "$place")" == "$baseline" ]] || fail "The baseline changed before the observation"
   codesign --verify --deep --strict "$app"
 fi
 for ((i=0;i<32;i++)); do
@@ -85,7 +99,7 @@ echo "Launched original $baseline PID $original"
 for ((i=0;i<100;i++)); do
   sleep 3
   if kill -0 "$original" 2>/dev/null; then continue; fi
-  [[ "$(version_of "$work/old" 2>/dev/null || true)" == "$expected" ]] || continue
+  [[ "$(version_of "$place" 2>/dev/null || true)" == "$expected" ]] || continue
   pid=$(pgrep -x "$exe" | head -n1 || true)
   [[ -n "$pid" && "$pid" != "$original" ]] || continue
   [[ "$(ps -p "$pid" -o comm=)" == "$binary" ]] || continue
@@ -94,12 +108,16 @@ for ((i=0;i<100;i++)); do
   sleep 12
   [[ "$(ps -p "$pid" -o comm=)" == "$binary" ]] || fail "The updated app did not stay open"
   shot "upgrade-2-restarted-$expected"
-  result="macOS arm64 original $baseline (PID $original) automatically upgraded to $channel $expected (PID $pid). Both signatures verified, binary matched, alive after 12s."
+  result="macOS arm64 original $baseline (PID $original) automatically upgraded to $channel $expected (PID $pid). Both signatures verified, binary matched, alive after 12s. Location: $([[ "$place" == /Applications ]] && echo /Applications || echo temporary folder)."
   echo "$result" | tee -a "$GITHUB_STEP_SUMMARY"
   if [[ "$channel" != stable ]]; then
     node scripts/updater-smoke/profile.mjs check "$binary" "$channel" "$expected" "$pid"
     shot "upgrade-3-home-$expected"
     echo "Still there after the update: the sign-in, the course, the $channel channel and the finished setup. Recordings, subtitles and notes are not checked." >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if [[ "$data" == true ]]; then
+    node scripts/updater-smoke/data.mjs check "$binary" "$expected" "$work/screenshots" "$pid"
+    shot "upgrade-3-data-$expected"
   fi
   exit 0
 done

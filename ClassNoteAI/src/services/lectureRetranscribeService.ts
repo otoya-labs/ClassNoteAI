@@ -76,6 +76,7 @@ const rebuiltIdPrefix = (lectureId: string) => `sub-${lectureId}-r`;
 
 /**
  * 錄音尾端有多少秒沒有字幕；不到門檻、沒有錄音或長度未知時回 0。
+ * 完全沒有字幕時不看門檻，回整段錄音的長度。
  *
  * 已經整堂重轉過的課堂一律回 0：重轉之後尾端還是沒有字幕，代表那段本來
  * 就沒有人講話，再提示一次只會讓使用者白等。
@@ -86,6 +87,8 @@ export function untranscribedTailSec(
     hasAudio: boolean,
 ): number {
     if (!hasAudio || !durationSec || durationSec <= 0) return 0;
+    // 一句都沒有就不是句尾的空檔，錄音再短也該能補（例如中斷後還原的錄音）。
+    if (subtitles.length === 0) return Math.max(1, Math.round(durationSec));
     if (subtitles.some((s) => s.id && s.lecture_id && s.id.startsWith(rebuiltIdPrefix(s.lecture_id)))) {
         return 0;
     }
