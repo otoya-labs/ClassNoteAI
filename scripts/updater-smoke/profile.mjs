@@ -6,8 +6,11 @@
 // seed:  sign in, add a course and choose the channel in the baseline app, the
 //        way a user does, then close it.
 // check: close the updated app, open it again and make sure the user, the
-//        course and the channel are still there. Leaves the app open so the
-//        caller can take a picture.
+//        course, the channel and the finished setup are still there. Leaves the
+//        app open so the caller can take a picture.
+//
+// The test data has no lectures, so a pass says nothing about recordings,
+// subtitles or notes.
 //
 // Only for the throwaway profile of a GitHub-hosted runner.
 import assert from 'node:assert/strict';
@@ -28,6 +31,7 @@ const SETTINGS_KEY = `${USER}::app_settings`;
 const dataDir = process.platform === 'win32'
   ? join(process.env.APPDATA, 'com.classnoteai')
   : join(homedir(), 'Library', 'Application Support', 'com.classnoteai');
+const setupFile = join(dataDir, 'setup_complete.json');
 const attachFile = join(dataDir, 'agent-bridge.json');
 const marker = join(process.env.RUNNER_TEMP, 'updater-smoke-course.txt');
 
@@ -58,9 +62,6 @@ async function clickText(text) {
 }
 
 async function open() {
-  mkdirSync(dataDir, { recursive: true });
-  // Skips the first-run setup, which downloads a speech model.
-  writeFileSync(join(dataDir, 'setup_complete.json'), '{"complete":true}');
   rmSync(attachFile, { force: true });
   const app = spawn(executable, [], {
     cwd: dirname(executable),
@@ -110,6 +111,9 @@ const writeDirectly = () => withDatabase((db) => {
     .run('update-check', USER, COURSE, now, now);
 });
 
+/** Without this file the app shows the first-run setup instead of the courses. */
+const verifySetup = () => assert(existsSync(setupFile), 'setup_complete.json is missing');
+
 /** Returns the id of the one course. */
 const verify = () => withDatabase((db) => {
   assert.equal(readSettings(db).updates?.channel, channel, 'The update channel is not stored');
@@ -122,6 +126,10 @@ const verify = () => withDatabase((db) => {
 
 if (mode === 'seed') {
   const throughTheApp = !/^0\.7\.[0-3]$/.test(version);
+  // Skips the first-run setup, which downloads a speech model. Only here: when
+  // checking, a missing file has to stay missing.
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(setupFile, '{"complete":true}');
   const app = await open();
   await type(agentId('auth.username'), USER);
   await click(agentId('auth.submit'));
@@ -143,6 +151,7 @@ if (mode === 'seed') {
   }
   await close(app);
   if (!throughTheApp) writeDirectly();
+  verifySetup();
   writeFileSync(marker, verify());
   console.log(`Signed in to ${version}, added a course and chose the ${channel} channel ${throughTheApp ? 'in the app' : 'in its database'}.`);
 } else {
@@ -151,11 +160,13 @@ if (mode === 'seed') {
   if (alive(pid)) process.kill(pid);
   for (let i = 0; i < 40 && alive(pid); i++) await sleep(500);
   assert(!alive(pid), 'The updated app did not close');
+  verifySetup();
   await open();
   // Still signed in: the course is on the home page without a login.
   await waitFor(`button[aria-label="${COURSE}"]`);
+  verifySetup();
   assert.equal(verify(), readFileSync(marker, 'utf8'), 'The course was replaced');
   await sleep(3_000);
-  console.log(`Opened ${version}: still signed in, same course, still on the ${channel} channel.`);
+  console.log(`Opened ${version}: still signed in, same course, still on the ${channel} channel, setup still finished.`);
 }
 process.exit(0);

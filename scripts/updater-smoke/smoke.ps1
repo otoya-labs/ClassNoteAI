@@ -260,7 +260,7 @@ try {
         node "$PSScriptRoot\profile.mjs" check $appPath $channel $expected $app.Id
         if ($LASTEXITCODE -ne 0) { throw 'The user data did not survive the update.' }
         Save-Screenshot "upgrade-$variant-3-home-$expected"
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Still signed in after the update, with the same course and the $channel channel."
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Still there after the update: the sign-in, the course, the $channel channel and the finished setup. Recordings, subtitles and notes are not checked."
         return
     } while ((Get-Date) -lt $deadline)
     throw "No responsive upgraded window. Expected $expected, found $(Get-AppVersion $appPath)."

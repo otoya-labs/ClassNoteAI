@@ -42,7 +42,9 @@ gh workflow run updater-smoke-macos.yml -R otoya-labs/ClassNoteAI -f channel=alp
 gh workflow run updater-smoke.yml       -R otoya-labs/ClassNoteAI -f target=0.7.4-alpha.4 -f mode=fresh
 ```
 
-加了 `channel=alpha` 或 `beta`，會先在舊版登入、建一門課、切到那個頻道，再看它自己更新；重開後檢查登入、課程和頻道都還在。0.7.2、0.7.3 不能用自動化選選單，課程和頻道會直接寫進測試用的資料庫。
+加了 `channel=alpha` 或 `beta`，會先在舊版登入、建一門課、切到那個頻道，再看它自己更新；重開後檢查登入、課程、頻道和設定完成紀錄（`setup_complete.json`）都還在。0.7.2、0.7.3 不能用自動化選選單，課程和頻道會直接寫進測試用的資料庫。
+
+**綠燈只保證這四樣：登入、一門課、更新頻道、設定完成紀錄。** 測試資料裡沒有課堂，所以不保證錄音、字幕和筆記還在；這些要另外手動看。不填 `channel` 時不檢查資料，只看更新有沒有裝好、重開後有沒有繼續開著。
 
 - `mode=upgrade`：裝 0.7.3 → 看它自己變成 0.7.4。`mode=fresh`：乾淨機器直接裝 0.7.4、開起來。`both` 兩段都跑。
 - 算過：每個工作都是綠的，執行頁的摘要有一行 `... to stable 0.7.4 ... responsive restart` 或 `fresh install of 0.7.4 ...`。

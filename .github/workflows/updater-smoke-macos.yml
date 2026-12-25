@@ -26,7 +26,7 @@ on:
         required: true
         default: '0.7.3'
       channel:
-        description: stable updates by itself; alpha and beta first sign in, add a course and choose that channel, then check that the data survived
+        description: stable updates by itself; alpha and beta first sign in, add a course and choose that channel, then check that those and the finished setup are still there
         type: choice
         options: [stable, alpha, beta]
         default: stable
