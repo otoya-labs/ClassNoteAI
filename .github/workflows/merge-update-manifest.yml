@@ -313,7 +313,8 @@ jobs:
           if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             OLD=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             if [[ "$OLD" != "$TAG" ]]; then
-              [[ "$OLD" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              [[ "$OLD" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+                { echo "::error::The current public release is not a stable version. Nothing was published."; exit 1; }
               echo "baseline=${OLD#v}" >> "$GITHUB_OUTPUT"
               echo "target=${TAG#v}" >> "$GITHUB_OUTPUT"
             fi

@@ -75,7 +75,8 @@ jobs:
           TAG: ${{ inputs.retry_tag }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "::error::A rebuild must start from main and name a stable tag such as v0.7.2."; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent
           # Fail closed on API errors. A draft can be resumed, a published release cannot.
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp)
@@ -95,7 +96,8 @@ jobs:
           TAG: ${{ inputs.retry_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] ||
+            { echo "::error::Expected a release tag such as v0.7.2 or v0.7.4-alpha.1."; exit 1; }
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             git fetch --no-tags origin main --unshallow
             git merge-base --is-ancestor HEAD FETCH_HEAD
