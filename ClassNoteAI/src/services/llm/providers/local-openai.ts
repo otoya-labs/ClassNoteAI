@@ -1,3 +1,4 @@
+import { authService } from '../../authService';
 import { httpFetch } from '../../httpClient';
 import { keyStore } from '../keyStore';
 import { completeOpenAICompatible, streamOpenAICompatible, type OpenAICompatConfig } from '../openai-compat';
@@ -22,13 +23,38 @@ export function localEndpoint(value: string): string {
   return 'http://127.0.0.1:' + Number(match[1]) + '/v1';
 }
 
+/**
+ * The address and model name are not secret, so they are an ordinary setting.
+ * Through 0.7.4 they were in the OS credential store, and a locked or denied
+ * store made the local AI look unconfigured after every restart.
+ */
+const connectionKey = () => `classnote-local-ai:${authService.getUserIdSegment()}`;
+
+/** The stored text; the word `null` after the user cleared the connection. */
+function storedConnection(): string | null {
+  const own = localStorage.getItem(connectionKey());
+  if (own !== null) return own;
+  const old = keyStore.get(LOCAL_PROVIDER_ID, 'connection');
+  if (old !== null) localStorage.setItem(connectionKey(), old);
+  return old;
+}
+
 export function readLocalConnection(): LocalConnection | null {
   try {
-    const data = JSON.parse(keyStore.get(LOCAL_PROVIDER_ID, 'connection') ?? 'null');
+    const data = JSON.parse(storedConnection() ?? 'null');
     if (typeof data?.model !== 'string' || !data.model.trim()) return null;
     return { endpoint: localEndpoint(data.endpoint), model: data.model.trim() };
   } catch {
     return null;
+  }
+}
+
+function writeConnection(text: string): void {
+  try {
+    localStorage.setItem(connectionKey(), text);
+  } catch (error) {
+    // The caller reads the value back and reports the failure.
+    console.warn('[local-openai] could not store the connection:', error);
   }
 }
 
@@ -37,11 +63,13 @@ export function saveLocalConnection(connection: LocalConnection | null): void {
     const endpoint = localEndpoint(connection.endpoint);
     const model = connection.model.trim();
     if (!model) throw new Error('請選擇模型。');
-    keyStore.set(LOCAL_PROVIDER_ID, 'connection', JSON.stringify({ endpoint, model }));
+    writeConnection(JSON.stringify({ endpoint, model }));
     const stored = readLocalConnection();
     if (stored?.endpoint !== endpoint || stored.model !== model) throw new Error('無法儲存本機模型設定。');
   } else {
-    keyStore.clear(LOCAL_PROVIDER_ID, 'connection');
+    // Kept as `null`, so an old copy in the credential store cannot return.
+    writeConnection('null');
+    if (keyStore.has(LOCAL_PROVIDER_ID, 'connection')) keyStore.clear(LOCAL_PROVIDER_ID, 'connection');
     if (readLocalConnection()) throw new Error('無法清除本機模型設定。');
   }
 }
