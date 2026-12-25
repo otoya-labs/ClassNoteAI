@@ -4,7 +4,7 @@
  * the local AI was gone after every restart.
  */
 import { invoke } from '@tauri-apps/api/core';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const connection = { endpoint: 'http://127.0.0.1:18434/v1', model: 'qwen2.5-7b-instruct' };
 const stored = () => vi.mocked(invoke).mock.calls.filter(([command]) => String(command).startsWith('secure_store'));
@@ -26,8 +26,22 @@ const locked = (command: string) => {
     return null;
 };
 
+/** The shared mock cannot be listed, and old entries are found by listing. */
+function listableStorage(): Storage {
+    const items = new Map<string, string>();
+    return {
+        get length() { return items.size; },
+        key: (index) => [...items.keys()][index] ?? null,
+        getItem: (key) => items.get(key) ?? null,
+        setItem: (key, value) => { items.set(key, String(value)); },
+        removeItem: (key) => { items.delete(key); },
+        clear: () => items.clear(),
+    };
+}
+
+afterEach(() => { vi.unstubAllGlobals(); });
 beforeEach(() => {
-    localStorage.clear();
+    vi.stubGlobal('localStorage', listableStorage());
     vi.mocked(invoke).mockClear();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -49,22 +63,40 @@ it('does not contact the credential store when only the local AI is set up', asy
     expect(stored()).toEqual([]);
 });
 
-it('takes over a connection an older version kept in the credential store', async () => {
-    const first = await restart(() => null);
-    first.keyStore.set(first.LOCAL_PROVIDER_ID, 'connection', JSON.stringify(connection));
-    expect(first.readLocalConnection()).toEqual(connection);
+const OLD_KEY = 'llm.default_user.local-openai.connection';
+/** A readable store in which an older version left `value`. */
+const storeWith = (value: unknown) => {
+    localStorage.setItem('classnote-credential-store-in-use', '1');
+    return (command: string) => (command === 'secure_store_load' ? { [OLD_KEY]: JSON.stringify(value) } : null);
+};
 
+it('takes over a connection an older version kept in the credential store', async () => {
+    const first = await restart(storeWith(connection));
+    expect(first.readLocalConnection()).toEqual(connection);
     const second = await restart(locked);
     expect(second.readLocalConnection()).toEqual(connection);
 });
 
-it('stays cleared, also when the old copy cannot be removed from the credential store', async () => {
-    const first = await restart(() => null);
-    first.keyStore.set(first.LOCAL_PROVIDER_ID, 'connection', JSON.stringify(connection));
-    first.readLocalConnection();
-    first.saveLocalConnection(null);
-    expect(first.readLocalConnection()).toBeNull();
-    // The old copy turns up again.
-    first.keyStore.set(first.LOCAL_PROVIDER_ID, 'connection', JSON.stringify(connection));
-    expect(first.readLocalConnection()).toBeNull();
+it('takes over a connection from 0.7.3, also when the credential store cannot be used', async () => {
+    localStorage.setItem(OLD_KEY, JSON.stringify(connection));
+    const app = await restart(locked);
+    expect(app.readLocalConnection()).toEqual(connection);
+    localStorage.removeItem(OLD_KEY);
+    expect((await restart(locked)).readLocalConnection()).toEqual(connection);
+});
+
+it('keeps a newer setting, and stays cleared, whatever the old copy says', async () => {
+    const old = storeWith(connection);
+    const first = await restart(old);
+    first.saveLocalConnection({ ...connection, model: 'newer' });
+    const second = await restart(old);
+    expect(second.readLocalConnection()?.model).toBe('newer');
+    second.saveLocalConnection(null);
+    expect((await restart(old)).readLocalConnection()).toBeNull();
+});
+
+it('does not take over an address outside this computer', async () => {
+    const app = await restart(storeWith({ endpoint: 'http://192.168.0.2:1234/v1', model: 'm' }));
+    expect(app.readLocalConnection()).toBeNull();
+    expect(localStorage.getItem('classnote-local-ai:default_user')).toBeNull();
 });

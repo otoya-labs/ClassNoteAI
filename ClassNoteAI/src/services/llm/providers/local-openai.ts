@@ -1,61 +1,18 @@
 import { authService } from '../../authService';
 import { httpFetch } from '../../httpClient';
 import { keyStore } from '../keyStore';
+import {
+  LOCAL_PROVIDER_ID, loadConnection, localEndpoint, storeConnection, type LocalConnection,
+} from '../localConnection';
 import { completeOpenAICompatible, streamOpenAICompatible, type OpenAICompatConfig } from '../openai-compat';
 import { LLMError, type LLMModelInfo, type LLMProvider, type LLMRequest } from '../types';
 
-export const LOCAL_PROVIDER_ID = 'local-openai';
+export { LOCAL_PROVIDER_ID, localEndpoint, type LocalConnection };
 export const DEFAULT_LOCAL_ENDPOINT = 'http://127.0.0.1:1234/v1';
 export const LOCAL_TEST_PROMPT = '請只回覆 OK。';
 
-export interface LocalConnection {
-  endpoint: string;
-  model: string;
-}
-
-// Restrict both model discovery and inference, including restored settings.
-// Resolve "localhost" to a literal loopback address rather than consulting DNS.
-export function localEndpoint(value: string): string {
-  const match = /^http:\/\/(?:localhost|127\.0\.0\.1):(\d{1,5})\/v1\/?$/i.exec(value.trim());
-  if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535) {
-    throw new LLMError('請輸入本機網址，例如 http://127.0.0.1:1234/v1。', 'provider', LOCAL_PROVIDER_ID);
-  }
-  return 'http://127.0.0.1:' + Number(match[1]) + '/v1';
-}
-
-/**
- * The address and model name are not secret, so they are an ordinary setting.
- * Through 0.7.4 they were in the OS credential store, and a locked or denied
- * store made the local AI look unconfigured after every restart.
- */
-const connectionKey = () => `classnote-local-ai:${authService.getUserIdSegment()}`;
-
-/** The stored text; the word `null` after the user cleared the connection. */
-function storedConnection(): string | null {
-  const own = localStorage.getItem(connectionKey());
-  if (own !== null) return own;
-  const old = keyStore.get(LOCAL_PROVIDER_ID, 'connection');
-  if (old !== null) localStorage.setItem(connectionKey(), old);
-  return old;
-}
-
 export function readLocalConnection(): LocalConnection | null {
-  try {
-    const data = JSON.parse(storedConnection() ?? 'null');
-    if (typeof data?.model !== 'string' || !data.model.trim()) return null;
-    return { endpoint: localEndpoint(data.endpoint), model: data.model.trim() };
-  } catch {
-    return null;
-  }
-}
-
-function writeConnection(text: string): void {
-  try {
-    localStorage.setItem(connectionKey(), text);
-  } catch (error) {
-    // The caller reads the value back and reports the failure.
-    console.warn('[local-openai] could not store the connection:', error);
-  }
+  return loadConnection(authService.getUserIdSegment());
 }
 
 export function saveLocalConnection(connection: LocalConnection | null): void {
@@ -63,12 +20,12 @@ export function saveLocalConnection(connection: LocalConnection | null): void {
     const endpoint = localEndpoint(connection.endpoint);
     const model = connection.model.trim();
     if (!model) throw new Error('請選擇模型。');
-    writeConnection(JSON.stringify({ endpoint, model }));
+    storeConnection(authService.getUserIdSegment(), { endpoint, model });
     const stored = readLocalConnection();
     if (stored?.endpoint !== endpoint || stored.model !== model) throw new Error('無法儲存本機模型設定。');
   } else {
-    // Kept as `null`, so an old copy in the credential store cannot return.
-    writeConnection('null');
+    storeConnection(authService.getUserIdSegment(), null);
+    // Left there by a version up to 0.7.4.
     if (keyStore.has(LOCAL_PROVIDER_ID, 'connection')) keyStore.clear(LOCAL_PROVIDER_ID, 'connection');
     if (readLocalConnection()) throw new Error('無法清除本機模型設定。');
   }
