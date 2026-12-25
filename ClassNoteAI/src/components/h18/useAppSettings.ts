@@ -16,6 +16,18 @@ import { storageService } from '../../services/storageService';
 import { toastService } from '../../services/toastService';
 import type { AppSettings } from '../../types';
 
+const isGroup = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Like `{ ...stored, ...patch }`, but keeps the stored values inside each group. */
+function mergeIntoStored(stored: AppSettings, patch: Partial<AppSettings>): AppSettings {
+    const current = stored as unknown as Record<string, unknown>;
+    const merged = Object.entries(patch).map(([key, value]) => [
+        key, isGroup(value) && isGroup(current[key]) ? { ...current[key], ...value } : value,
+    ]);
+    return { ...stored, ...Object.fromEntries(merged) };
+}
+
 export function useAppSettings() {
     const [settings, setSettings] = useState<AppSettings | null>(null);
     const [loading, setLoading] = useState(true);
@@ -71,11 +83,23 @@ export function useAppSettings() {
 
     const update = useCallback(async (patch: Partial<AppSettings>) => {
         // cp75.9: use ref'd latest, not the closure-captured `settings`.
-        // No deps array → callback identity is stable so subscribers
-        // don't re-render needlessly.
-        const baseline = settingsRef.current;
-        if (!baseline) return;
-        const next = { ...baseline, ...patch } as AppSettings;
+        // `reload` never changes → callback identity is stable so
+        // subscribers don't re-render needlessly.
+        let baseline = settingsRef.current;
+        let next: AppSettings;
+        if (baseline) {
+            next = { ...baseline, ...patch };
+        } else {
+            // Changed before the first load has finished. The caller built the
+            // patch without the stored values, so keep those next to it.
+            await reload();
+            baseline = settingsRef.current;
+            if (!baseline) {
+                toastService.error('設定未儲存', '請重試。');
+                return;
+            }
+            next = mergeIntoStored(baseline, patch);
+        }
         setSettings(next);
         settingsRef.current = next;
         try {
@@ -94,7 +118,7 @@ export function useAppSettings() {
                 typeof err === 'string' && err.includes('Canvas') ? err : '請重試。');
             console.warn('[useAppSettings] save failed:', err);
         }
-    }, []);
+    }, [reload]);
 
     return { settings, loading, update, reload };
 }

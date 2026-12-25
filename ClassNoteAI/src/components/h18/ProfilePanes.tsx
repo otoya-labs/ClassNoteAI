@@ -112,6 +112,20 @@ function useProviderStatus(providerId: string) {
 
 /* ────────── primitives ───────── */
 
+/**
+ * A settings page. Its controls build on the stored values, so none of them can
+ * be used until those have loaded. `display: contents` keeps the layout as is.
+ */
+function SettingsPane({ loading, children }: { loading: boolean; children: ReactNode }) {
+    return (
+        <div>
+            <fieldset disabled={loading} style={{ display: 'contents' }}>
+                {children}
+            </fieldset>
+        </div>
+    );
+}
+
 export function PHeader({ title, hint }: { title: string; hint?: ReactNode }) {
     return (
         <div className={s.pageHeader}>
@@ -735,7 +749,7 @@ function SubtitleDisplayMode({ sub, update }: {
 }
 
 export function PTranslate() {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const t = settings?.translation;
     const sub = settings?.subtitle;
 
@@ -945,7 +959,7 @@ export function PTranslate() {
     };
 
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader
                 title="翻譯服務"
                 hint="預設由本機 TranslateGemma 翻譯。選擇 Google 後，字幕文字會傳送至 Google，即使未填 API 金鑰也會傳送。"
@@ -1143,7 +1157,7 @@ export function PTranslate() {
                 }
             />
             <SubtitleDisplayMode sub={sub} update={update} />
-        </div>
+        </SettingsPane>
     );
 }
 
@@ -1207,7 +1221,7 @@ function currentUsage() {
 }
 
 export function PCloud() {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const [usage, setUsage] = useState(currentUsage);
     useEffect(() => {
         const refresh = () => setUsage(currentUsage());
@@ -1229,7 +1243,7 @@ export function PCloud() {
     const setupProvider = setupId ? PROVIDERS.find((p) => p.id === setupId) ?? null : null;
 
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader
                 title="AI 服務"
                 hint="選擇雲端或本機模型，供摘要、問答、關鍵字、課綱和 PDF 文字辨識使用。"
@@ -1276,7 +1290,7 @@ export function PCloud() {
                     onClose={() => setSetupId(null)}
                 />
             )}
-        </div>
+        </SettingsPane>
     );
 }
 
@@ -1728,14 +1742,14 @@ export function PAppearance({
     onToggleTheme: () => void;
     applyTheme: (t: 'light' | 'dark') => void;
 }) {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const appearance = settings?.appearance || {};
     const homeLayout: Variant = (appearance.layout as Variant) || 'A';
     const homeOpt =
         HOME_LAYOUT_OPTS.find((o) => o.v === homeLayout) || HOME_LAYOUT_OPTS[0];
     const followSystem = appearance.themeMode === 'system';
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader
                 title="介面與顯示"
                 hint="調整首頁佈局和主題。"
@@ -1828,7 +1842,7 @@ export function PAppearance({
                     />
                 }
             />
-        </div>
+        </SettingsPane>
     );
 }
 
@@ -1975,7 +1989,7 @@ const FONT_SIZE_OPTIONS = [
 ] as const;
 
 export function PAudio() {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const sub = settings?.subtitle;
     const audioCfg = settings?.audio;
 
@@ -2021,7 +2035,7 @@ export function PAudio() {
         FONT_SIZE_OPTIONS.find((o) => o.value === fontSize)?.label || '標準';
 
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader
                 title="音訊與字幕"
                 hint="選擇錄音用的麥克風，調整字幕字級與雙語顯示。"
@@ -2127,7 +2141,7 @@ export function PAudio() {
                 }
             />
             <SubtitleDisplayMode sub={sub} update={update} />
-        </div>
+        </SettingsPane>
     );
 }
 
@@ -2715,7 +2729,7 @@ export function PData() {
  * ════════════════════════════════════════════════════════════════ */
 
 export function PIntegrations() {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const calendarRss =
         settings?.integrations?.canvas?.calendar_rss ?? '';
     const integrations = settings?.integrations || {};
@@ -2792,7 +2806,7 @@ export function PIntegrations() {
     };
 
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader
                 title="整合"
                 hint="連結 Canvas 行事曆，查看課程活動與作業期限。"
@@ -2869,7 +2883,7 @@ export function PIntegrations() {
                     onCommit={handleCommit}
                 />
             )}
-        </div>
+        </SettingsPane>
     );
 }
 
@@ -2878,7 +2892,7 @@ export function PIntegrations() {
  * ════════════════════════════════════════════════════════════════ */
 
 export function PAbout() {
-    const { settings, update } = useAppSettings();
+    const { settings, loading, update } = useAppSettings();
     const updates = settings?.updates;
     const promptUpdate = useUpdatePrompt();
     const setPreferences = (patch: { autoCheck?: boolean; autoInstall?: boolean; autoDownload?: boolean }) => {
@@ -3006,7 +3020,7 @@ export function PAbout() {
     };
 
     return (
-        <div>
+        <SettingsPane loading={loading}>
             <PHeader title="關於與更新" />
 
             {/* Hero update card — 對應 prototype L2934 */}
@@ -3146,6 +3160,6 @@ export function PAbout() {
                     </PBtn>
                 }
             />
-        </div>
+        </SettingsPane>
     );
 }
