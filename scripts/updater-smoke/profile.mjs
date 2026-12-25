@@ -61,6 +61,20 @@ async function clickText(text) {
   throw new Error(`No button "${text}"`);
 }
 
+/**
+ * A new profile starts on the stable channel. If stable already has a newer
+ * version, the app offers it a few seconds after each start, on top of the page.
+ * "Later" only lasts until the app closes, so the next start still updates.
+ */
+async function dismissStableUpdate() {
+  for (let i = 0; i < 30; i++) {
+    const { state } = await call('/v1/ui/snapshot');
+    const later = state?.elements?.find((e) => e.tag === 'button' && e.text === '稍後再說');
+    if (later) return call('/v1/ui/click', { selector: later.selector });
+    await sleep(500);
+  }
+}
+
 async function open() {
   rmSync(attachFile, { force: true });
   const app = spawn(executable, [], {
@@ -131,6 +145,7 @@ if (mode === 'seed') {
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(setupFile, '{"complete":true}');
   const app = await open();
+  await dismissStableUpdate();
   await type(agentId('auth.username'), USER);
   await click(agentId('auth.submit'));
   await waitFor('button[aria-label="首頁"]');
