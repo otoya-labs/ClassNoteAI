@@ -9,18 +9,27 @@ on:
       target:
         type: string
         required: true
+      channel:
+        type: string
+        required: false
+        default: stable
   workflow_dispatch:
     inputs:
       baseline:
-        description: Original stable version to install
+        description: Version to start from
         type: string
         required: true
         default: '0.7.2'
       target:
-        description: Expected version from the public stable feed
+        description: Expected version from the channel's public feed
         type: string
         required: true
         default: '0.7.3'
+      channel:
+        description: stable updates by itself; alpha and beta first sign in, add a course and choose that channel, then check that those and the finished setup are still there
+        type: choice
+        options: [stable, alpha, beta]
+        default: stable
 
 permissions:
   contents: read
@@ -41,6 +50,7 @@ jobs:
           SMOKE_RUNNER: ${{ runner.environment }}
           SMOKE_BASELINE: ${{ inputs.baseline }}
           SMOKE_TARGET: ${{ inputs.target }}
+          SMOKE_CHANNEL: ${{ inputs.channel }}
       - name: Keep screenshots of the observed app
         if: always()
         uses: actions/upload-artifact@v4

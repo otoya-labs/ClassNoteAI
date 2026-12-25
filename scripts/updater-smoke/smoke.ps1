@@ -10,10 +10,18 @@ $expected = $env:SMOKE_TARGET
 # fresh:   install the target release on a clean machine and watch it start.
 $mode = if ($env:SMOKE_MODE) { $env:SMOKE_MODE } else { 'upgrade' }
 if ($mode -notin @('upgrade', 'fresh')) { throw 'Expected upgrade or fresh.' }
+$channel = if ($env:SMOKE_CHANNEL) { $env:SMOKE_CHANNEL } else { 'stable' }
+if ($channel -notin @('stable', 'alpha', 'beta')) { throw 'Expected stable, alpha or beta.' }
+$anyVersion = '^\d+\.\d+\.\d+(-(alpha|beta)\.\d+)?$'
 if ($mode -eq 'fresh') {
     # A prerelease such as 0.7.4-alpha.1 is allowed here, so an installer can
     # be exercised before the stable tag exists.
-    if ($expected -notmatch '^\d+\.\d+\.\d+(-(alpha|beta)\.\d+)?$') { throw 'Expected a release version.' }
+    if ($expected -notmatch $anyVersion) { throw 'Expected a release version.' }
+} elseif ($channel -ne 'stable') {
+    # The app decides which version is newer. A wrong order ends in a timeout.
+    if ($baseline -notmatch $anyVersion -or $expected -notmatch $anyVersion -or $baseline -eq $expected) {
+        throw 'Expected two different release versions.'
+    }
 } elseif ($baseline -notmatch '^\d+\.\d+\.\d+$' -or $expected -notmatch '^\d+\.\d+\.\d+$' -or
     [version]$baseline -lt [version]'0.7.2' -or [version]$expected -le [version]$baseline) {
     throw 'Expected two increasing stable versions starting at 0.7.2 or newer.'
@@ -24,6 +32,8 @@ $suffix = if ($variant -eq 'cuda') { '-cuda' } else { '' }
 $platform = "windows-x86_64$suffix"
 $targetName = "ClassNoteAI_$($expected)_x64$suffix-setup.exe"
 $releases = 'https://github.com/otoya-labs/ClassNoteAI/releases'
+$feed = if ($channel -eq 'stable') { "$releases/latest/download/latest.json" }
+    else { "https://otoya-labs.github.io/ClassNoteAI/updater/$channel/latest.json" }
 $scratch = Join-Path $env:RUNNER_TEMP 'updater-smoke'
 
 $appDir = Join-Path $env:LOCALAPPDATA 'ClassNoteAI'
@@ -38,8 +48,7 @@ $env:CNAI_AGENT_BRIDGE_TOKEN = $null
 
 function Get-AppVersion([string]$Path) {
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion
-        if ($version) { return ([version]$version).ToString(3) }
+        return [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion
     }
 }
 
@@ -162,36 +171,41 @@ if ($setup.ExitCode -ne 0 -or (Get-AppVersion $appPath) -ne $baseline) {
 $beforeHash = (Get-FileHash -LiteralPath $appPath).Hash
 Write-Host "Installed original $variant $baseline. Executable SHA256 $beforeHash"
 
-function Wait-StableRelease {
+function Wait-Release {
     $deadline = (Get-Date).AddMinutes(8)
     do {
         try {
             $file = Join-Path $scratch 'stable.json'
-            Invoke-WebRequest -Uri "$releases/latest/download/latest.json" -OutFile $file -TimeoutSec 30
+            Invoke-WebRequest -Uri $feed -OutFile $file -TimeoutSec 30
             $manifest = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
         } catch {
-            Write-Warning 'Stable manifest is temporarily unavailable.'
+            Write-Warning "The $channel manifest is temporarily unavailable."
             $manifest = $null
         }
         if ($manifest.version -eq $expected) {
             $entry = $manifest.platforms.$platform
             if (!$entry.signature -or $entry.url -ne "$releases/download/v$expected/$targetName") {
-                throw "Unexpected $platform entry in the stable manifest."
+                throw "Unexpected $platform entry in the $channel manifest."
             }
-            Write-Host "Stable $expected is public. The app will check it independently."
+            Write-Host "$expected is public on $channel. The app will check it independently."
             return
         }
-        if ($manifest.version -and $manifest.version -ne $baseline) {
+        if ($channel -eq 'stable' -and $manifest.version -and $manifest.version -ne $baseline) {
             throw "Unexpected stable version $($manifest.version). Expected $expected."
         }
-        Write-Host "Waiting for stable $expected until $deadline"
+        Write-Host "Waiting for $channel $expected until $deadline"
         Start-Sleep -Seconds 30
     } while ((Get-Date) -lt $deadline)
-    throw "Stable $expected was not available within eight minutes."
+    throw "$expected was not available on $channel within eight minutes."
 }
 
 
-Wait-StableRelease
+# The profile first: a problem there shows even before the target is public.
+if ($channel -ne 'stable') {
+    node "$PSScriptRoot\profile.mjs" seed $appPath $channel $baseline
+    if ($LASTEXITCODE -ne 0) { throw 'Preparing the test profile failed.' }
+}
+Wait-Release
 if ((Get-FileHash -LiteralPath $appPath).Hash -ne $beforeHash -or (Get-Process -Name classnoteai -ErrorAction SilentlyContinue)) {
     throw 'Baseline changed or launched before observation.'
 }
@@ -236,10 +250,17 @@ try {
         if ($variant -eq 'cuda' -and !(Test-Path -LiteralPath "$appDir\cublas64_12.dll")) { throw 'CUDA runtime missing after upgrade.' }
         if ((Get-FileHash -LiteralPath $appPath).Hash -eq $beforeHash) { throw 'Executable did not change.' }
         Save-Screenshot "upgrade-$variant-2-restarted-$expected"
-        $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to stable $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
+        $result = "Windows x64 $variant original $baseline (PID $($old.Id)) to $channel $expected (PID $($app.Id)). Verified downloaded installer, automatic installation and responsive restart."
         Write-Host $result
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $result
-        Save-HomeScreenshot $app "upgrade-$variant-3-home-$expected"
+        if ($channel -eq 'stable') {
+            Save-HomeScreenshot $app "upgrade-$variant-3-home-$expected"
+            return
+        }
+        node "$PSScriptRoot\profile.mjs" check $appPath $channel $expected $app.Id
+        if ($LASTEXITCODE -ne 0) { throw 'The user data did not survive the update.' }
+        Save-Screenshot "upgrade-$variant-3-home-$expected"
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Still there after the update: the sign-in, the course, the $channel channel and the finished setup. Recordings, subtitles and notes are not checked."
         return
     } while ((Get-Date) -lt $deadline)
     throw "No responsive upgraded window. Expected $expected, found $(Get-AppVersion $appPath)."
