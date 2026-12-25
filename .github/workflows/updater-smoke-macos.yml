@@ -30,6 +30,14 @@ on:
         type: choice
         options: [stable, alpha, beta]
         default: stable
+      data:
+        description: also fill the old version with courses, recordings, captions, notes and settings, and compare all of it after the update (stable channel only)
+        type: boolean
+        default: false
+      in_applications:
+        description: keep the app in /Applications, where users have it
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,6 +59,8 @@ jobs:
           SMOKE_BASELINE: ${{ inputs.baseline }}
           SMOKE_TARGET: ${{ inputs.target }}
           SMOKE_CHANNEL: ${{ inputs.channel }}
+          SMOKE_DATA: ${{ inputs.data || false }}
+          SMOKE_IN_APPLICATIONS: ${{ inputs.in_applications || false }}
       - name: Keep screenshots of the observed app
         if: always()
         uses: actions/upload-artifact@v4
