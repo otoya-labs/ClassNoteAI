@@ -64,13 +64,13 @@ Summaries, chapters and practice questions are written in Chinese if your transl
 4. During class, **筆記** (Notes) opens a floating panel, and **標記考點** (Mark for exam) flags the current moment.
 5. Press **結束 · 儲存** (Stop and save), then **結束** (Stop) to confirm. Wait until the app says the lecture is saved.
 
-What happens to the last captions depends on the version. The stable 0.7.3 waits about ten seconds; on a busy computer, sentences it has not finished by then are missing from the transcript. The 0.7.4 pre-releases keep waiting while captions are still catching up, so leave the app open. In both versions the saved audio still runs to the end.
+If captions are still catching up when you stop, the app keeps waiting for them, so leave it open. Version 0.7.3 and older waited only about ten seconds; on a busy computer, sentences not finished by then are missing from the transcript. The saved audio runs to the end in either case.
 
 If the app closes during a recording, open it again. It offers to restore what was saved.
 
 ### If the recording cannot be written to disk
 
-This describes 0.7.4-alpha.4 and later.
+This describes 0.7.4 and later.
 
 - **開始錄音** (Start recording) first tries to write a test file. If that fails, recording does not start and the app says why.
 - If writing stops working during class (disk full, folder turned read-only, external drive came loose), a warning appears within seconds. Recording continues and the sound is held in memory, for up to 30 minutes; after that the oldest part is dropped. Writing resumes by itself once the disk is back, and any dropped part is silent in the recording.
@@ -87,7 +87,7 @@ Open the lecture from its course page.
 - The right-hand tabs hold your notes, the AI summary and the practice questions.
 - **匯入 PDF 教材** (Import PDF) links slides to the lecture.
 - Right-click a lecture in its course page to export it as SRT or Markdown.
-- <kbd>⌘K</kbd> / <kbd>Ctrl K</kbd> searches courses, lectures and notes. Searching inside transcripts is new in the 0.7.4 pre-releases.
+- <kbd>⌘K</kbd> / <kbd>Ctrl K</kbd> searches courses, lectures and notes. Searching inside transcripts is new in 0.7.4.
 
 ## Privacy settings
 
@@ -113,9 +113,9 @@ Profile → AI services also has a switch for reading slides with a vision model
 
 If you pick local AI, the app will not switch to a cloud service when the local one is unavailable. If you connected both cloud services and one is not set up, the app can use the other.
 
-**Keys and sign-ins.** In the stable 0.7.3, they are kept in the app's own data on your computer, unencrypted. The 0.7.4 pre-releases store them in the macOS Keychain or Windows Credential Manager.
+**Keys and sign-ins.** They are stored in the macOS Keychain or Windows Credential Manager. Version 0.7.3 and older kept them in the app's own data on your computer, unencrypted; they are moved when you update.
 
-**Canvas links.** Anyone who has your calendar or announcements link can read that feed. After 0.7.4-alpha.2 the links are kept in the Keychain or Credential Manager too, links saved earlier are moved there, and exported files no longer contain them. Add them again after moving to another computer.
+**Canvas links.** Anyone who has your calendar or announcements link can read that feed. From 0.7.4 the links are kept in the Keychain or Credential Manager too, links saved earlier are moved there, and exported files no longer contain them. Add them again after moving to another computer.
 
 ## Where your data is
 
@@ -146,7 +146,7 @@ Coming from v0.7.1 or older? See [upgrading](upgrading.md).
 - Only English speech is recognised.
 - The desktop app records from a microphone. It does not import audio or video files.
 - Filling in a course from a web address works for public pages only, not for pages behind a sign-in or built by JavaScript. The app asks before it reads a new site, refuses addresses inside your own network, stops after 30 seconds or 2 MB per page, and does not use proxy settings.
-- In 0.7.4-alpha.2 and earlier, web addresses do not work at all, and Canvas feeds work only for addresses ending in `instructure.com`.
+- In 0.7.3 and older, web addresses do not work at all, and Canvas feeds work only for addresses ending in `instructure.com`.
 - Slides that are scanned images have no text to read, so the AI tutor cannot use them.
-- Captions fall behind on a heavily loaded computer. If audio was missed, the 0.7.4 pre-releases show a warning on the recording page.
-- The 0.7.4 pre-releases were tested on macOS with audio files as input. They have not been tried by hand on Windows.
+- Captions fall behind on a heavily loaded computer. If audio was missed, the recording page shows a warning.
+- 0.7.4 was tested on macOS, mostly with audio files as input and once, for a short time, with a real microphone. It has not been tried by hand on Windows, with a real school Canvas account, or with a whole class recorded through a microphone.

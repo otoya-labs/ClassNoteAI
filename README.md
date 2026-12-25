@@ -43,7 +43,7 @@ Ask in your own language. Answers list the transcript passages or slide pages th
 
 ### Keep a term in one place
 
-Paste a syllabus, upload it as a PDF or give the address of a public course page, and the AI service fills in the schedule and topics for you to edit. A Canvas calendar feed can bring in due dates. In the versions up to 0.7.4-alpha.2, course page addresses do not work and Canvas needs an address ending in `instructure.com`.
+Paste a syllabus, upload it as a PDF or give the address of a public course page, and the AI service fills in the schedule and topics for you to edit. A Canvas calendar feed can bring in due dates. Course page addresses, and Canvas on your school's own address, need 0.7.4 or later.
 
 <img src="docs/images/course.png" width="820" alt="Course page with the grading breakdown and ten weekly topics filled in from a syllabus">
 
@@ -77,7 +77,7 @@ One short test, with translation running on the computer:
 | Delay from the end of a sentence to its English caption | usually about 1 second; longest in this test, about 2.5 seconds |
 | Delay from the end of a sentence to its translation | usually about 2 seconds; longest in this test, about 4 seconds |
 
-<sub>Pre-release 0.7.4-alpha.2, built from source, on a Mac Studio (M3 Ultra, 256 GB memory) with macOS 27.2. The same 105 seconds of synthetic English speech, 25 sentences, recorded twice. Longer lectures use more memory, and captions fall further behind on a busy computer. The stable 0.7.3 was not measured; it lacks a fix that slows the memory growth. Slower computers were not measured either.</sub>
+<sub>Measured with the test version 0.7.4-alpha.2, built from source, on a Mac Studio (M3 Ultra, 256 GB memory) with macOS 27.2. The same 105 seconds of synthetic English speech, 25 sentences, recorded twice. Longer lectures use more memory, and captions fall further behind on a busy computer. The released 0.7.4 was not measured again, and slower computers were not measured.</sub>
 
 ## Privacy
 
